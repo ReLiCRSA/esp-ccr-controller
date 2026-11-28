@@ -37,6 +37,7 @@
 #include <cstring>
 
 #include "comms/session.h"
+#include "comms/export_lock.h"
 #include "comms/settings.h"
 #include "comms/uart_proto.h"
 #include "web_page.h"
@@ -278,6 +279,24 @@ void collectLine(const char* line, void* vctx) {
 void serveDiveCsv(AsyncWebServerRequest* req, int slot) {
     if (slot < 1 || slot > 10) {
         req->send(400, "text/plain", "dive number 1..10");
+        return;
+    }
+    // Dive-locked (decision 2026-11-28), same rule and same words as the
+    // handset's `LOG EXPORT n` (comms/export_lock.h). Before the allocation, not
+    // after it: a refused export must not cost 64 KB of heap or one byte of
+    // flash read.
+    // The state is asked from the router — the same object that took the radio
+    // down at DIVE START — never inferred from the socket being alive. The radio
+    // policy narrows this route's exposure to a few hundred milliseconds after the
+    // dive edge; it does not close it, and export_lock.h's header carries the
+    // measurements. Asking the router is what makes the route refuse on the dive
+    // rather than on whether a radio policy in another module got the connection
+    // down first. No router means no way to know, and the unknown is
+    // treated as diving.
+    CommandRouter* rt = session().router();
+    const exportlock::Decision xdec = exportlock::decide(rt ? rt->diving() : true);
+    if (xdec.locked) {
+        req->send(xdec.httpStatus, "text/plain", xdec.words);
         return;
     }
     // ~15 KB per hour of dive by design (PLAN 10); 64 KB is generous and this

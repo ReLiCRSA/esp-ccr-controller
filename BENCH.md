@@ -20,8 +20,11 @@ reboots" from a log that begins with one.
 
 ```
 fuser /dev/ttyUSB0 /dev/ttyACM1 # must be empty; a reader here corrupts the run
-pio test -e native            # host gate, currently 448 cases
-pio test -e native -e native_o2   # both levels: 896 cases. The -O2 env is the
+pio test -e native            # host gate, currently 468 cases (measured 2026-11-28;
+                                 # 462 before test/test_exportlock added 6. The number
+                                 # here had drifted to 448 — a count copied forward
+                                 # instead of re-run, the same failure §1 warns about)
+pio test -e native -e native_o2   # both levels: 936 cases. The -O2 env is the
                                  # optimizer gate (platformio.ini's comment carries
                                  # what it has and has not been shown to catch)
 tools/port_id.py --listen 4   # name the ports before trusting any of the below:
@@ -82,8 +85,15 @@ tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
                                  # unplugged so its BATTERY step refuses, and no
                                  # --expect-depth: no squeeze operator at the bench)
 tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window graders, no board: 179 cases (re-counted 2026-11-28: batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read
-tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle  # 78 checks
-tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page graders, no board: 37 cases
+tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock
+                                 # 83 checks (2026-11-28). 4 failures, all of them the
+                                 # transport-comparison desync recorded as docs/REVIEW.md
+                                 # §1 P11: one lost WebSocket answer window shifts every
+                                 # later pair by one, and the board's answers are all
+                                 # present and correct. The page, dive-lifecycle and
+                                 # dive-lock legs are green.
+tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page +
+                                 # surface-log + export-lock graders, no board: 48 cases
 tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 5 fixtures
 ```
 
@@ -373,7 +383,13 @@ What had never been measured is the load, so `tools/web_storm.py` exists: it
 floods the HTTP surface the dashboard really uses (`/`, `/style.css`, `/app.js`,
 `/surface.csv`, `/dive/N.csv` — the `.csv` routes are LittleFS reads on the same
 SPI flash the dive log writes to) while reading the console, so the firmware's own
-`worst=` is collected during the flood:
+`worst=` is collected during the flood. **Every storm row below is a surface
+storm.** A dive that is open is reachable from the web for only a few hundred
+milliseconds after the dive edge (`DIVE START` posts the dive, then takes the AP
+down; measured in the dive-lock leg below), and since 2026-11-28 the `/dive/N.csv`
+route refuses mid-dive as well (`409 export locked in dive`), so the "flash
+contention during a dive" number the review asked for cannot be produced on
+purpose — which is why that item (docs/REVIEW.md §1 P2) closed as a policy:
 
 ```
 ~/.platformio/penv/bin/python tools/web_storm.py --seconds 40 \
@@ -1184,9 +1200,31 @@ pair. Five lying captures in `--selftest` cover those shapes.
 **`LOG EXPORT` is dive-locked, and the harness proves it mid-dive:** the matrix
 sends `LOG EXPORT 1` while a dive is open and wants
 `ERR export locked in dive` — no export mid-dive, the flash belongs to the live
-dive file. `LOG LIST` deliberately stays open (bounded scan, no file read). The
-web's `/dive/N.csv` is deliberately **not** locked; §2 and §5 of
-`docs/HANDSET_PROTOCOL.md` record that divergence and why.
+dive file. `LOG LIST` deliberately stays open (bounded scan, no file read).
+Since 2026-11-28 the web's `/dive/N.csv` obeys the same rule — `409` with the body
+`export locked in dive`, the same words as the handset's `ERR`, one owner for both
+(`src/comms/export_lock.h`). The sentence that used to call that divergence a
+decision is corrected in §5 of `docs/HANDSET_PROTOCOL.md` and §4.3 of
+`docs/REVIEW.md`, and `cmd_router.cpp`'s comment no longer relies on it.
+
+**What metal can and cannot witness about the web half.** A mid-dive 409 IS
+witnessable, but only inside a window nobody had looked at: `DIVE START` flips the
+dive gate and only then raises the radio action (`cmd_router.cpp::startDive`
+posts the dive, then `ACT_WIFI`), so a station associated at the edge is answered
+for a few hundred milliseconds before the AP goes down. Measured 2026-11-28:
+refused `409 export locked in dive` at +146, +251 and +309 ms, the AP no longer
+answering by +710 ms; and the same URL answered 200 with 8 rows immediately before
+the dive and immediately after it (`logs/webprobe_exportlock_20261128_run4.log`,
+the `--export-lock` leg; the first drive of it, before the leg existed as a tool,
+is `logs/race_dive_exportlock_20261128.log`). So the leg is
+`tools/web_probe.py --handset <port> --dive-cycle --export-lock`, and a run that
+catches no window reports itself **not evaluated** rather than passing — the
+window is real but it is a few hundred ms wide, and a PASS must not be cheap.
+The host half is `test/test_exportlock`, six cases, and the eleven mutations that
+had to redden them in `logs/exportlock_mutation_20261128.log`. Size cost, measured
+against `9da7ac7`: **+2664 B flash** (1 040 433 at that commit → 1 043 097 on this
+tree; the baseline capture is `logs/exportlock_baseline_flash_20261128.log`), most
+of it the page's refusal rendering and its two new rules; RAM unchanged at 56 588 B.
 
 **The dive file's `pulses` column is real now — and a vacuous pass is a trap.**
 The dive-file grader parses every `S,` window, rejects a wall of zeros beside a

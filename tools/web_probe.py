@@ -41,8 +41,20 @@ What it verifies, and what each part is for:
            epoch, not merely "some date". Needs --handset for exactly that
            reason.
 
-  --selftest grades the dive identity-row grader on known-good and lying rows;
-           no board, no ports.
+  LOCK     --export-lock: the dive lock on GET /dive/<n>.csv. The refusal's
+           words and HTTP code are read out of src/comms/export_lock.h rather
+           than retyped here. DIVE START opens the dive on UART2, not over the
+           socket - the teardown kills that - and the same URL is fetched
+           immediately, racing the radio teardown that follows the dive gate.
+           Refused 409 inside the window with the handset's own sentence, and
+           answering rows again at the surface, is what the firmware promises;
+           a run that catches no window reports itself NOT EVALUATED instead of
+           passing. Needs --handset; --dive-cycle first is what leaves a
+           closed, dated dive to ask for.
+
+  --selftest grades the dive identity-row grader, the transport scrubber, the
+           page checks, the surface-log grader and the export-lock grader, on
+           known-good and on lying captures; no board, no ports.
 
 Needs a station joined to the controller's AP first: SSID `ESP-CCR-XXXX`, where
 XXXX is the MAC tail a scan shows; WPA2; password = the AP_PASS setting. HOW the
@@ -53,7 +65,7 @@ broadcasting. If the station is not joined, the checks that need it report
 themselves as not evaluated rather than failing the firmware for it.
 
     tools/web_probe.py [--host 192.168.4.1] [--handset /dev/ttyACM1]
-                       [--dive-cycle] [--no-dns] [--selftest]
+                       [--dive-cycle] [--export-lock] [--no-dns] [--selftest]
 
 Exit 0 = every claim held. 1 = one did not. --handset is optional; without it the
 cross-transport equality and dive-cycle phases are skipped and the rest still
@@ -151,7 +163,38 @@ def mark(ok):
 EXTERNAL = re.compile(r"""https?://|//cdn|integrity\s*=""")
 
 
-def grade_surface_body(body):
+def surface_id_names():
+    """`id -> name`, read out of the firmware's own two tables.
+
+    This used to be a hand-copied trio in this file — `{"7": cal_air, "13":
+    pre_dive_pass, "16": pre_dive_fail}` — and it went stale the quiet way: the
+    continuity work appended `EVT_CONT_LOST` (18) and `EVT_CONT_RESTORED` (17),
+    the board named them correctly, and the probe reported a correctly-labelled
+    row as "names unknown ids instead of hiding them" (witnessed on the bench
+    2026-11-28, `logs/webprobe_exportlock_20261128_run3.log`). A tool that carries
+    its own copy of a vocabulary grades its own copy, and the firmware can change
+    underneath it. `docs/HANDSET_PROTOCOL.md` §5 calls the ids append-only, so a
+    new number arriving is not an anomaly to report — it is the expected case, and
+    it is what the stale table kept failing.
+    """
+    root = Path(__file__).resolve().parents[1]
+    try:
+        hdr = (root / "src/log/divelog.h").read_text()
+        impl = (root / "src/log/divelog.cpp").read_text()
+    except OSError as e:
+        return None, f"cannot read the firmware's event tables: {e}"
+    nums = dict(re.findall(r"(EVT_[A-Z0-9_]+)\s*=\s*(\d+)", hdr))
+    body = impl[impl.find("size_t surfaceName"):]
+    pairs = re.findall(r'case\s+(EVT_[A-Z0-9_]+):\s*n\s*=\s*"([^"]+)"', body)
+    out = {int(nums[k]): name for k, name in pairs if k in nums}
+    if not out:
+        return None, ("no `case EVT_*: n = \"...\"` pair in divelog.cpp's surfaceName "
+                      "matched an `EVT_* = n` in divelog.h — the tables moved; update "
+                      "this reader deliberately, not by restoring a hand-typed list")
+    return out, ""
+
+
+def grade_surface_body(body, names=None):
     """The exported surface log, graded against itself.
 
     Three things have to hold, and each is a lie the export could tell:
@@ -162,6 +205,9 @@ def grade_surface_body(body):
       * every row's id matches the name in its own row, and an id this build does
         not name renders as `id<n>` rather than being dropped (an appended id
         silently disappearing is how an append-only log stops being one).
+
+    `names` is injectable so --selftest can feed a stale or empty vocabulary and
+    see whether the grader notices; the live run reads the firmware's own tables.
     """
     head, rows = None, []
     for line in body.decode(errors="replace").splitlines():
@@ -182,12 +228,18 @@ def grade_surface_body(body):
     checks.append(("surface.csv rows all carry the 13 documented columns",
                    all(len(r) == 13 for r in rows),
                    next((str(r) for r in rows if len(r) != 13), "all rows are 13 columns")))
+    if names is None:
+        names, why = surface_id_names()
+        if names is None:
+            checks.append(("the probe reads the firmware's own id table", False, why))
+            return checks
     if rows:
         checks.append(("surface.csv seq range spans the rows",
                        lo <= int(rows[0][1]) and hi >= int(rows[-1][1]),
                        f"header {lo}..{hi}, rows {rows[0][1]}..{rows[-1][1]}"))
-        # id and name must agree, in both directions.
-        KNOWN = {"7": "cal_air", "13": "pre_dive_pass", "16": "pre_dive_fail"}
+        # id and name must agree, in both directions. The table is the firmware's
+        # (surface_id_names), not a copy typed here.
+        KNOWN = {str(k): v for k, v in names.items()}
         mismatch = [r for r in rows
                     if KNOWN.get(r[4]) is not None and r[5] != KNOWN[r[4]]]
         checks.append(("surface.csv id and name agree", not mismatch,
@@ -977,6 +1029,256 @@ def dive_row_equality(host, port, checks):
     ser.close()
 
 
+# ---- the dive lock on the web export (docs/HANDSET_PROTOCOL.md §5) ----------
+
+def export_lock_words():
+    """The refusal's words and HTTP code, READ out of the header that owns them.
+
+    A bench tool that retypes a protocol sentence is how a tool ends up grading a
+    sentence the board no longer says — this repo has found that shape twice (the
+    settings table, the FLAGS pills). `src/comms/export_lock.h` is the owner of
+    both transports' refusal, so the tool asks it. `test/test_exportlock` grades
+    the same join on the host; this is the copy that runs against a live board.
+    """
+    path = Path(__file__).resolve().parents[1] / "src/comms/export_lock.h"
+    try:
+        src = path.read_text()
+    except OSError as e:
+        return None, None, f"cannot read {path}: {e}"
+    m = re.search(r'Decision\{true,\s*"([^"]+)",\s*(\d+)\}', src)
+    if not m:
+        return None, None, (f"{path} no longer carries the Decision{{true, ...}} "
+                            f"literal this reads — the rule moved")
+    return m.group(1), int(m.group(2)), ""
+
+
+def grade_export_lock(slot, surface, attempts, closed_ok, after, words, status):
+    """Pure grading: (code, rows) at the surface, the attempts made while the dive
+    was open (ms, code or None, body), whether DIVE END was acknowledged, and the
+    code after it. Split out so the lying captures in --selftest can grade it
+    without a board, a dive, or a race."""
+    code, rows = surface
+    checks = [(
+        "a closed dive still downloads (the lock must not close the case that matters)",
+        code == 200 and any(l.startswith("DIVE,") for l in rows),
+        f"GET /dive/{slot}.csv -> {code}, {len(rows)} rows at the surface")]
+
+    answered = [a for a in attempts if a[1] is not None]
+    if not answered:
+        # Three-state on purpose. "The AP was already down" is not a pass: the
+        # radio teardown lands ~0.6 s after DIVE START, so a run that never lands
+        # a request inside that window proved nothing about the route.
+        checks.append(("an open dive refuses the web export", None,
+                       f"not evaluated: no request was answered within "
+                       f"{len(attempts)} attempts after DIVE START — the radio was "
+                       f"already down; catch the window by starting the dive on "
+                       f"UART2 and asking immediately"))
+    else:
+        wrong = [a for a in answered if a[1] != status]
+        checks.append((
+            "an open dive refuses the web export", not wrong,
+            f"{len(answered)} answered attempt(s) inside the window: "
+            + ", ".join(f"+{a[0]}ms {a[1]}" for a in answered)
+            + ("" if not wrong else
+               f" — {len(wrong)} of them were NOT refused: a mid-dive read of the "
+               f"flash the live dive file is being written to")))
+        mismatched = [a for a in answered if a[1] == status and a[2].strip() != words]
+        checks.append((
+            "the refusal says the handset's sentence, not a web-only one",
+            not mismatched,
+            f"expected {words!r} from export_lock.h; got "
+            + ", ".join(repr(a[2].strip()[:48]) for a in answered[:3])
+            + ("" if not mismatched else
+               " — a client on either transport should learn the same fact")) )
+
+    checks.append(("the dive closes and the export works again",
+                   bool(closed_ok) and after == 200,
+                   f"DIVE END ack={bool(closed_ok)}, then GET /dive/{slot}.csv -> {after}"))
+    return checks
+
+
+def export_lock_window(host, handset, checks):
+    """Race the web export against the radio teardown, and grade what comes back.
+
+    `DIVE START` takes the AP down, so the usual answer to "can a mid-dive export
+    be witnessed on metal" is no. It can, narrowly: the dive gate flips before the
+    radio action is applied (cmd_router.cpp::startDive posts the dive and only
+    then raises ACT_WIFI), so a station associated at the edge is answered for a
+    few hundred milliseconds. Measured on this bench 2026-11-28: 409 at +73, +146
+    and +237 ms, then the AP stopped answering by +638 ms
+    (logs/race_dive_exportlock_20261128.log).
+
+    The dive is opened over UART2 rather than over the socket, because the socket
+    is what the teardown kills. It is closed again here, and the close is graded.
+    """
+    import urllib.error
+    import urllib.request
+
+    words, status, why = export_lock_words()
+    if words is None:
+        checks.append(("the web export carries the same refusal as the handset",
+                       False, why))
+        return
+
+    def get_csv(slot, timeout=0.4):
+        try:
+            with urllib.request.urlopen(f"http://{host}/dive/{slot}.csv",
+                                        timeout=timeout) as r:
+                return r.status, r.read().decode(errors="replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(errors="replace")
+        except Exception:                                         # noqa: BLE001
+            return None, ""
+
+    ser = open_quiet(handset)
+    time.sleep(1.2)
+    ser.reset_input_buffer()
+    ser.write(b"\r\n")            # flush the controller's line buffer, not ours
+    ser.flush()
+    time.sleep(0.3)
+    ser.reset_input_buffer()
+
+    def cmd(line, window=2.0):
+        ser.write(f"{line}\r\n".encode())
+        ser.flush()
+        end, seen = time.monotonic() + window, []
+        while time.monotonic() < end:
+            l = ser.readline().decode(errors="replace").strip()
+            if l.startswith(("OK", "ERR")):
+                seen.append(l)
+                break
+        return seen
+
+    # A dive left open by an earlier run would make DIVE START answer `ERR dive
+    # active` and the whole race measure nothing. At the surface this answers
+    # `ERR no dive`, which is also the state this leg requires to begin.
+    closed_first = cmd("DIVE END")
+
+    ser.write(b"LOG LIST\r\n")
+    ser.flush()
+    dives, end = [], time.monotonic() + 2.5
+    while time.monotonic() < end:
+        l = ser.readline().decode(errors="replace").strip()
+        if l.startswith("L,"):
+            dives.extend(parse_log_list([l]))
+    newest = newest_dive(dives)
+    if newest is None:
+        ser.close()
+        checks.append((f"a closed dive still downloads (the lock must not close the "
+                       f"case that matters)", None,
+                       "no dive on the board to ask for — run --dive-cycle first"))
+        return
+    slot = newest[0]
+
+    surface_code, surface_body = get_csv(slot, timeout=10.0)
+    surface_rows = [l.strip() for l in surface_body.split("\n") if l.strip()]
+
+    t0 = time.monotonic()
+    started = cmd("DIVE START", window=3.0)
+    print(f"  DIVE START over UART2 -> {started} (surface first: "
+          f"GET /dive/{slot}.csv -> {surface_code})")
+    attempts = []
+    while time.monotonic() - t0 < 2.0:
+        code, body = get_csv(slot)
+        ms = int((time.monotonic() - t0) * 1000)
+        attempts.append((ms, code, body if code is not None else ""))
+        print(f"  +{ms:5d} ms  GET /dive/{slot}.csv -> {code}"
+              + (f" {body.strip()[:48]!r}" if code == status else ""))
+        if code is None:
+            break                 # the AP is gone: no further attempt can land
+
+    ended = cmd("DIVE END", window=3.0)
+    after_code, _b = get_csv(slot, timeout=10.0)
+    print(f"  DIVE END -> {ended}, then GET /dive/{slot}.csv -> {after_code}")
+    checks.extend(grade_export_lock(
+        slot, (surface_code, surface_rows), attempts,
+        any(l.startswith("OK") for l in ended), after_code, words, status))
+    if closed_first and any(l.startswith("OK") for l in closed_first):
+        checks.append(("the leg started from the surface", False,
+                       "DIVE END was acknowledged, so a dive was already open when "
+                       "this leg began: the 'open dive' half of this run is not the "
+                       "dive this leg opened"))
+    ser.close()
+
+
+def selftest_surface():
+    """The surface-log grader, graded. The interesting lie is the one this tool
+    told itself: a stale id vocabulary, correct firmware, and a FAIL line that
+    blamed the board."""
+    tbl = {7: "cal_air", 13: "pre_dive_pass", 16: "pre_dive_fail",
+           17: "continuity_restored", 18: "continuity_lost"}
+    honest = (b"SURFACE,1,3,23,25\n"
+              b"R,23,1795709294,2026-11-26T16:08:14Z,18,continuity_lost,1,0,0,0,0,0,0\n"
+              b"R,24,1795709294,2026-11-26T16:08:15Z,16,pre_dive_fail,3,0,0,0,0,0,0\n"
+              b"R,25,0,clock-unset,99,id99,0,0,0,0,0,0,0\n")
+    unlabelled = honest.replace(b",18,continuity_lost,", b",18,id18,")
+    invented = honest.replace(b",18,continuity_lost,", b",18,battery_ok,")
+    old_trio = {7: "cal_air", 13: "pre_dive_pass", 16: "pre_dive_fail"}
+
+    def bad(checks):
+        return [c[0] for c in checks if c[1] is not True]
+
+    live, why = surface_id_names()
+    out = [
+        ("the reader finds the firmware's named ids (no hand-typed list)",
+         bool(live) and len(live) >= 4, why or f"{sorted(live or {})}"),
+        ("a correctly labelled append-only id is not a failure",
+         not bad(grade_surface_body(honest, tbl)), bad(grade_surface_body(honest, tbl))),
+        ("the stale three-id table this tool used to carry reddens — the witnessed bug",
+         bool(bad(grade_surface_body(honest, old_trio))),
+         bad(grade_surface_body(honest, old_trio))),
+        ("an id the firmware names, rendered as `id<n>`, reddens",
+         bool(bad(grade_surface_body(unlabelled, tbl))), bad(grade_surface_body(unlabelled, tbl))),
+        ("a name the firmware never gives reddens",
+         bool(bad(grade_surface_body(invented, tbl))), bad(grade_surface_body(invented, tbl))),
+        ("an empty vocabulary is caught, not treated as 'nothing to check'",
+         bool(bad(grade_surface_body(honest, {}))), bad(grade_surface_body(honest, {}))),
+    ]
+    return out
+
+
+def selftest_export_lock():
+    """The lock's grader, graded on captures that lie. Without these the leg is a
+    print: a run that caught no window, accepted a mid-dive read, or answered with
+    a sentence nobody published would still look like a pass."""
+    W, S = "export locked in dive", 409
+    good = grade_export_lock(
+        3, (200, ["DIVE,3,1795894610,3,3,2026-11-28T19:36:50Z"]),
+        [(73, S, W), (146, S, W)], True, 200, W, S)
+    rows200 = grade_export_lock(
+        3, (200, ["DIVE,3,1,0,0,clock-unset"]),
+        [(80, 200, "DIVE,3,1,0,0,clock-unset")], True, 200, W, S)
+    rew = grade_export_lock(
+        3, (200, ["DIVE,3,1,0,0,clock-unset"]),
+        [(80, S, "dive in progress")], True, 200, W, S)
+    silent = grade_export_lock(
+        3, (200, ["DIVE,3,1,0,0,clock-unset"]),
+        [(40, None, "")], True, 200, W, S)
+    stuck = grade_export_lock(
+        3, (200, ["DIVE,3,1,0,0,clock-unset"]),
+        [(80, S, W)], False, 409, W, S)
+    surface_dead = grade_export_lock(
+        3, (503, []), [(80, S, W)], True, 200, W, S)
+
+    def bad(checks):
+        return [c[0] for c in checks if c[1] is not True]
+
+    out = []
+    out.append(("the honest capture grades green", not bad(good), bad(good)))
+    out.append(("a mid-dive 200 reddens the lock check (the read of a live file)",
+                bool(bad(rows200)), bad(rows200)))
+    out.append(("a reworded refusal reddens the vocabulary check",
+                bool(bad(rew)), bad(rew)))
+    out.append(("a run that caught no window is NOT a pass",
+                any(c[1] is None for c in silent) and not any(c[1] is False for c in silent),
+                f"{[c[1] for c in silent]}"))
+    out.append(("a dive that never closed reddens the last check",
+                bool(bad(stuck)), bad(stuck)))
+    out.append(("a surface export that fails is reported, not hidden by the lock",
+                bool(bad(surface_dead)), bad(surface_dead)))
+    return out
+
+
 def sh(cmd):
     try:
         return subprocess.run(cmd, shell=True, capture_output=True, text=True,
@@ -1263,6 +1565,10 @@ def main() -> int:
                     help="open a dive from the WebSocket and prove the radio goes "
                          "down under the client and comes back (needs --handset: "
                          "the web cannot close the dive that switched it off)")
+    ap.add_argument("--export-lock", action="store_true",
+                    help="race GET /dive/<n>.csv against the dive's radio teardown: "
+                         "an open dive must refuse with the handset's own sentence, "
+                         "and the same URL must answer rows again at the surface")
     ap.add_argument("--selftest", action="store_true",
                     help="grade the dive identity-row grader on known-good and "
                          "lying rows; no board, no ports, no network")
@@ -1271,7 +1577,8 @@ def main() -> int:
     if args.selftest:
         fails = 0
         for name, ok_, detail in [*selftest_identity(), *selftest_scrub(),
-                                  *selftest_page()]:
+                                  *selftest_page(), *selftest_surface(),
+                                  *selftest_export_lock()]:
             print(f"  [{'PASS' if ok_ else 'FAIL'}] {name}"
                   + ("" if ok_ else f": {detail}"))
             fails += 0 if ok_ else 1
@@ -1323,6 +1630,20 @@ def main() -> int:
         print(f"--- dive cycle from the browser ({args.host})")
         before = len(checks)
         dive_cycle(args.host, args.handset, checks)
+        for name, ok, detail in checks[before:]:
+            print(f"  [{mark(ok)}] {name}" + (f": {detail}" if detail else ""))
+
+    if args.export_lock:
+        # Last, on purpose: --dive-cycle has by then left a dated, closed dive for
+        # this leg to ask for, and the surface is back up to answer it.
+        print(f"--- the dive lock on GET /dive/<n>.csv ({args.host})")
+        before = len(checks)
+        if not args.handset:
+            checks.append(("--export-lock needs --handset", False,
+                           "the dive must open on UART2: the socket this leg asks "
+                           "over is the thing the teardown kills"))
+        else:
+            export_lock_window(args.host, args.handset, checks)
         for name, ok, detail in checks[before:]:
             print(f"  [{mark(ok)}] {name}" + (f": {detail}" if detail else ""))
 

@@ -388,7 +388,10 @@ older forks' download URLs are dead):
     across threads per the A5e rule: no decision hangs on a chart.
   **Not built yet:** the service worker.
 - `GET /dive/<n>.csv` answers the same dive file as `LOG EXPORT <n>`, through
-  the same session lock, as a file download for the browser.
+  the same session lock, as a file download for the browser. It is dive-locked
+  exactly like the handset command (decision 2026-11-28): while a dive is open it
+  answers `409 export locked in dive`, the same sentence as the handset's `ERR`,
+  with the rule and the words owned by `src/comms/export_lock.h`.
 - Task layout: `async_tcp` is pinned to **core 0** (with the WiFi driver) so
   core 1 keeps control (prio 22), handset (12) and HUD, and the sensor task
   (24) still preempts it. It is deliberately **not** registered with TWDT: a

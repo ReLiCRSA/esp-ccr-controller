@@ -211,18 +211,48 @@ absent pack — and it was blocked by the floor itself until 2026-11-27, because
 refused every pre-dive on a 3.7 V pack whether the sense path worked or not.
 
 
-### P2 — flash contention mid-dive, from the web export only
+### P2 — flash contention mid-dive, from the web export only — **closed as a policy, 2026-11-28**
 
-The handset half of this is closed (Round E item 3): `LOG EXPORT`
-is refused mid-dive, witnessed on metal both ways. `/dive/N.csv` deliberately still reads
-the flash during a dive and **has never been measured in a dive** — every storm this repo
-has (`tools/web_storm.py`, 4/8/16/24 clients, BENCH.md's table) ran at the surface, where
-the control cycle held at 4–9 ms. The highest `worst=` anywhere in the repo's logs is
-**505 ms**, also at the surface and from a different cause (P3).
+The handset half of this was already closed (Round E item 3): `LOG EXPORT` is
+refused mid-dive, witnessed on metal both ways. `/dive/N.csv` was the open half:
+it read the flash during a dive and **had never been measured in a dive** — every
+storm this repo has (`tools/web_storm.py`, 4/8/16/24 clients, BENCH.md's table)
+ran at the surface, where the control cycle held at 4–9 ms. The highest `worst=`
+anywhere in the repo's logs is **505 ms**, also at the surface and from a
+different cause (P3).
 
-**To close it:** the same harness with a dive running, and a `worst=` number to compare
-with the 1500 ms budget and the 3011–3061 ms expiry. Decide from the number: lock the web
-export too, or document the margin.
+Driving the measurement found out why nobody had it, and then found the number was
+almost unmeasurable rather than unmeasurable. `DIVE START` takes the AP down
+(`cmd_router.cpp::startDive` — `wifiOn_ = false`, restored at DIVE END only if the
+diver had it on) and `WIFI ON` is itself refused mid-dive, so the only client that
+can ask is one that was associated at the dive edge, and only for the time it takes
+the radio action to land. Measured, 2026-11-28: the request is answered inside a
+window of roughly **0.3 s** after the dive edge (`409` at +146, +251 and +309 ms),
+and the AP has stopped answering by **+710 ms**
+(`logs/webprobe_exportlock_20261128_run4.log`). A whole-dive read that has to
+stream tens of kilobytes cannot complete in that window, so a `worst=` sample from a
+mid-dive export is not something this bench can produce on purpose — and every
+storm row in BENCH.md is a surface storm.
+
+The decision taken in place of the number, in the same shape that closed the
+handset half: **the web route is dive-locked too** — `409` with the body
+`export locked in dive`, the same words as the handset's `ERR export locked in
+dive`, one header owning both (`src/comms/export_lock.h`). The exposure was narrow,
+but it was **bounded only by a radio policy three modules away** — one that never
+claimed to be guarding the dive file, whose `WIFI OFF DEPTH` latch is a user
+setting, and whose teardown lands asynchronously. That is not a safety boundary.
+The configuration is now unreachable by policy **at the route**.
+
+**Witnessed where.** Metal: `tools/web_probe.py --handset <port> --dive-cycle
+--export-lock` grades four claims — a closed dive downloads (200, 8 rows), an open
+dive refuses (three 409s inside the window), the refusal carries the handset's
+sentence, read out of `export_lock.h` rather than retyped in the tool, and the dive
+closes and the export works again. A run that catches no window reports itself not
+evaluated; it is not a pass. Host: `test/test_exportlock` (6 cases) grades the
+rule, the shared vocabulary, the refuse-before-you-allocate ordering, and that
+neither caller re-types the sentence; `logs/exportlock_mutation_20261128.log` names
+the eleven mutations and what each reddened (one of them, round 2's M2, mutated
+nothing and the log says so — round 3 re-measured it in the right direction).
 
 
 ### P3 — nothing stress-tests the control cycle toward the watchdog
@@ -557,6 +587,32 @@ made to name our bus, while the two `requestFrom` call sites in this repo are
 "that line again" into an attributable event. A host test can pin the sentence; whether it
 ever fires needs the console.
 
+### P11 — `web_probe`'s transport comparison loses one answer and then reports every
+later one as a firmware disagreement
+
+`compare_transports` sends the same command over `/ws` and UART2 back to back and
+compares the answers. On 2026-11-28 an answer window was missed part-way through the
+phase (`GET CALAIR` over the web: 0 lines, marker `None`) and every pair after it
+then carried the **previous** command's answer: `GET SCHEMA` "answered" `ERR out of
+range` (the reply to the `SET SP2=2.5` before it), `GET FAULT` arrived with `GET *`'s
+marker `#36`, and so on — 13 of the phase's 15 pairs red in one run, 4 in the next
+(`logs/webprobe_exportlock_20261128_run3.log`, `_run4.log`). The board's answers were
+all present and correct: the sequence is shifted by exactly one window, which is the
+failure BENCH.md's web section already names ("replies attributed to the next command
+and all eight equality checks failed on good firmware"). What is missing is the
+recovery: the phase cannot notice the shift — a shifted window is self-consistent, its
+line count matching the marker it ends on — so one lost answer becomes a phase-wide
+red and the run says nothing about the pairs that were fine. Not firmware, and not the
+dive-lock work: the page legs and `--export-lock` went green in the same runs.
+
+**To close it:** make each pair independent rather than trying to detect the slip — a
+fresh WebSocket per command (the handshake is a few ms and the tool already builds
+one), or at least a re-handshake after an empty window — so an answer lost in flight
+cannot move into the next command's window; and have the phase report `window lost at
+command k, N pairs not compared` as a not-evaluated state rather than as red pairs
+whose detail reads like the two transports disagreeing. Host grading follows the
+sibling pattern: `--selftest` over planted shifted transcripts, like `selftest_scrub`.
+
 ---
 
 ## 2. The finding index
@@ -585,7 +641,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the design sheet's mock wire lines | a design that showed success the firmware refused | **closed** | the mock lines are graded as wire lines; `test_designwire` pins that the design shows `ERR not implemented` | §D5 |
 | the clamp verdict was console-only (batch B open 2) | `GET GF_LOW` answered what was typed while the chain ran the clamped pair | **closed** | event id 19 carries the verdict; witnessed end to end on metal | §B2, §E1 |
 | `pulses` on event rows was always 0 (batch B open 4) | a column read and written nowhere | **closed** (metal witness open, §1 P5) | real per-cycle windows, one owner, `M,` the only total | §E2 |
-| `LOG EXPORT` dive-lock policy undecided (batch B open 5) | the policy was open | **closed as a policy** (the web route's margin is §1 P2) | refused mid-dive, with the refusal witnessed; `/dive/N.csv` deliberately left unlocked | §E3 |
+| `LOG EXPORT` dive-lock policy undecided (batch B open 5) | the policy was open | **closed as a policy, on both transports** (the web route was locked on 2026-11-28; §1 P2) | refused mid-dive, with the refusal witnessed on the handset; `/dive/N.csv` now refuses the same way — `409` with the same words, graded by `test/test_exportlock`. The mid-dive web request is answered only inside ~0.3 s of the dive edge, before the radio teardown lands, and `web_probe --export-lock` grades that window (`logs/webprobe_exportlock_20261128_run4.log`); the same narrowness is why the `worst=` number this item asked for cannot be produced on purpose (§4.3) | §E3 |
 | the warm-up gate had no native coverage (batch A residual) | a safety-relevant gate tested only by reading it | **closed** | `util::WarmupGate` is host-tested, and reading it found a second bug (§5) | §A, §E4 |
 | are the seqlock fences load-bearing? (batch A residual) | a claim with no measurement either way | **measured at both ends; necessity still open, §1 P4** | `env:native_o2` gate + `tools/fence_probe.cpp` counterfactual | §E5 |
 | the config box's payload size (batch C open item) | unmeasured size, undecided shape | **open by decision (§1 P8)** | measured: 284 B, ~1.1 KB for the box; three shapes and the recommendation recorded | §E7 |
@@ -2057,12 +2113,30 @@ M-3 closed. Three implementation shapes and the reader field lists are written o
 Round E item 7; the decision, taken on the bench, was to leave it and pick a shape in a
 later session. **Still open as §1 P8** — the measurement closed the worry, not the item.
 
-### 4.3 `/dive/N.csv` — deliberately left unlocked (Round E item 3)
+### 4.3 `/dive/N.csv` — left unlocked (Round E item 3), **reversed 2026-11-28**
 
-`LOG EXPORT` (the handset path) is refused mid-dive; the web's dive export is not, and
+`LOG EXPORT` (the handset path) is refused mid-dive; the web's dive export was not, and
 that asymmetry is a decision, not an oversight: the handset path was the one the bench
 could drive during a dive, and the refusal is witnessed. The web route's exposure during a
 dive is **still open as §1 P2** and needs a number before it gets a policy.
+
+That paragraph is what this section said until 2026-11-28, and it stays here because the
+reasoning in it was the reasoning of the day. The direction has changed and a premise
+fell out while driving it: the exposure was real but **tiny, and bounded only by a radio
+teardown**. `DIVE START` flips the dive gate and only then raises the radio action, so a
+station associated at the dive edge is answered for a few hundred milliseconds —
+measured: 409s at +146/+251/+309 ms, no answer by +710 ms
+(`logs/webprobe_exportlock_20261128_run4.log`). Before the lock, those were requests
+that read the flash the live dive file is being written to. What stood between a
+diver's browser and that read was an asynchronous radio policy in another module, whose
+`WIFI OFF DEPTH` latch is a user setting and which never claimed to guard a dive file.
+So the number §1 P2 asked for is not hard to measure, it is unmeasurable **on purpose**,
+and the item closes the same way Round E closed the handset half: by policy, now at the
+route itself. `GET /dive/<n>.csv` answers
+`409 export locked in dive`, the same sentence as the handset's `ERR export locked in
+dive`, and `src/comms/export_lock.h` is the single owner of that rule and that wording;
+`test/test_exportlock` grades it on the host and `web_probe --export-lock` on metal. What Round E decided — policy rather than an
+unobtainable number — is what this follows. Only the direction changed.
 
 ### 4.4 The seqlock fences — kept, with the necessity claim withdrawn (Round E item 5)
 
@@ -2123,6 +2197,9 @@ who has to catch the next one.
 | a dive-file grader that printed **PASS** while the file contained `M,` total 0, and a pulse witness that would have reported a PASS on a dive that injected nothing | both now say so: `tools/hw_accept.py` prints a vacuity note when the total is 0, and `tools/pulse_witness.py` exits **2** rather than print a vacuous PASS. A check that cannot witness anything must say so | Round E item 2's follow-up |
 | "`tools/float_audit.py` is in the gate" (BENCH.md's gate list, where it has been since the float bug came back the first time) | the list was true and the practice was not: the battery build was flashed on 2026-11-28 carrying `floor %.2f V, ceiling %.2f V` in a **SensorTask** `printf` — a violation of the rule, produced while the rule was open in the same session. The audit was run *after* the flash, when it found the violation; nothing had stopped the flash. `vbat=34.71` on this very bench is the reason that task's stack matters. What closed it is a hook, not a reminder: `tools/upload_gate.py` runs the audit as a pre-action on the upload target, witnessed reddening a planted `%.2f` with **no `Wrote` line** while the same tree still built | C2, "And the flash does it for you" |
 | "the settings table in `docs/HANDSET_PROTOCOL.md` §6 documents the keys the board has" | it documented 30 of 36 keys, and published `VBAT_MIN` as type F with default 10.5 and band 3.0 to 30.0 after that key had been re-derived from the chemistry — a table a handset builder would build against and the parser would refuse. Nothing graded it, even though §4's flags table has had a doc-vs-code join since Round D | `test_the_published_settings_table_matches_the_registry_it_documents`, mutation-checked by editing the doc (old row, drifted registry default, deleted row — each reddens it by key name) |
+| "the web's `/dive/N.csv` is deliberately **not** locked: that transport never blocks the handset pump, `async_tcp` is unregistered from the watchdog by design" (HANDSET_PROTOCOL.md §5, REVIEW §2 and §4.3, BENCH.md's dive-CSV item, and `cmd_router.cpp`'s own comment — the same sentence carried in four places) | three things fell out of going to measure the thing that sentence excused. (1) The reason is about the handset pump; the cost of an export is the SPI flash the live dive file is being written to, and that cost lands on whichever task asks. (2) The exposure it called a decision was **bounded by the wrong thing**: `DIVE START` does `wifiOn_ = false` (`cmd_router.cpp::startDive`) and `WIFI ON` is itself refused mid-dive, so the only client that can ask is one associated at the dive edge, and only until the radio teardown lands — measured at +146/+251/+309 ms answered, silent by +710 ms. Those requests would have read the live dive file's flash. The boundary was an asynchronous radio policy three modules away, one whose `WIFI OFF DEPTH` latch is a user setting and that never claimed to guard a dive file. (3) That retires the premise of §1 P2's owed number: no harness here can put a web export inside a dive, so every storm row in BENCH.md is a surface storm, and the item closes by policy rather than waiting for a measurement that cannot be taken | closed 2026-11-28: `src/comms/export_lock.h` owns the rule and the sentence for both transports; `GET /dive/<n>.csv` answers `409 export locked in dive` before it allocates or seeks; `test/test_exportlock` (6 cases, 936/936 host suite at `-O0` and `-O2`) plus `logs/exportlock_mutation_20261128.log` — eleven named mutations, one of which turned out to mutate nothing and is recorded saying so rather than quietly dropped |
+| "a mid-dive 409 has no metal artifact and cannot be given one: the radio is down for the whole dive" — written earlier on 2026-11-28 into BENCH.md, REVIEW §2 and §4.3, and `export_lock.h`'s own header, in the same session as the lock itself | the socket does die, and the claim came straight out of `web_probe --dive-cycle` printing `unreachable after 0.5s`. But **0.5 s is that tool's polling period, not a bound on the board**. Racing the teardown instead of polling it — open the dive on UART2, fetch immediately — answers: `409` at +146, +251 and +309 ms, silence by +710 ms. The gap is real because `startDive` posts the dive gate *before* raising `ACT_WIFI` | the `--export-lock` leg of `tools/web_probe.py` (4 checks: `logs/webprobe_exportlock_20261128_run4.log`; the first drive of it, before it was a leg, is `logs/race_dive_exportlock_20261128.log`), and the four places that said "cannot be witnessed" rewritten around the measured window. The lesson is §1's, aimed at this file: a number that came from a poll interval is a resolution, not a fact |
+| "`surface.csv names unknown ids instead of hiding them` — a FAIL the bench reported against firmware that was right" | `tools/web_probe.py` carried its own `{"7": cal_air, "13": pre_dive_pass, "16": pre_dive_fail}` table while the firmware had appended 17 and 18 (`EVT_CONT_RESTORED`, `EVT_CONT_LOST`): the board labelled the row correctly, the tool called it unnamed, and the check had been green for months because the bench had no continuity records to label. Third occurrence of the same shape in this repo — the settings table, the FLAGS pills, now this | `surface_id_names()` parses the firmware's two tables (`divelog.h`'s `EVT_* = n`, `divelog.cpp::surfaceName`'s `case` arms) instead of copying them; `--selftest` feeds the stale three-id table back and it reddens, so the class is graded and not just fixed; the FAIL line is gone from the live run (`logs/webprobe_exportlock_20261128_run4.log`: 83 checks, 4 failures, none of them the vocabulary) |
 | a date the bench's own clock contradicts | six doc lines written today — four in REVIEW.md, two in BENCH.md — read **2026-11-29**. `date` here says 2026-11-28, and so do all three commits those lines describe (`702067e`, `666b852`, `56256ab`). Nothing checks a date, so the error would have outlived the session that made it — the same family as the `src/main.cpp:1373` citation that had drifted onto a comment while the constant it named lives at `include/config/defaults.h:223` | corrected in place: all six dates to 2026-11-28, and the drifted citation replaced with the two lines that actually enforce the budget (`defaults.h:223`, `main.cpp:1524`/`:1543`). Found by running `date` before quoting the notes, which is the rule in §1 applied to my own working memory |
 | "the console cries `requestFrom(): … Error -1` every ~6 s on a healthy bench" — said in this session, and nearly repeated into a doc draft | counted instead of reasoned: the repo's four acceptance captures carry the line **once per boot** (the LPS28 two-address probe, `src/sensors/lps28.cpp:15`, on a board whose chip sits at `0x5D`), and the only recurrence anywhere is pairs every ~25 s in `logs/soak_20261122_094738.log` — a run from the day before the LPS28DFW was fitted, where an unlocked arbiter recirculating is correct behaviour. No log shows a ~6 s cadence, and the `i2cerr=0 fresh=111` half of the sentence came from a tail that was never captured | §1 P10 rewritten around the counts, and the claim marked as an observation the bench owes a capture for rather than a finding it owes a fix for. Two other attributions fell out of the same count: the line is not the removed depth chip (`firmware.map` has 0 `BMP085` symbols), and `Wire.cpp:532` was the wrong core line — this core logs it at `Wire.cpp:499` |
 | the reply-window rule recorded as **closed** — "nine host cases grade two consecutive windows and five planted mutations each reddened a case" (this file's own §2 row, `240652a`) | the rule's first live drive disproved the sufficiency of that evidence, not the rule: the drain's only exit was a silent line and a bench with 2 Hz telemetry never goes silent, so `GET *`'s drain ran 801 s without ending (`logs/stall_repro_run2_stdout.log`, last console line `[801.32s]`; two earlier full batteries killed with the console log frozen at its 2260 B boot flush and no phase log written at all). The host suite is **structurally** blind to this class: every fixture is a finite list, so its last read answers `""` — the exact courtesy a live bench never extends | `a7fa5b1`: the drain bounded twice (the window's deadline re-checked inside the loop, and at most 10 consecutive stepped-over non-family lines — a family is ONE `write()`, so at 2 Hz ten volunteered lines means it is over), plus a 4000-line never-quiet fixture whose bound is asserted as a literal so widening the constant cannot mutate the test green. Three further mutations reddened exactly their named cases. §2's row rewritten to say what the nine cases could not see |

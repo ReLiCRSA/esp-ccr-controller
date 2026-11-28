@@ -54,6 +54,9 @@ legend{color:var(--accent);font-weight:700;padding:0 6px;font-size:14px}
 .set{display:grid;grid-template-columns:1fr 132px;gap:10px;align-items:center;padding:6px 0}
 .set .lab{font-size:14px}.set .rng{color:var(--dim);font-size:12px}
 .set.locked .lab::after{content:" \1F512";color:var(--warn);font-size:12px}
+/* A dive that is open cannot be exported. Style only — the control still works,
+   and the board's 409 says why in the words this element already carries. */
+a.diveexport.divelock,button.diveexport.divelock{opacity:.45;text-decoration:line-through}
 #log{background:#0e141b;border:1px solid var(--line);border-radius:10px;padding:10px;
 font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap;min-height:120px;max-height:46vh;overflow:auto;margin:0}
 form.cmd{display:flex;gap:8px;margin-top:10px}
@@ -490,12 +493,25 @@ function save(key,inp,flags){
     if(key.indexOf("AP_")===0) toast("AP name/password apply after the next radio restart","ok");
   });
 }
+// The refusal's words, as the board says them (src/comms/export_lock.h is the
+// owner; a test pins this copy to it). One place, so a reword cannot half-land.
+var EXPORTLOCKED="export locked in dive";
 function lockSettings(){
   document.querySelectorAll(".set").forEach(function(w){
     var i=w.querySelector("input"); if(!i) return;
     var locked=diveActive&&w.dataset.lock==="1";
     w.classList.toggle("locked",locked);
     if(locked) i.setAttribute("disabled",""); else i.removeAttribute("disabled");
+  });
+  // The dive-list export controls follow the same state the board refuses on.
+  // Style and tooltip only: the link stays live so a click still gets the board's
+  // answer. The words are the board's own, verbatim — comms/export_lock.h owns
+  // them and the page cannot include that header, so test/test_exportlock is what
+  // keeps this copy from drifting.
+  document.querySelectorAll(".diveexport").forEach(function(w){
+    w.classList.toggle("divelock",diveActive);
+    if(diveActive) w.setAttribute("title",EXPORTLOCKED);
+    else w.removeAttribute("title");
   });
 }
 
@@ -512,9 +528,17 @@ function refreshDives(){
       var f=l.split(","), slot=+f[1], ep=+f[2], seq=f.length>3?+f[3]:0;
       var when=ep>100000?new Date(ep*1000).toLocaleString()
                         :"no clock at that start";
+      // The export controls carry the dive lock the board enforces: greyed while
+      // a dive is open, and titled with the board's own words rather than a
+      // page-invented sentence (comms/export_lock.h owns them). The title is set
+      // by lockSettings() and only while locked — a tooltip that explains a lock
+      // which is not there is its own small lie. Clicking anyway is allowed: the
+      // answer is a 409 carrying those same words, and showDive renders it. The
+      // grey is a hint, not a second rule.
       h+="<tr><td>"+slot+"</td><td>"+when+"</td><td>"+(seq>0?seq:"&#8212;")+
-         "</td><td><button class='act' data-slot='"+slot+
-         "'>view</button> <a class='act' style='display:inline-block;padding:12px' href='/dive/"+
+         "</td><td><button class='act diveexport' data-slot='"+slot+
+         "'>view</button> <a class='act diveexport' "+
+         "style='display:inline-block;padding:12px' href='/dive/"+
          slot+".csv'>csv</a></td></tr>";
     });
     $("divelist").innerHTML=h+"</table>";
@@ -607,7 +631,22 @@ function refreshHist(){
 }
 function showDive(slot){
   var v=$("diveview"); v.hidden=false; v.innerHTML="loading dive "+slot+"&#8230;";
-  fetch("/dive/"+slot+".csv").then(function(r){ return r.text(); }).then(function(txt){
+  fetch("/dive/"+slot+".csv").then(function(r){
+    // A refusal is a verdict, not a file. While a dive is open the route answers
+    // 409 with "export locked in dive" - the same words the handset's ERR carries
+    // (comms/export_lock.h owns both). Handing that body to the CSV parser below
+    // would render "no readable records", which reads as an empty dive instead of
+    // the reason the board just gave.
+    return r.text().then(function(t){ return {ok:r.ok, status:r.status, txt:t}; });
+  }).then(function(res){
+    if(!res.ok){
+      v.innerHTML="<h3 style='margin-top:0'>dive "+slot+"</h3><div class='hint'>"+
+        (res.txt||("HTTP "+res.status))+" &#183; a dive that is still open cannot be "+
+        "read back, on this page or over the handset. Close it with END DIVE, or read "+
+        "it after the surface.</div>";
+      return;
+    }
+    var txt=res.txt;
     var snaps=[],meta=null,evts=[];
     txt.split("\n").forEach(function(l){
       var f=l.split(",");

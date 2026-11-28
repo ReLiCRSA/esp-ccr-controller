@@ -320,7 +320,7 @@ WebSocket opens, so a phone at the surface is normally the one setting it.
 | Command | Answer |
 |---|---|
 | `LOG LIST` | `OK` then zero or more `L,<slot>,<epoch>,<seq>` lines, **newest-written first** (by `<seq>`; unsequenced legacy dives list last, slot-descending) |
-| `LOG EXPORT n` (n = 1..10) | `OK` then the dive as lines: `DIVE,<slot>,<startEpoch>,<codec_version>,<row_format>,<iso_utc>` followed by `S,` snapshot rows, `E,` event rows and one `M,` totals row (format §5). **Refused mid-dive**: `ERR export locked in dive` (decision 2026-11-27 — an export streams off the same flash the live dive file is being written to; see §5). `LOG LIST` stays open, and the web's `/dive/N.csv` is not locked (§5) |
+| `LOG EXPORT n` (n = 1..10) | `OK` then the dive as lines: `DIVE,<slot>,<startEpoch>,<codec_version>,<row_format>,<iso_utc>` followed by `S,` snapshot rows, `E,` event rows and one `M,` totals row (format §5). **Refused mid-dive**: `ERR export locked in dive` (decision 2026-11-27 — an export streams off the same flash the live dive file is being written to; see §5). `LOG LIST` stays open, and since 2026-11-28 the web's `/dive/N.csv` obeys the same rule — `409 export locked in dive` (§5) |
 
 The fourth `L,` field, `<seq>`, is the dive sequence: the order dives were
 written, 1 upward, `0` = unknown (files written before 2026-11-24). Without
@@ -768,10 +768,37 @@ stream resetting a mid-dive controller once. The review asked how slow the
 control cycle gets when exports race a dive's row writes; the answer chosen is
 policy rather than a measured number: **that configuration is unreachable** —
 a closed dive can be exported, a live one cannot. `LOG LIST` stays open (ten
-slot headers, one bounded scan). The web's `/dive/N.csv` route is deliberately
-not locked: that transport never blocks the handset pump, `async_tcp` is
-unregistered from the watchdog by design (PLAN 9), and the route already
-refuses honestly under load (`503 "no memory for export"`).
+slot headers, one bounded scan).
+
+**The web's `GET /dive/<n>.csv` is dive-locked as well** (decision 2026-11-28,
+which reverses what this section said until then — "the web's `/dive/N.csv`
+route is deliberately not locked: `async_tcp` is unregistered from the
+watchdog"). That excuse is about the handset pump; the cost of an export is the
+SPI flash the live dive file is being written to, and that cost lands on
+whichever task asks. A client on either transport now learns the same fact in
+the same words: `GET /dive/<n>.csv` answers `409` with the body
+`export locked in dive`, which is the body of `ERR export locked in dive`
+without the `ERR `. One header, `src/comms/export_lock.h`, owns the rule and the
+sentence; `test/test_exportlock` grades that neither caller re-types it and that
+the web route refuses before it allocates or seeks. The route still refuses
+honestly under load (`503 "no memory for export"`) — that is a different answer,
+for a different reason, and it comes after the lock.
+
+Be honest about what was reachable before: the window was **narrow, and bounded by
+the wrong thing**. `DIVE START` does take the AP down (`cmd_router.cpp::startDive`)
+and `WIFI ON` is itself refused mid-dive, but `startDive` posts the dive gate before
+it raises the radio action, so a station associated at the dive edge is answered for
+a few hundred milliseconds — measured 2026-11-28: `409` at +146, +251 and +309 ms,
+no answer by +710 ms. Before this rule, those were reads of the flash the live dive
+file is being written to, guarded by nothing but an asynchronous radio policy in
+another module. That is why the lock now sits at the route: a route whose dive
+safety is borrowed from a radio policy that is free to change is a route that
+reopens the day it does. At the surface nothing changed, and that half is witnessed
+too: the same URL answers 200 with the dive's rows immediately before the dive and
+immediately after it (`tools/web_probe.py --dive-cycle --export-lock`, four checks,
+`logs/webprobe_exportlock_20261128_run4.log`). `LOG LIST` stays open on the web too,
+and the page greys a dive row's export controls while a dive is open, titling them
+with the board's own words — clicking still gets the board's answer.
 
 **`E,` rows are ambiguous inside an export, on purpose and by shape.** An
 exported event row is `E,<t_s>,<id>,<value>` — byte-identical to the live event

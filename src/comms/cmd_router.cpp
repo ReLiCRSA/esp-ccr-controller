@@ -9,6 +9,7 @@
 #include "cmd_router.h"
 
 #include "comms/flags.h"
+#include "comms/export_lock.h"
 #include "util/numfmt.h"
 
 #include <cstdio>
@@ -765,11 +766,17 @@ void CommandRouter::exec(const char* line, Response& r) {
             // (exports racing a dive's row writes) unreachable by policy:
             // a closed dive can be exported, a live one cannot. `LOG LIST`
             // stays open — ten slot headers are one bounded scan, not a stream.
-            // The web's /dive/N.csv route is deliberately NOT locked: that
-            // export never touches the handset pump, async_tcp is unregistered
-            // from the watchdog by design (PLAN 9), and the route already
-            // refuses honestly (503 "no memory for export") under load.
-            if (loop_.diveActive()) { replyErr(r, "export locked in dive"); break; }
+            // The rule and the words live in export_lock.h, and since 2026-11-28
+            // the web's /dive/<n>.csv obeys them too: the sentence that used to
+            // excuse leaving it open ("async_tcp is off the watchdog") is about
+            // the handset pump, not about the flash read — and the route was
+            // only ever closed by the radio policy three modules away, which is
+            // not this rule's job to rely on.
+            {   // braces: a `const` here would otherwise sit in scope of the
+                // case labels below it (g++ calls that a jump to a case label)
+                const exportlock::Decision xdec = exportlock::decide(loop_.diveActive());
+                if (xdec.locked) { replyErr(r, xdec.words); break; }
+            }
             logExportIdx_ = cmd.logIndex;
             r.actions |= ACT_LOG_EXPORT;
             replyOk(r);

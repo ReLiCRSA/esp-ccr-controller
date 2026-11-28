@@ -463,7 +463,8 @@ attempt, and part of that pass-to-pass spread was the counting defects in the
 next section rather than the radio.
 
 One client-side count that IS controller-side: the exports answered
-`503 "no memory for export"` (`web_server.cpp:288`) when the file would not fit in
+`503 "no memory for export"` (`src/comms/web_server.cpp:307`; the surface-CSV route's
+identical refusal is `:339`) when the file would not fit in
 RAM — 10 of the 101 answers in that pass. The web layer refuses honestly instead of
 truncating a dive export, which is the designed behavior and now has a bench
 observation behind it.

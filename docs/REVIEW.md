@@ -1624,9 +1624,12 @@ the safety claim rests on the board-side columns above.
 > and docs/REVIEW.md §5 have the corrected instrument and its counts.
 
 One client-side answer that *is* the controller's: 10 of those 101 were
-`503 "no memory for export"` (`web_server.cpp:288`) — the web layer refusing to
+`503 "no memory for export"` (`web_server.cpp:307` — re-pointed 2026-11-28: this sentence
+was written when the refusal sat at `:288`, and the dive-lock change in `6a83dd9` pushed
+it down; the surface-CSV route's identical refusal is `:339`) — the web layer refusing to
 build an export it cannot hold in RAM, which is the designed degradation and now
-has a bench observation behind it.
+has a bench observation behind it. It has been seen under load since: 6 of 62 answers in
+`logs/storm_twotransport_20261128_c8c.log`, which is what queued §1 P12.
 
 What the storm does *not* cover, said plainly: the board was at the surface (no
 dive, so no dive rows were being written while the exports were read), and the

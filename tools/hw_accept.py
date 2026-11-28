@@ -395,6 +395,16 @@ HB_CYCLE_RE = re.compile(r"worst=(\d+) logskip=(\d+) surfskip=(\d+) contskip=(\d
 # so 800 ms sits well above every legitimate cost and well below the reboot.
 HB_WORST_CYCLE_MS = 800
 
+# That record, as a constant rather than as prose: it is the OTHER boundary of the
+# grade. A ceiling below the worst cycle a healthy bench has ever produced stops
+# being a stall warning and starts being a failure of a board that is fine.
+# web_storm.py grades `worst=` under load against HB_WORST_CYCLE_MS above and cites
+# this number in its own floor message, so the provenance lives here once instead of
+# being typed into a second tool (docs/REVIEW.md §2, "the same number written three
+# times"). Source of the measurement: logs/accept_20261127_122109_watch.log, a
+# `CAL AIR` leg.
+MEASURED_WORST_RECORD_MS = 505
+
 # Batch D: the applied-rules generation pair, appended after contskip= (again
 # append-only). `<published>/<chain>` is how many control-configuration
 # generations the settings path has published since boot, and which one

@@ -94,6 +94,15 @@ tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export
                                  # dive-lock legs are green.
 tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page +
                                  # surface-log + export-lock graders, no board: 48 cases
+tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no board and
+                                 # no radio: the stall-grade join (the ceiling is
+                                 # hw_accept's, read against `TASK_STALL_CONTROL_MS` from
+                                 # `defaults.h`, an operator override above that budget
+                                 # reddens the run), the request classifier (an answer on
+                                 # a keep-alive socket counts as ANSWERED, which it did
+                                 # not), the shape-derived answer floor, and the handset
+                                 # export leg: 46 cases. Its 34 named mutations are in
+                                 # logs/stormgrade_mutation_20261128.log
 tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 5 fixtures
 ```
 
@@ -394,7 +403,26 @@ purpose — which is why that item (docs/REVIEW.md §1 P2) closed as a policy:
 ```
 ~/.platformio/penv/bin/python tools/web_storm.py --seconds 40 \
     --console /dev/ttyUSB0 --nmcli-profile ESP-CCR-3828 --log logs/storm.log
+
+# and, since 2026-11-28, handset LOG EXPORTs in the SAME window: the same SPI
+# flash read from both transports at once, which is the heaviest deliberate flash
+# load this bench can build now that a live dive cannot be exported at all
+~/.platformio/penv/bin/python tools/web_storm.py --seconds 40 --clients 8 \
+    --console /dev/ttyUSB0 --handset-port /dev/ttyACM1 \
+    --nmcli-profile ESP-CCR-3828 --log logs/storm.log
 ```
+
+The `worst=` ceiling is not a number in this tool: it is `HB_WORST_CYCLE_MS` imported
+from `hw_accept.py`, and each run opens by printing the reboot budget it read out of
+`include/config/defaults.h` (`stall budget read from include/config/defaults.h:
+1500 ms`) and closes by printing the margin as a percentage of it. Same field, same
+grade, both tools — the review's §2 row "the stall warning and the stall reboot were
+the same number written three times" was closed in `hw_accept.py` on 2026-11-27 and
+`web_storm.py` was found still carrying its own copies a day later (`--max-worst
+default=800` and a hand-typed "measured watchdog expiry 3011..3061 ms" in its own
+failure text). `tools/web_storm.py --selftest` (46 cases, no board) pins that join and
+the request counting; `logs/stormgrade_mutation_20261128.log` names the 34 mutations
+and the case each reddened.
 
 Measured on the 2026-11-27 build, 25 s windows, console watched, two passes of each
 configuration (`logs/storm_final_c4.log`, `..._c8.log`, `..._c16.log`,
@@ -407,6 +435,10 @@ are stable:
 | 8 | 0 | 4–9 ms | ~5.0 s | 3/3 unchanged | none |
 | 16 | 0 | 4 ms | ~5.0 s | 3/3 unchanged | none |
 | 24 | 120 | 4–8 ms | ~5.0 s | 3/3 unchanged | none |
+
+Those rows are the board's, and they are stable; **the client-side counts that came out
+of that version of the tool are not trustworthy** — see the counting corrections under
+the 2026-11-28 runs below, and docs/REVIEW.md §5.
 
 That is the answer to the review's question. In every configuration the control
 cycle's own margin moved by **single-digit milliseconds**, the HB beat kept
@@ -424,8 +456,11 @@ files show the silent one. That spread is larger than any effect the board could
 bench the HTTP failure rate measures the 2.4 GHz link and the PC's own association
 as much as the server — an earlier run caught NetworkManager keeping
 `ESP-CCR-3828` "activated" while ARP for 192.168.4.1 was `INCOMPLETE`. The tool
-prints every outcome (including the errno of each failed connect) and only grades
-them against `--min-ok`, whose default assumes a wired link.
+prints every outcome (including the errno of each failed connect) and grades them
+against `--min-ok`; that floor used to be an absolute 50, and it is now derived from
+the shape of the run, because 50 was more than the 8-client × 25 s shape could
+attempt, and part of that pass-to-pass spread was the counting defects in the
+next section rather than the radio.
 
 One client-side count that IS controller-side: the exports answered
 `503 "no memory for export"` (`web_server.cpp:288`) when the file would not fit in
@@ -433,12 +468,78 @@ RAM — 10 of the 101 answers in that pass. The web layer refuses honestly inste
 truncating a dive export, which is the designed behavior and now has a bench
 observation behind it.
 
-Three honest limits on those numbers: the board was at the **surface** (no dive
-running, so no dive rows were being written while the exports were read — flash
-contention *during* a dive is still unmeasured); the flood is HTTP-only, while the
-live telemetry the page shows arrives over a WebSocket this tool does not speak;
-and everything is counted at the client over 2.4 GHz, so the unanswered connects
-include whatever the radio and the PC's own association contributed.
+Three honest limits on those numbers: the board was at the **surface** — and that is
+now the only option, not an omission: a dive that is open cannot be exported from
+either transport (docs/REVIEW.md §1 P2), so "exports racing a dive's row writes" is
+unreachable by policy rather than merely unmeasured; the flood is HTTP-only, while the
+live telemetry the page shows arrives over a WebSocket this tool does not speak; and
+everything is counted at the client over 2.4 GHz, so the unanswered connects include
+whatever the radio and the PC's own association contributed.
+
+### The two-transport storm (2026-11-28) — the load P3 could still ask for
+
+`--handset-port` runs handset `LOG EXPORT n` in the same window as the web flood: one
+board, one SPI flash, the same whole-dive read arriving from two transports at once.
+That is the heaviest flash load this bench can build deliberately now that the dive
+window is locked, and the run reports `worst=` against the budget it read rather than
+against a remembered number:
+
+| configuration | answered / attempted | handset exports | max `worst=` | vs 1500 ms | verdict |
+|---|---|---|---|---|---|
+| 8 clients, 0 half-open, + handset | 62 / 119 | 13 acked, 104 rows | 9 ms | 0.60% | 1 failure (the recovery leg, corrected below) |
+| 8 clients, 0 half-open, + handset, after the recovery fix | 17 / 94 | 13 acked, 104 rows | 9 ms | 0.60% | 0 failures, 1 not evaluated (thin load) |
+| 24 clients, 120 half-open, + handset | 0 / 240 | 13 acked, 104 rows | 5 ms | 0.33% | 1 failure: the flood answered nothing |
+
+`logs/storm_twotransport_20261128_c8c.log`, `..._c8d.log`, `..._c24.log` (console
+captures: the `_console.log` pairs). One row per file on purpose: an earlier 8-client run
+was re-run under the same `--log` name and overwrote its own artifact, so its numbers are
+quoted in docs/REVIEW.md as unbacked rather than cited.
+
+The last row is not a bench hiccup being excused: holding 120 half-open connections shut
+the listener for the whole 40 s window and it came back **29.3 s** after the flood
+stopped, while the control chain sat at 5 ms and the HB beat went on arriving every ~5 s.
+The tool fails that run on the client side and that is the correct verdict — the load
+never landed, so its `worst=` is not a margin under load. The other two rows agree on the
+thing P3 asked about: the heaviest deliberate flash load available here moves the control
+cycle by single-digit milliseconds, six tenths of a percent of the reboot budget.
+
+**The recovery leg is the part to read before trusting any of those verdicts.** The first
+c8c run failed with "still not answering 90 s after the flood stopped: the dashboard did
+not come back on its own", and that sentence was about the bench, not the board: half an
+hour later the same board answered `GET /` in 0.04 s. The leg had no way to know, because
+it stopped reading the console before it probed (that run's log ends at 48.7 s of a 130 s
+run) and its probe reported every failure as "no answer", so EHOSTUNREACH and
+ECONNREFUSED looked identical in a window that had already printed 51 connect timeouts.
+Now `probe_outcome()` returns the status **and the errno name**, the console stays open
+through the leg, the leg re-arms the PC's association once and says so — the re-run
+prints `answered again after 13.4 s (after re-arming the bench's association)` — and a leg
+whose probes all failed with EHOSTUNREACH/ENETUNREACH is **NOT EVALUATED**, not a firmware
+failure.
+
+**And a warning about the address, because it burned an hour:** the board is
+`192.168.4.1`; `192.168.4.2` is the lease wlan0 gets **from the board's AP**, i.e. this
+PC. Probing `.2` answers with the PC's own refusals and a 0.02 ms ping, which reads
+exactly like a live board with a dead listener. Two such artifacts are kept to make the
+mistake visible — `logs/cap_probe_20261128.log`, `logs/recover_probe_20261128.log` — and
+both are wrong. While at it: "opening the console pulses a reset" does **not** reliably
+happen on this bench. Check the heartbeat's monotone `smp=` counter, not `c0=`/`c1=`/`c2=`
+(those are per-window loop counts and cannot witness a boot).
+
+Getting there found several defects in the tool's own measuring, all in
+docs/REVIEW.md §5 and all now pinned by `--selftest`: the client held its socket for
+the **whole window** instead of the 4 s its description promised, so "N clients" was N
+requests; an answer that arrived and then met silence (keep-alive, i.e. every page
+fetch) was counted as a read timeout and **not as an answer**, so a run printed
+`answered-200 2` beside `read-timeout 21` for a server that had answered everything;
+and `--min-ok` was an absolute 50, which at 8 clients × 40 s the shape cannot reach.
+The floor is now derived from the shape (`clients × seconds / (hold + connect)`, one
+sixth of it — a floor whose only job is to catch the run that reached nobody), the
+attempted count and the answered ratio are printed, and a flood that answered under a
+quarter of its attempts gets its load claim marked **NOT EVALUATED** rather than
+passed or blamed on the board. The export half also lied once, in the other direction:
+`13/13 acked, 0 rows streamed` for exports that had streamed 160 lines, because the ack
+and the rows it announces arrive in the same window — caught by the very check written
+for it, which is why that run reached a table only as a FAIL.
 
 The tool also refuses the easiest false pass: it polls until the server accepts a
 connection before the window starts, can re-join the access point with

@@ -255,7 +255,7 @@ the eleven mutations and what each reddened (one of them, round 2's M2, mutated
 nothing and the log says so — round 3 re-measured it in the right direction).
 
 
-### P3 — nothing stress-tests the control cycle toward the watchdog
+### P3 — driving the control cycle toward the watchdog: measured as far as a bench can reach (2026-11-28)
 
 Round D measured the detector. `esp_task_wdt_init(3, true)` at `src/main.cpp:1627` asks
 for 3000 ms and the measured expiry is **3011–3061 ms** (3061/3011 with SensorTask
@@ -291,10 +291,104 @@ check. Proven in both directions: moving the grade to 2000 ms reddens four cases
 the two pre-existing control-margin ones, moving it to 100 ms reddens the floor, flipping
 the comparison from `<=` to `<` reddens the exactly-at-grade fixture.
 
-**To close it:** a bench leg that lengthens the control cycle deliberately (a flash storm
-during a dive is the obvious lever, which is also P2) and reports `worst=` against the
-1500 ms budget rather than the 800 ms grade. That metal half is unchanged by the above:
-pinning the decision makes the margin auditable, it does not narrow it.
+**What the bench leg owed, and what happened when it was driven (2026-11-28).** The
+close this entry asked for was "a bench leg that lengthens the control cycle
+deliberately (a flash storm during a dive is the obvious lever, which is also P2) and
+reports `worst=` against the 1500 ms budget rather than the 800 ms grade". Two things
+changed underneath it. The named lever no longer exists: §1 P2 closed on 2026-11-28 by
+locking both transports' dive export while a dive is open, so an export cannot race a
+dive's row writes any more — and `DIVE START` takes the AP down within ~0.7 s of the
+dive edge anyway (§1 P2). What the bench *can* still build deliberately is the same
+flash read from **both transports at once at the surface**: the web flood's LittleFS
+reads plus handset `LOG EXPORT n`, the biggest single read the firmware has. `tools/
+web_storm.py --handset-port` now builds exactly that, and the budget reporting the
+entry asked for is what the tool prints.
+
+Measured on 2026-11-28, 40 s windows, console watched, board-side numbers read out of
+the controller's own heartbeat. Every row is a file that still exists:
+
+| configuration | answered / attempted | handset exports (rows) | max `worst=` | vs the 1500 ms budget | tool verdict |
+|---|---|---|---|---|---|
+| 8 clients, 0 half-open, + handset | 62 / 119 | 13 acked, 104 rows | 9 ms | 0.60% | 1 failure (the recovery leg, since corrected: below) |
+| 8 clients, 0 half-open, + handset, re-run after the recovery fix | 17 / 94 | 13 acked, 104 rows | 9 ms | 0.60% | 0 failures, 1 not evaluated (the load was thin) |
+| 24 clients, 120 half-open held, + handset | 0 / 240 | 13 acked, 104 rows | 5 ms | 0.33% | 1 failure: the flood answered nothing |
+
+(`logs/storm_twotransport_20261128_c8c.log`, `..._c8d.log`, `..._c24.log`; the console
+captures are the `_console.log` pairs. Ceiling 800 ms, budget read from the header at
+import: each run prints "stall budget read from include/config/defaults.h: 1500 ms".
+An earlier 8-client run printed 54 answered of 102 and `answered again after 1.4 s`; it
+is quoted here because it was read off the console, but **its artifacts are gone** — the
+re-run reused the same `--log` name and overwrote them, which is why it is no longer a
+table row. §5 has that as its own correction.)
+
+So the answer to this entry is now a measurement, not an argument: the heaviest
+deliberate flash load this bench can build — 13 whole-dive exports on UART2 concurrent
+with 62 answered HTTP reads, of which 6 were the 503 "no memory for export" refusal —
+moves `worst=` by **single-digit milliseconds**, 0.6% of the reboot budget. The last row
+is the other half of the same finding and the tool refuses to hide it: with 120
+half-open connections held, the listener answered **nothing** for the whole window and
+came back 29.3 s after the flood stopped, while the control chain stayed at 5 ms and the
+HB beat kept arriving every ~5 s. `--min-ok` fails that run on the client side, which is
+correct: the load did not land.
+
+**The recovery leg accused the board of something it had not established, and that is
+worth more space than the number it produced.** The first c8c run failed with "still not
+answering 90 s after the flood stopped: the dashboard did not come back on its own" — a
+sentence about a diver's phone staring at a spinner. Half an hour later the same board
+answered `GET /` in 0.04 s, so the sentence was not about the board. Three things were
+wrong and all three are now pinned:
+
+- the run stopped reading the console **before** the recovery probe, so its own log ends
+  at 48.7 s of a run that ran to 130 s: it could not tell a dead listener from a rebooted
+  board from an unassociated bench, because it had no board-side evidence at all;
+- the probe collapsed every failure to "no answer". EHOSTUNREACH (the bench's radio
+  cannot route to the AP) and ECONNREFUSED (the board refusing at its socket table) came
+  out as the same sentence, and this window had already printed 51 connect timeouts —
+  which is what the radio looks like on this bench (BENCH.md: the control chain is
+  insulated, the listener is not);
+- the flood's client-side state after the window was left as it was found. A stale
+  association keeps the probes blind for the full 90 s.
+
+Fixed by `probe_outcome()` (status code **plus the errno name**), the console reader held
+open through the recovery leg, one association re-arm inside the leg, and a three-state
+verdict: a leg whose probes *all* failed with EHOSTUNREACH/ENETUNREACH is **not
+evaluated**, not a firmware failure — the claim stays unresolved rather than being
+either passed or blamed; anything else (the board answered nothing while reachable) is
+the board's. The re-run makes the mechanism visible: `answered again after 13.4 s (after
+re-arming the bench's association)` — the board came back as soon as the PC could reach
+it. Mutations R1–R6 in `logs/stormgrade_mutation_20261128.log` each redden one of those
+six cases, including R1, which re-inserts the shipped "always blame the board" branch.
+
+Two artifacts from chasing this are **invalid and kept only as evidence of the mistake**:
+`logs/cap_probe_20261128.log` ("the listener never came back after a clean boot") and
+`logs/recover_probe_20261128.log` ("never joined, probe -> ConnectionRefusedError").
+Both probed `192.168.4.2`, which is **this PC's own address** — the board is
+`192.168.4.1`, and `192.168.4.2` is the lease wlan0 gets from the board's AP. Nothing was
+listening on port 80 of the PC, hence the refusals and the 0.02 ms ping. §5 records it;
+the tool itself never had this bug (`--host` defaults to `192.168.4.1`).
+
+
+**What is left of this item, and it is no longer the same item.** The gap between the
+505 ms record and the 1500 ms budget has never been closed on purpose, and closing it
+deliberately needs a lever this bench does not have: the two configurations that ever
+produced a large `worst=` are a `CAL AIR` leg (505 ms) and deep-ndl row fills, i.e. a
+gas path and a pressure rig — P5 and P7's hardware. Stating it as an open task without
+that hardware is a wish, so what remains open here is only: if the P5 rig ever arrives,
+run `web_storm --seconds <n> --expect-depth` alongside it and re-read this entry. The
+auditable part — the grade pinned against the budget, in both tools — is done:
+`tools/web_storm.py --selftest` (46 cases) and the 34 named mutations in
+`logs/stormgrade_mutation_20261128.log`, which include the second tool this review's §2
+had left unjoined (that row is updated).
+
+Driving the leg also found several defects in `web_storm.py`'s own measuring, all recorded
+in §5: the flood's client held each socket for the whole window instead of the four
+seconds its own description promised, so "24 clients" was 24 requests; an answer that
+arrived and then sat in silence was counted as a read timeout and not as an answer at
+all; the 50-request floor was unreachable at 8 clients × 40 s, so a good run read as "the
+flood answered nothing"; the handset export half counted rows in a window where none
+could arrive; and the recovery leg is the subject of the section above. The historical
+client-side counts in BENCH.md were produced by that code and are quoted there with the
+correction.
 
 
 ### P4 — m-4: the fences are measured, and still unjustified
@@ -613,6 +707,44 @@ command k, N pairs not compared` as a not-evaluated state rather than as red pai
 whose detail reads like the two transports disagreeing. Host grading follows the
 sibling pattern: `--selftest` over planted shifted transcripts, like `selftest_scrub`.
 
+### P12 — the board refuses exports for want of memory, and nothing anywhere records what its memory was
+
+Queued from the §1 P3 storm runs, 2026-11-28. Under a modest flood — 8 keep-alive
+clients, no half-open sockets — `GET /dive/N.csv` answered **`503 "no memory for
+export"` 6 times out of 62 answers** (`logs/storm_twotransport_20261128_c8c.log`; 2 more
+in `..._c8d.log`). That refusal is the designed degradation and the route is correct to
+make it: `serveDiveCsv` asks for a 64 KB block before reading any flash
+(`src/comms/web_server.cpp:305`, and the refusal at `:307`) so a failed export costs no
+allocation and no read. What does not exist is any record of the memory itself. The
+`HB` heartbeat line — the one line the bench, `soak_logger` and `hw_accept` all parse —
+carries no heap field, and grep finds no `esp_get_free_heap_size`/`heap_caps_*` call in
+`src/` at all except the web layer's boot line `web: AP … (heap %lu)`
+(`src/comms/web_server.cpp:455`) and the page greeting
+(`:169`). So the firmware told the bench "I could not get 64 KB" and told it nothing else:
+not how low the heap had gone, not whether it recovered after the flood, not whether the
+next export would fail. The 503 count is the *only* heap telemetry this repo has, and it
+arrives only after the allocation has already failed.
+
+Why it is worth queuing rather than closing: a diver's phone retrying an export sees
+refusals and the dive log shows nothing about why. And the two transports read the same
+flash in two different memory shapes — the handset's `LOG EXPORT n` streams through a
+sink callback (`diveLogExportCsv`, `src/comms/session_wiring.cpp:607`, 104 rows streamed
+per storm run without a large allocation) while the web route collects the whole file in
+one 64 KB block — so the export a diver's phone takes is the one that can fail, and it
+fails invisibly. It is also the cheapest open item on this list that is not a measurement
+of someone else's decision: no rig, no gas path, no C3 hardware.
+
+**To close it:** read the heap in the heartbeat and put it on the wire as an appended
+`HB` field (append-only is the rule for that line, and `soak_logger`, `hw_accept` and
+`web_storm`'s parsers must all be updated in the same change — `soak_logger --selftest`'s
+fixtures are the ones that break first), or cheaper still, answer a `GET HEAP` console
+command; then have a storm run report **minimum free heap during the window** next to the
+503 count, and grade it against the export's own 64 KB cap — a flood whose minimum heap
+is below the block the export path asks for is a flood that *must* produce 503s, and that
+is the sentence worth pinning. Whether the fragmentation is caused by the web layer's own
+buffers or by the AsyncTCP socket table is a separate question this telemetry would make
+answerable; nothing here claims which it is.
+
 ---
 
 ## 2. The finding index
@@ -650,7 +782,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the pack chemistry was frozen into six places, and one of them was wrong | a 12 V-style `VBAT_MIN` 10.5 V sat in `defaults.h` while the rig ran a single 3.7 V cell: it refused the pre-dive BATTERY step permanently (HB `vbat=4.92 batlow=1` on a charged pack), so `AUTO` could never unlock, and the same 10.5 was copied into `predive.h`, `alarms.h`, the settings default/range, the test fixtures and `pulse_witness.py` | **closed** (2026-11-27) | one number — `VBAT_CELLS` in `include/config/defaults.h` — derives the floor, the ceiling, the settings band and the sim rail; witnesses: `VBAT_CELLS` 1 → 2 reddens only the published-band legs, and with `docs/HANDSET_PROTOCOL.md` §6's one row updated gives 448/448 native, 896/896 both levels and a clean `env:esp32` link; a new settings-table join (`test_the_published_settings_table_matches_the_registry_it_documents`) now grades all 36 keys of §6 against the registry in both directions, and the tightened band is what clears the stale 10.5 out of NVS on load without a schema bump | new |
 | a series pack would have been judged by one number | 6.80 V is compatible with 4.00 + 2.80 — one dead cell behind a passing voltage gate — and nothing in the tree could see the difference | **closed as far as the bench allows** (2026-11-27) | `PIN_VBAT_MID_SENSE` (GPIO36) plus the pre-dive agreement step (`VBAT_CELL_SPREAD_MAX_V`), which refuses an unwired midpoint rather than passing it; the wiring itself is a C3-c leg with nothing attached yet | new |
 | the rail the solenoid actually runs on is sensed by nothing | `vbat` is the 3.7 V pack; the valve runs at ~12 V off a boost stage nothing measures, so "battery healthy" was standing in for "the coil has voltage" — and no document mentioned the boost converter at all | **decision done, metal open, §1 P9** | architecture written (PLAN.md §1 "Power architecture", with coil resistance and minimum working differential pressure as named unknowns); the sense path is implemented — GPIO39, band derived from the coil's rated 12 V ±15%, fourth question inside the pre-dive BATTERY step, `BIT_BATTERY`, HB `vrail=/railstate=` — and compiled behind `VRAIL_SENSE=0` until the divider is fitted, loudly announced while off. Fitting + metering legs are BENCH.md C3-c | new |
-| the stall warning and the stall reboot were the same number written three times | `HB_WORST_CYCLE_MS = 800` in the bench tool, `TASK_STALL_CONTROL_MS 1500` in `defaults.h`, and a literal `1500` inside the bench check's own output text — a comment claimed the first two were related and nothing enforced it, so a firmware budget change would have left the console grading an unrelated threshold in silence | **closed as a decision; the metal half still open, §1 P3** | the tool reads the budget out of the header at import (and warns on stderr if it cannot), the check's words print what it read, and `--selftest` pins the relationship both ways: grade ≥ budget reddens, grade < 30% of budget reddens (floor from this board's own 505 ms record), a renamed define reddens the join, a look-alike define is refused, and the literal coming back reddens a source check. Mutations: 800→2000 reddens 4 cases, 800→100 reddens 2, rename reddens 1, literal back reddens 1, `<=`→`<` reddens the exactly-at-grade fixture | new |
+| the stall warning and the stall reboot were the same number written three times | `HB_WORST_CYCLE_MS = 800` in the bench tool, `TASK_STALL_CONTROL_MS 1500` in `defaults.h`, and a literal `1500` inside the bench check's own output text — a comment claimed the first two were related and nothing enforced it, so a firmware budget change would have left the console grading an unrelated threshold in silence | **closed as a decision, in both bench tools; the metal leg measured, §1 P3** | the tool reads the budget out of the header at import (and warns on stderr if it cannot), the check's words print what it read, and `--selftest` pins the relationship both ways: grade ≥ budget reddens, grade < 30% of budget reddens (floor from this board's own 505 ms record), a renamed define reddens the join, a look-alike define is refused, and the literal coming back reddens a source check. Mutations: 800→2000 reddens 4 cases, 800→100 reddens 2, rename reddens 1, literal back reddens 1, `<=`→`<` reddens the exactly-at-grade fixture. **The same defect was still live in `web_storm.py` a day later** (`--max-worst default=800` plus a hand-typed "measured watchdog expiry 3011..3061 ms" in its failure text, with a comment claiming the two were related): closing it on 2026-11-28 made that tool import `HB_WORST_CYCLE_MS`, `MEASURED_WORST_RECORD_MS` and the header reader from `hw_accept` — one grade for the same field in both tools — and print the margin as a percentage of the budget it read. Mutation S14 (the literal default back in the parser) and S15 (the expiry back in the text) each redden one case; S17 shows the record floor is load-bearing | new; both tools joined 2026-11-28 |
 | the boot leg accepted the NVS migration sentence as the whole witness | `settings: NVS VBAT_MIN="10.500" refused … the registry default for that key is used instead` was graded as "the boot is clean". A board that prints that refusal **and still runs 10.5** passed; a board that accepts the out-of-band value **in silence** also passed. Both are the failure the sentence exists to prevent | **closed — host-side and on metal, 2026-11-28** | the matrix reads the key back (`GET VBAT_MIN`) and joins the refusal against the band and default on the board's own `GET SCHEMA` row — no number copied into the tool — over eight fixtures (refuse-and-still-run, refuse-and-run-a-third-value, the sentence losing its tail, a refusal naming an unpublished key, acceptance in silence, a refused key never read back, plus honest and clean boots that must stay green), and one case fails if no acceptance run reaches the grader. Driving the leg out also found that `GET SCHEMA` answers 36 lines and the matrix's first-match window stopped after the first, letting 35 smear into the next check's window — the `GET *` amputation again, now `collect`. **The metal half was driven 2026-11-28** by seeding it, because this bench's NVS is clean: `SET VBAT_MIN=4.400` (legal inside 2.80…4.50), a temporary build with `VBAT_CELL_RANGE_MAX_V 4.30f` (bench seed, reverted, never committed), flash — boot refuses, and six join checks run on real numbers, 123 checks 0 failures (`logs/accept_20261128_nvs_migration_seed_123p_0f.log`). The red direction, refused *and still running*, stays host-only: that is a firmware mutation, not a bench state | new |
 | `M,`'s pulses was the dive's total only in the spec | the dive file's summary column claimed the dive (docs say so) and `DiveTotals.totalPulses` was fed the injector's **boot-cumulative** counter with no base: the pre-dive solenoid test's 3 pulses were charged to the first dive while every `S,` window correctly said 0 — exactly the wall-of-zeros-beside-a-nonzero-total shape the bench's pulses check hunts. It had never been sighted because this bench's pack was unplugged, so the counter never left zero | **closed** (2026-11-28, bench-first) | one base captured at the dive edge, one subtraction (`main.cpp`). `lastPulseBase` cannot double as it: that one advances every cycle to feed the `T,`/event-row window. `main.cpp` is out of the host build's reach, so the witness is the wire and it runs both ways: pre-fix firmware reddened the check on hardware twice (`logs/accept_20261128_183319_*`, `_184225_*`: `M,` total 3, `S,` windows [0,0,0]), post-fix the full battery is 181 checks 0 failures (`logs/accept_20261128_185837_*`) | new |
 | a C3-b leg and PLAN.md's src tree still named depth parts that are not on the bench | the leg told the next operator to cross-check depth "vs BMP085 on the same standpipe" — a comparison this rig cannot run since 2026-11-23 — and the plan's tree listed `depth_sensor.*` and `bmp085.cpp`, **neither of which has existed since `1e1e15a`** | **closed** (2026-11-28) | the leg is re-pointed at the reference the bench actually has (tape marks at 0.0/2.0/5.0 m, each `T,` depth within 0.3 m, hysteresis through 3 m kept) and says out loud that a second-sensor comparison is not runnable here; the tree line now lists the seven files really in `src/sensors/`; the dated 2026-11-23 records in PLAN.md and BENCH.md's C3-a paragraph stay, because they are the reason depth is identity-gated at boot | new |
@@ -1484,6 +1616,13 @@ prints every outcome including the errno of each failed connect, and grades the
 answer count only against `--min-ok` (whose default assumes a wired link), while
 the safety claim rests on the board-side columns above.
 
+> *(2026-11-28, annotation on the record above.)* That 101/0 spread was partly the tool,
+> not the link: the version that produced it bounded each client's read by the whole
+> window and refused to count an answer that was followed by silence, so "N clients" was
+> N requests and a keep-alive answer was tallied as a read timeout. The numbers in this
+> paragraph are what that code printed and are kept as printed; §1 P3's 2026-11-28 table
+> and docs/REVIEW.md §5 have the corrected instrument and its counts.
+
 One client-side answer that *is* the controller's: 10 of those 101 were
 `503 "no memory for export"` (`web_server.cpp:288`) — the web layer refusing to
 build an export it cannot hold in RAM, which is the designed degradation and now
@@ -2193,6 +2332,12 @@ who has to catch the next one.
 | "nothing tests that the doc table and the JS array agree" (Round A residual 5, repeated verbatim into Round E's open list) | false when Round E wrote it: Round D had landed `test/test_flaglabels`, which parses `comms/flags.h`, `FLAGNAMES` in `src/comms/web_page.h`, the flashed `data/index.html` **and** §4's table in `docs/HANDSET_PROTOCOL.md`, asserting §4 publishes exactly bits 0..7 in order with each pill's keyword. Batch D's mutation table shows shortening §4's bit-3 row reddens it | Round E item 1's follow-up; commit `b9922fd` |
 | "the fences are compiler-level guarantees, unobservable natively; only an ARM compiler at `-O2` could show the difference" (Round A residual 3) | the honest version is narrower and worse: an `env:native_o2` gate on **x86-64** shows **874/874 green with both fences commented out**, at `-O0` and `-O2`. So this host cannot witness them at all; on the target each fence is one `memw` | Round E item 5, `tools/fence_probe.cpp` |
 | "`vbat` is a pack voltage; `batlow=0` means the pack is above `vbatMin`" (implicit in the alarms, predive and the dive snapshot) | the bench drove the sense pad to its clamp and `vbat=34.71` **cleared the dive-blocking battery step on a 5 V feed**. No upper bound or validity check existed anywhere in `src/ include/ test/` at the time it was measured | §1 P1 — the bound exists now (`VBAT_IMPLAUSIBLE_V`, `Battery::implausible()`); the claim is still not safe as a *measurement* until the divider is metered, and `vbat` still says nothing about the 12 V rail — that rail now has its own sense input and verdict, compiled off until fitted (§1 P9) |
+| "a dive that is open has no web client under it, so flash contention during a dive is simply unmeasured here" — BENCH.md's storm section, and P3's "obvious lever", both written before 2026-11-28 | the steady state was right and the edge was wrong: `startDive` posts the dive gate *before* raising `ACT_WIFI`, so an associated station is answered for a few hundred ms (`409`s at +146/+251/+309 ms, silence by +710 ms). And once §1 P2 closed by locking the route, P3's named lever stopped existing, which is why that item had to be re-pointed at a load the bench can still build | §1 P2's §4.3 reversal and the dive-lock rows below; §1 P3's measurement table |
+| `web_storm.py`'s client-side counts — a run reported as "24 clients" of load, and another as "0 answered requests, 240 connect timeouts" against a controller whose control cycle had not moved by a millisecond | three defects in one file. (1) The read loop was bounded by the **window** instead of by the four seconds the tool's own description promised, so every client asked **once** for the whole run: "24 clients" was 24 requests. (2) An answer followed by silence — which is what HTTP/1.1 keep-alive on a 40 915-byte page always is — fell into the read-timeout branch and was **not counted as an answer**, with a comment asserting the opposite ("the except branch means nothing was ever answered"): one run printed `answered-200 2` next to `read-timeout 21`. (3) `--min-ok` was an absolute 50, unreachable at 8 clients × 40 s, so a sound run failed as "the flood answered nothing" on a floor that had nothing to do with its shape | `classify_exchange()` counts the answer and the socket's fate as the two facts they are; `REQUEST_HOLD_S` bounds the hold per request; the floor is derived (`expected_requests`/`min_ok_default`) and the answered/attempted ratio is its own not-evaluated claim. `web_storm.py --selftest` went from no such mode to 39 cases, 14 of them on counting and the floor, and `logs/stormgrade_mutation_20261128.log` names 28 mutations with the red each produced — E1 re-inserts the keep-alive bug and reddens exactly the two counting cases. BENCH.md keeps the historical client-side counts, labelled as that code's output |
+| the handset export half of `web_storm --handset-port` printed "13/13 acked, **0 rows streamed**" for exports that had streamed 160 lines | the leg acked `LOG EXPORT 10` at +6.32 s and read `DIVE,10,` at +6.36 s — inside the ack's own window — then looked for rows in a *second* window with nothing left in it. It reached a table only as a FAIL, because the check written for it ("an ack with no rows means the flash read was commanded, not performed") is what caught it | counting moved into every read window in `HandsetFlash.cmd`; `logs/storm_twotransport_20261128_c8.log` (the defective run, kept) against `..._c8c.log` (13 acks, 104 rows) |
+| "the listener answers again after the flood stops" — FAIL, "still not answering 90 s after the flood stopped: the dashboard did not come back on its own" (`web_storm.py`, run `logs/storm_twotransport_20261128_c8c_console.log`) | not established, and the tool was structurally unable to establish it. It stopped reading the console *before* the recovery probe (that run's log ends at 48.7 s of a 130 s run), and its probe collapsed EHOSTUNREACH, ECONNREFUSED and a silent listener into one `None`, in a window that had already printed 51 connect timeouts. The same board answered `GET /` in 0.04 s half an hour later, so the sentence accused firmware of a bench radio | `probe_outcome()` returns the status **and the errno name**; the console reader is held open through the recovery leg; the leg re-arms the bench's association once and says so (`answered again after 13.4 s (after re-arming the bench's association)`, `logs/storm_twotransport_20261128_c8d.log`); and an all-bench-side-unreachable leg is **not evaluated** instead of failed. Four new grader cases and mutations R1–R6 (R1 re-inserts the shipped branch and reddens the "NOT a firmware failure" case) |
+| two bench findings from chasing that failure: "the listener never came back after a clean boot" and "never joined (11 attempts), last probe ConnectionRefusedError", with a ping answering in 0.02 ms as supposed proof the board was alive | both probes used `192.168.4.2`, which is **the PC's own address** (wlan0's lease from the board's AP); the board is `192.168.4.1`. Refusals came from nothing listening on the PC's port 80, and the 0.02 ms ping was the PC answering itself. The claim "opening the console pulses a reset" also failed to reproduce: the heartbeat's monotone `smp=` counter ran straight through the "reboot" (55 082 → 62 063), and `c0=`/`c1=`/`c2=` are per-window loop counts, not uptime, so they cannot witness a boot either | the two artifacts are kept and labelled invalid here rather than deleted: `logs/cap_probe_20261128.log`, `logs/recover_probe_20261128.log`. `web_storm.py`'s own `--host` default (`192.168.4.1`) was never wrong, and its `http_probe` docstring's reason for probing with a GET rather than a connect is what finally caught this |
+| a P3 table row citing `logs/storm_twotransport_20261128_c8c.log` with "54 answered of 102, answered again after 1.4 s" | the file on disk says 62 / 119 and a failed recovery leg: a later run of the same configuration was started with the same `--log` name and silently overwrote the artifact the table cited, and the `_console.log` twin with it | the P3 table now has one row per surviving file and names the overwritten measurement as unbacked; the lesson is written where the next run will read it — a re-run of a cited configuration gets a new artifact name (`_c8d`), never the cited one |
 | six citations **this file itself** carried when the five documents were merged — `esp_task_wdt_reconfigure()`, `eventInstant`/`commitEvents`/`abortEvents`, `test_cfgparity`, `__atomic_thread_fence`, "all four fences deleted", and `CONFIG_ESP_TASK_WDT_TIMEOUT_MS=3000` — plus two numbers, "every measured `worst=` sits at 4–9 ms" and "CPU0 idle monitored" (2026-11-27, the audit run after the merge) | none of those identifiers exist in this tree: the real call is `esp_task_wdt_init(3, true)`, the staging pair is `beginTx()`/`commitTx()`, the fences are `std::atomic_thread_fence` and `src/deco/view.h` has **two**, and the parity anchors are in `test_configbox` and `test_settings`. "4–9 ms" described only the storm runs: the repo's 639 `worst=` samples peak at **505 ms**. And "CPU0 idle monitored" repeated, in the very section about verifying claims, the exact premise Round D had disproved. All corrected in place. The finding for the reader: a citation copied out of a summary is not a citation — **grep the identifier before you put it in a sentence** | §1 and §2 as they now stand |
 | a dive-file grader that printed **PASS** while the file contained `M,` total 0, and a pulse witness that would have reported a PASS on a dive that injected nothing | both now say so: `tools/hw_accept.py` prints a vacuity note when the total is 0, and `tools/pulse_witness.py` exits **2** rather than print a vacuous PASS. A check that cannot witness anything must say so | Round E item 2's follow-up |
 | "`tools/float_audit.py` is in the gate" (BENCH.md's gate list, where it has been since the float bug came back the first time) | the list was true and the practice was not: the battery build was flashed on 2026-11-28 carrying `floor %.2f V, ceiling %.2f V` in a **SensorTask** `printf` — a violation of the rule, produced while the rule was open in the same session. The audit was run *after* the flash, when it found the violation; nothing had stopped the flash. `vbat=34.71` on this very bench is the reason that task's stack matters. What closed it is a hook, not a reminder: `tools/upload_gate.py` runs the audit as a pre-action on the upload target, witnessed reddening a planted `%.2f` with **no `Wrote` line** while the same tree still built | C2, "And the flash does it for you" |

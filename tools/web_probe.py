@@ -24,13 +24,20 @@ What it verifies, and what each part is for:
            ends unless the marker count equals the answer's line count - and for
            the over-long case that the marker says `dropped`.
   EQUALITY each command sent twice, BACK TO BACK, once over the WebSocket and
-           once on UART2. Twelve must be byte-identical (one command path, two
-           transports: the project's central claim); `GET DS` and `GET WIFI` are
-           each compared with one timing field excepted (`age_s` is seconds since
-           the sensor's last good read, `idle_left_s` a live countdown, and the
-           two sends are ~0.4 s apart); the over-long case is compared on its
-           refusal only, because UART2 additionally dispatches the leftover tail as
-           its own line - docs/HANDSET_PROTOCOL.md says why.
+            once on UART2. Thirteen must be byte-identical (one command path, two
+            transports: the project's central claim) - including the over-long case,
+            comparable only since `proto::LineReader` drops the whole line on UART2
+            instead of truncating it and dispatching the tail as a second command;
+            `GET DS` and `GET WIFI` are each compared with one timing field excepted
+            (`age_s` is seconds since the sensor's last good read, `idle_left_s` a
+            live countdown, and the two sends are ~0.4 s apart). Each command asks on
+            its OWN web window: the board addresses replies per client, so one shared
+            connection hands a late reply to the NEXT command - docs/REVIEW.md §1 P11,
+            one lost answer and 13 reds on good firmware. A pair whose window never
+            showed its answer boundary (the web's `#<n>` marker, UART2's stream
+            resuming) is retried once and then NOT EVALUATED, and the phase ends with
+            a check naming the pairs nobody compared; --compare-window and
+            --compare-retries exist to exercise that path on metal.
   DIVE     --dive-cycle: the probe posts the clock first (a surface client IS
            the time source - the page the browser loads does the same), DIVE
            START from the browser must take the radio out from under a client
@@ -53,8 +60,11 @@ What it verifies, and what each part is for:
            closed, dated dive to ask for.
 
   --selftest grades the dive identity-row grader, the transport scrubber, the
-           page checks, the surface-log grader and the export-lock grader, on
-           known-good and on lying captures; no board, no ports.
+           page checks, the surface-log grader, the export-lock grader and the
+           transport-comparison phase - that last one driven end to end against a
+           scripted board which answers per client and can be told to answer late or
+           to hand a window the previous command's reply - on known-good and on lying
+           captures; no board, no ports.
 
 Needs a station joined to the controller's AP first: SSID `ESP-CCR-XXXX`, where
 XXXX is the MAC tail a scan shows; WPA2; password = the AP_PASS setting. HOW the
@@ -93,6 +103,9 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"     # RFC 6455
 # The answer marker is the ONLY '#' line that means "answer complete". The
 # WebSocket also sends `#boot <uptimeMs> <freeHeap>` when a client connects.
 MARKER_RE = re.compile(r"#\d+( dropped)?")
+# The same marker with its COUNT captured (MARKER_RE's only group is the
+# ` dropped` suffix, so it cannot answer "how many lines did the server claim?").
+MARKER_COUNT = re.compile(r"#(\d+)( dropped)?")
 
 # (command, why, mode). Ordered so that NOTHING before the last two changes
 # state: the same command is run on both transports back to back, and if a write
@@ -699,35 +712,172 @@ def ws_probe(host):
     return checks
 
 
-def uart_reply_lines(ser, cmd, wait=3.0):
-    """One command on an open UART2 handle; the non-stream lines it answers with."""
+# How long each transport gets to show an ANSWER BOUNDARY, i.e. proof that the
+# reply is finished. 6 s is not a guess at how long the board takes: the reply
+# batching in src/comms/web_server.cpp:79-86 exists because a SCHEMA burst once
+# stalled AsyncTCP's output for >13 s on this bench. A window that closes with
+# no boundary is the link being slow, and is reported as that, never as the two
+# transports disagreeing.
+WEB_WINDOW_S = 6.0
+UART_WINDOW_S = 3.0
+
+
+def web_answer_window(host, cmd, limit=WEB_WINDOW_S):
+    """One command, one FRESH WebSocket: (answer_lines, marker, connect note).
+
+    The fresh connection is the point, and it is a fix, not a style choice
+    (docs/REVIEW.md §1 P11). The board addresses every reply to a client id
+    (`runCommand` → `g_ws->text(id, ...)`), so on one long-lived connection a
+    reply that lands after its window has closed is read by the NEXT command —
+    self-consistently, with a marker counting the lines it carried — and a
+    single lost answer turns into every later pair. Closing the socket with the
+    window throws that reply away, which is where a late reply belongs.
+    """
+    try:
+        ws = Ws(host)
+    except Exception as e:                                      # noqa: BLE001
+        return [], None, f"handshake failed: {type(e).__name__}: {e}"
+    try:
+        if not ws.handshake_ok():
+            return [], None, f"handshake was not 101: {ws.upgrade.splitlines()[0]}"
+        ws.send(cmd)
+        lines, marker, _unsol, _ctl = ws.lines_until_marker(limit=limit)
+        return lines, marker, ""
+    except Exception as e:                                      # noqa: BLE001
+        return [], None, f"window read failed: {type(e).__name__}: {e}"
+    finally:
+        ws.close()
+
+
+def uart_reply_window(ser, cmd, wait=UART_WINDOW_S):
+    """One command on an open UART2 handle: (answer_lines, boundary_or_not).
+
+    UART2 has no `#<n>` marker, so the ONLY boundary on this transport is the
+    2 Hz stream resuming after the reply. Returning which of the two happened is
+    what decides whether silence is evidence:
+      "complete"     the T,/D,/E, stream resumed — the answer is finished
+      "no boundary"  the wait expired with the answer still owed
+    The old version stopped at the first 0.5 s of silence on the wire, which cut
+    a multi-line answer short and then compared the truncated half — one gap in
+    a busy 2.4 GHz link looked like the two transports disagreeing. It now reads
+    the whole window unless it sees the boundary.
+    """
     ser.write((cmd + "\r\n").encode())
     ser.flush()
     got, end = [], time.time() + wait
     while time.time() < end:
         raw = ser.readline().decode(errors="replace").strip()
         if not raw:
-            break
-        if not re.match(r"^[TDE],", raw):
+            continue                    # a gap on the wire is not the end of an answer
+        if re.match(r"^[TDE],", raw):
+            if got:
+                return got, "complete"  # answer finished, the stream resumed
+        else:
             got.append(raw)
-        elif got:
-            break                      # answer finished, the stream resumed
-    return got
+    return got, "no boundary"
 
 
-def compare_transports(host, port, cmds, checks, settle=1.5):
+def suspect_shift(web, answered):
+    """Diagnostic only: does this web answer belong to a DIFFERENT command?
+
+    A boundary that is present and self-consistent cannot be proved wrong from
+    one pair — that is exactly why the 2026-11-28 shift survived: `GET FAULT`
+    arrived with `GET *`'s 36 lines and a marker counting 36. So this does not
+    change any verdict. It only says out loud, on a pair that DID disagree, that
+    the web side quoted another command's reply verbatim — which means the
+    phase's per-command independence broke somewhere, and the red is about the
+    tool, not about the firmware.
+    """
+    if not web:
+        return None
+    for other_cmd, other_uart in answered.items():
+        if other_uart and scrub_timing(web) == scrub_timing(other_uart):
+            return other_cmd
+    return None
+
+
+def grade_transport_pair(web, marker, note, uart, uart_end, mode,
+                         web_s=WEB_WINDOW_S, uart_s=UART_WINDOW_S):
+    """Pure three-state grade of one command seen on both transports.
+
+    Returns (state, detail): True the pair agrees, None it could NOT be
+    compared, False the two transports disagree. The middle state is what was
+    missing on 2026-11-28: one web answer window was lost part-way through the
+    phase and 13 of the 15 pairs after it were reported as firmware
+    disagreements, on a board whose answers were all present and correct
+    (logs/webprobe_exportlock_20261128_run3.log, _run4.log).
+    """
+    if note:
+        return None, f"not compared: the web side never connected ({note})"
+    # Not MARKER_RE: that one only recognises a marker, and its one group is the
+    # ` dropped` suffix. The count has to be captured, or the line below compares
+    # a line count against None.
+    m = MARKER_COUNT.fullmatch(marker or "")
+    if m is None:
+        return None, (f"not compared: the web window lost its answer boundary — "
+                      f"{len(web)} line(s) and no `#<n>` marker within "
+                      f"{web_s:g} s, uart answered {uart[:1] or 'nothing'}. "
+                      f"A missing boundary is the link, not a disagreement")
+    if int(m.group(1)) != len(web):
+        return False, (f"the web answer boundary lies: marker {marker!r} counts "
+                       f"{m.group(1)} lines, {len(web)} arrived inside the window — "
+                       f"the page renders half a table on this, and the pair is "
+                       f"not comparable")
+    if uart_end != "complete":
+        return None, (f"not compared: the uart window lost its answer boundary — "
+                      f"{'no reply line' if not uart else f'{len(uart)} line(s)'} "
+                      f"and the T,/D,/E, stream never resumed within "
+                      f"{uart_s:g} s, web answered {web[:1] or 'nothing'}")
+    if mode == "identical":
+        return (web == uart and bool(web)), (
+            f"web {web[:2]} | uart {uart[:2]} | marker {marker}")
+    if mode == "identical-except-age":
+        got = [l for l in web if l.startswith(("DS,", "WIFI,"))]
+        same = scrub_timing(web) == scrub_timing(uart) and bool(got)
+        return same, (f"web {web[:2]} | uart {uart[:2]} | marker {marker} — "
+                      f"age field excepted (the sends are ~0.4 s apart)")
+    return False, f"unknown comparison mode {mode!r} in the check table"
+
+
+def coverage_check(n, windows, lost, retries):
+    """The phase's own claim: how much of the table was actually compared.
+
+    Three-state on purpose. A lost answer window on this bench is the 2.4 GHz
+    link, not a firmware claim, so it must not be red — but neither may the phase
+    say it proved the command path when it skipped pairs, and the detail has to
+    name them. Before this, one lost window produced a red on every later pair
+    and the summary said nothing about the pairs nobody compared.
+    """
+    if not lost:
+        return ("every command in the table was compared on both transports", True,
+                f"{n} of {n} pairs had an answer boundary on both transports, "
+                f"over {windows} separate web windows")
+    return ("every command in the table was compared on both transports", None,
+            f"answer boundary lost on {len(lost)} of {n} pairs: " + ", ".join(lost)
+            + f" (each asked {retries + 1}×, {windows} web windows total). Those "
+            f"pairs are NOT EVALUATED; {n - len(lost)} were compared. The "
+            f"shared-socket version turned one lost answer into a red on every "
+            f"later pair instead (docs/REVIEW.md §1 P11).")
+
+
+def compare_transports(host, port, cmds, checks, settle=1.5, retries=1,
+                       pause=0.35, fresh_wait=2.1, flush_wait=0.6,
+                       web_s=WEB_WINDOW_S, uart_s=UART_WINDOW_S,
+                       web_at=web_answer_window, uart_at=uart_reply_window,
+                       open_port=open_quiet):
     """Each command twice, back to back: once over the WebSocket, once on UART2.
 
     This is the project's central claim - one command path, two transports - and
     it is only worth proving if both reads see the same machine, which is why
-    they interleave rather than run as two separate passes.
+    they interleave rather than run as two separate passes. Each command asks on
+    its OWN web window (see web_answer_window), so an answer lost in flight
+    cannot move into the next command's window; a pair whose window lost its
+    boundary is retried once and then reported NOT EVALUATED.
+
+    The bench timings are parameters, not literals, so --selftest can drive the
+    whole phase against a scripted board without waiting out a minute of sleeps.
     """
-    ws = Ws(host)
-    if not ws.handshake_ok():
-        checks.append(("websocket handshake before the comparison", False, ws.upgrade))
-        ws.close()
-        return
-    ser = open_quiet(port)
+    ser = open_port(port)
     time.sleep(settle)
     ser.reset_input_buffer()
     # reset_input_buffer() only clears OUR side. Un-terminated bytes held in the
@@ -748,34 +898,52 @@ def compare_transports(host, port, cmds, checks, settle=1.5):
         print(f"  note: stray bytes were pending in the controller's line "
               f"buffer - a bare newline drew {drew}")
     try:
-        for cmd, why, mode, *opt in cmds:
-            if "fresh-window" in opt:
-                # UART2's `ERR line too long` is rate limited to one per 2 s, so
-                # a stale window would answer this command with silence and the
-                # comparison would be about timing, not framing.
-                time.sleep(2.1)
-            ws.send(cmd)
-            web, marker, _u, _c = ws.lines_until_marker()
-            uart = uart_reply_lines(ser, cmd)
-            if mode == "identical":
-                same = web == uart and bool(web)
-                detail = f"web {web[:2]} | uart {uart[:2]} | marker {marker}"
-            elif mode == "identical-except-age":
-                got = [l for l in web if l.startswith(("DS,", "WIFI,"))]
-                same = scrub_timing(web) == scrub_timing(uart) and bool(got)
-                detail = (f"web {web[:2]} | uart {uart[:2]} | marker {marker} — "
-                          f"age field excepted (the sends are ~0.4 s apart)")
-            else:
-                same = False
-                detail = f"unknown comparison mode {mode!r} in the check table"
-            checks.append((f"{cmd!r} agrees on both transports ({why})", same, detail))
-            print(f"  [{'PASS' if same else 'FAIL'}] {cmd[:40]!r}")
-            if not same:
+        lost, answered, windows = [], {}, 0
+        for i, (cmd, why, mode, *opt) in enumerate(cmds, start=1):
+            web, marker, note, uart, uart_end = [], None, "", [], "no boundary"
+            for attempt in range(retries + 1):
+                if "fresh-window" in opt:
+                    # UART2's `ERR line too long` is rate limited to one per 2 s, so
+                    # a stale window would answer this command with silence and the
+                    # comparison would be about timing, not framing.
+                    time.sleep(fresh_wait)
+                web, marker, note = web_at(host, cmd, web_s)
+                windows += 1
+                uart, uart_end = uart_at(ser, cmd, uart_s)
+                state, detail = grade_transport_pair(web, marker, note,
+                                                     uart, uart_end, mode,
+                                                     web_s, uart_s)
+                if state is not None or attempt == retries:
+                    break
+                if "no-retry" in opt:
+                    break
+                # Retrying is safe for this table: everything in it is a read or a
+                # refusal, and the one write (`SET SP2=0.70`) writes the same value
+                # the next line reads back. A future command that must not be sent
+                # twice carries `no-retry` in its options.
+                print(f"  note: {cmd[:40]!r} lost its answer boundary — asking "
+                      f"again on a fresh window")
+            if state is False:
+                other = suspect_shift(web, answered)
+                if other:
+                    detail += (f" — and the web side quoted {other!r}'s reply "
+                               f"verbatim, which is what a shifted window looks "
+                               f"like: the phase's per-command independence broke")
+            answered[cmd] = uart
+            checks.append((f"{cmd!r} agrees on both transports ({why})", state, detail))
+            tag = "PASS" if state is True else ("NOT EVAL" if state is None else "FAIL")
+            print(f"  [{tag}] {cmd[:40]!r}")
+            if state is None:
+                lost.append(f"#{i} {cmd[:24]!r}")
+                print(f"      {detail}")
+            elif state is False:
                 print(f"      web : {web}")
                 print(f"      uart: {uart}")
-            time.sleep(0.35)           # let the 2 Hz stream settle between commands
+            time.sleep(pause)         # let the 2 Hz stream settle between commands
+        cov = coverage_check(len(cmds), windows, lost, retries)
+        checks.append(cov)
+        print(f"  [{mark(cov[1])}] {cov[0]}: {cov[2]}")
     finally:
-        ws.close()
         ser.close()
 
 
@@ -828,6 +996,336 @@ def selftest_scrub():
         same = scrub_timing(a) == scrub_timing(b)
         out.append((name, same == want,
                     f"scrubbed to {scrub_timing(a)} vs {scrub_timing(b)}"))
+    return out
+
+
+class _PhaseSerial:
+    """UART2 as the transport phase sees it: the reply lines, then the stream.
+
+    `stream_after=False` is the case the phase must not read as an empty answer:
+    the reply lines arrive and the 2 Hz stream never resumes, so there is no
+    boundary and the window is unfinished as far as the reader can tell.
+    """
+
+    def __init__(self, answers, stream_after=True, gap_after=None):
+        self.answers, self.stream_after = answers, stream_after
+        self.gap_after = dict(gap_after or {})   # command -> lines before a silent read
+        self.pending = []
+        self.opened_closed = False
+
+    def write(self, raw):
+        cmd = raw.decode(errors="replace").strip()
+        lines = list(self.answers.get(cmd, []))
+        self.pending = lines + (["T,1,0,0,0"] if self.stream_after and lines else [])
+        self._i = 0
+        self._cmd = cmd
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        self.pending = []
+
+    def readline(self):
+        cmd = getattr(self, "_cmd", "")
+        if cmd in self.gap_after and self._i == self.gap_after[cmd]:
+            self._i += 1              # one silent readline, then the rest: a link
+            return b""                # that gaps here gaps on every attempt too
+        if not self.pending:
+            return b""
+        self._i += 1
+        return (self.pending.pop(0) + "\r\n").encode()
+
+    def close(self):
+        self.opened_closed = True
+
+
+class _PhaseBoard:
+    """A scripted web server for the transport phase, addressing replies per
+    CLIENT the way `runCommand` → `g_ws->text(id, ...)` does.
+
+    The two planted faults are the two shapes the 2026-11-28 runs produced
+    (logs/webprobe_exportlock_20261128_run3.log, _run4.log):
+
+      late_for   the answer is produced AFTER its window has closed, so it is
+                 delivered to a client that is already gone. On the old shared
+                 connection the next command read it — the shift.
+      shift_for  the window is handed the PREVIOUS command's answer with that
+                 answer's own line count in its marker: self-consistent, which
+                 is exactly why the old run's 13 reds could not be recognised.
+
+    `connect_fail` is the third real shape: the handshake itself is refused.
+    """
+
+    def __init__(self, answers, late_for=(), shift_for=(), connect_fail=()):
+        self.answers = answers
+        self.late_for, self.shift_for = set(late_for), set(shift_for)
+        self.connect_fail = set(connect_fail)
+        self.conns = 0
+        self.asks = {}
+        self.prev_answer = None
+        self.late = []
+        # every time a window is handed a reply that belongs to an earlier command
+        self.shifted = []
+        # client id -> replies the board produced for that client but too late for
+        # the window that asked. This is the whole defect: whoever reads this
+        # client's queue next gets someone else's answer.
+        self.inbox = {}
+
+    def socket_class(self):
+        board = self
+
+        class _FakeWs:
+            def __init__(self, host, port=80, path="/ws", timeout=8.0):
+                board.conns += 1
+                self.idx = board.conns      # the client id the board addresses
+                self.sent = None
+
+            @property
+            def upgrade(self):
+                return ("HTTP/1.1 101 Switching Protocols"
+                        if self.idx not in board.connect_fail
+                        else "HTTP/1.1 400 Bad Request")
+
+            def handshake_ok(self):
+                return self.idx not in board.connect_fail
+
+            def send(self, text):
+                self.sent = text
+                board.asks[text] = board.asks.get(text, 0) + 1
+
+            def lines_until_marker(self, want_lines=None, limit=6.0):
+                cmd = self.sent
+                ask = board.asks.get(cmd, 1)
+                if (cmd, ask) in board.late_for or (cmd, None) in board.late_for:
+                    # The reply IS produced, after the window closed. It goes into
+                    # this client's queue, exactly as g_ws->text(id, ...) would: a
+                    # connection that is still open will hand it to its next reader.
+                    board.inbox.setdefault(self.idx, []).append(cmd)
+                    board.late.append(cmd)
+                    return [], None, [], []
+                queued = board.inbox.get(self.idx)
+                if queued:                   # a window reading an older reply: the shift
+                    board.shifted.append((self.sent, cmd))
+                    cmd = queued.pop(0)
+                if cmd in board.shift_for and board.prev_answer is not None:
+                    lines = board.prev_answer
+                else:
+                    lines = board.answers[cmd]
+                    board.prev_answer = lines
+                return list(lines), f"#{len(lines)}", [], ["#boot 12345 96000"]
+
+            def close(self):
+                pass
+
+        return _FakeWs
+
+
+def _run_phase(web_ans, uart_ans, cmds, late_for=(), shift_for=(),
+               connect_fail=(), stream_after=True, retries=None, gap_after=None):
+    """Drives compare_transports against the scripted pair, and returns
+    (checks, board, serial, what the phase printed). The real
+    web_answer_window runs — only the socket and the port are faked, so what is
+    under test is the phase's own structure.
+    """
+    import contextlib
+    import io
+
+    board = _PhaseBoard(web_ans, late_for, shift_for, connect_fail)
+    ser = _PhaseSerial(uart_ans, stream_after, gap_after)
+    checks = []
+    # The phase builds its sockets through the module-level Ws, so the scripted
+    # board replaces that name for the duration. This is the same object the real
+    # run uses, which is what makes the "one window per command" assertions real.
+    real_ws = globals()["Ws"]
+    globals()["Ws"] = board.socket_class()
+    kw = {} if retries is None else {"retries": retries}
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            compare_transports("192.168.4.1", "/dev/fake", cmds, checks,
+                               settle=0, pause=0, fresh_wait=0, flush_wait=0.01,
+                               web_s=0.01, uart_s=0.01,
+                               open_port=lambda port: ser, **kw)
+    finally:
+        globals()["Ws"] = real_ws
+    return checks, board, ser, buf.getvalue()
+
+
+def _by_name(checks, frag):
+    for name, ok, detail in checks:
+        if frag in name:
+            return ok, detail
+    return "MISSING", "no such check"
+
+
+def selftest_compare():
+    """docs/REVIEW.md §1 P11: one lost answer window must not become a phase-wide
+    firmware disagreement. Graded two ways — the pure pair grader, and the whole
+    phase driven against a board that loses windows on purpose."""
+    out = []
+
+    def check(name, got, want, detail=""):
+        out.append((name, got == want, f"wanted {want!r}, got {got!r}: {detail}"))
+
+    # ---- the pure pair grader -------------------------------------------------
+    ok, detail = grade_transport_pair(["OK DIVE"], "#1", "", ["OK DIVE"], "complete",
+                                      "identical")
+    check("both transports answering the same lines is a pass", ok, True, detail)
+
+    ok, detail = grade_transport_pair(["OK DIVE"], "#1", "",
+                                      ["ERR no dive"], "complete", "identical")
+    check("two transports answering different lines is red", ok, False, detail)
+
+    ok, detail = grade_transport_pair([], None, "", ["CALAIR,0,0,0,0,0,0,0,0"],
+                                      "complete", "identical")
+    check("a web window with no answer marker is not compared", ok, None, detail)
+    check("...and says the boundary, not the firmware, is what is missing",
+          "boundary" in detail, True, detail)
+    check("...and quotes the window it was actually given", "6 s" in detail, True, detail)
+    ok, detail = grade_transport_pair([], None, "", ["OK DIVE"], "complete",
+                                      "identical", web_s=0.05, uart_s=0.5)
+    check("...the same for a run that shortened the window", "0.05 s" in detail, True,
+          detail)
+    ok, detail = grade_transport_pair(["OK DIVE"], "#1", "", [], "no boundary",
+                                      "identical", web_s=0.05, uart_s=0.5)
+    check("and the uart hole quotes ITS window", "0.5 s" in detail, True, detail)
+
+    ok, detail = grade_transport_pair([], "#0", "", ["ERR no dive"], "complete",
+                                      "identical")
+    check("an empty answer WITH its #0 marker is a real disagreement", ok, False, detail)
+
+    ok, detail = grade_transport_pair(["a", "b"], "#1", "", ["a", "b"], "complete",
+                                      "identical")
+    check("a marker that miscounts its own answer is red", ok, False, detail)
+    check("...and names the boundary as the liar", "boundary lies" in detail, True, detail)
+
+    ok, detail = grade_transport_pair(["OK DIVE"], "#1", "", [], "no boundary",
+                                      "identical")
+    check("uart silence with no stream boundary is not compared", ok, None, detail)
+
+    ok, detail = grade_transport_pair(["OK DIVE"], "#1", "", ["OK DIVE", "x"],
+                                      "no boundary", "identical")
+    check("a uart answer with no boundary is not compared either", ok, None, detail)
+
+    ok, detail = grade_transport_pair([], None, "handshake failed: ConnectionRefusedError: x",
+                                      ["OK DIVE"], "complete", "identical")
+    check("a web side that never connected is not compared", ok, None, detail)
+    check("...and names the connect, not a slow window, as the reason",
+          "never connected" in detail, True, detail)
+
+    ok, detail = grade_transport_pair(["DS,1,1,1,0,LPS28DFW @0x5D"], "#1", "",
+                                      ["DS,1,1,1,4,LPS28DFW @0x5D"], "complete",
+                                      "identical-except-age")
+    check("DS four seconds of age apart still agrees", ok, True, detail)
+
+    ok, detail = grade_transport_pair(["DS,1,1,1,0,LPS28DFW @0x5D"], "#1", "",
+                                      ["DS,1,0,1,0,LPS28DFW @0x5D"], "complete",
+                                      "identical-except-age")
+    check("DS disagreeing on `used` is red", ok, False, detail)
+
+    ok, detail = grade_transport_pair(["OK DIVE"], "#1", "", ["OK DIVE"], "complete",
+                                      "identical-except-weather")
+    check("an unknown comparison mode is red, not silently compared", ok, False, detail)
+
+    # ---- the shift diagnostic -------------------------------------------------
+    got = suspect_shift(["K,SP1,F,0.2,1.6,3,0.4"], {"GET *": ["K,SP1,F,0.2,1.6,3,0.4"],
+                                                   "GET FAULT": ["FAULT,0,0,0.0"]})
+    check("a web answer copied from another command is called a shift", got, "GET *",
+          str(got))
+    got = suspect_shift(["FAULT,0,0,0.0"], {"GET *": ["SP1=0.400"]})
+    check("an unrelated disagreement is not called a shift", got, None, str(got))
+
+    # ---- the whole phase, against a board that loses windows ------------------
+    web_ans, uart_ans = {}, {}
+    for cmd, *_rest in MATRIX:
+        if cmd == "GET DS":
+            web_ans[cmd], uart_ans[cmd] = (["DS,1,1,1,0,LPS28DFW @0x5D"],
+                                          ["DS,1,1,1,4,LPS28DFW @0x5D"])
+        elif cmd == "GET WIFI":
+            web_ans[cmd], uart_ans[cmd] = (["WIFI,1,0,600,1"], ["WIFI,1,0,597,1"])
+        else:
+            web_ans[cmd], uart_ans[cmd] = [f"A {cmd}"], [f"A {cmd}"]
+    n = len(MATRIX)
+    lost_cmd = MATRIX[5][0]          # GET FAULT: mid-table, so a cascade has room
+
+    checks, board, ser, _log = _run_phase(web_ans, uart_ans, MATRIX)
+    states = [ok for name, ok, _d in checks if "agrees on both transports" in name]
+    check(f"a healthy board compares all {n} pairs", states.count(True), n,
+          f"{states.count(None)} not evaluated, {states.count(False)} red")
+    check("a healthy phase opens one web window per command", board.conns, n,
+          f"{board.conns} connections")
+    cov_ok, cov_detail = _by_name(checks, "every command in the table")
+    check("a healthy phase's coverage check passes", cov_ok, True, cov_detail)
+    check("...and says so in numbers", f"{n} of {n}" in cov_detail, True, cov_detail)
+    check("...and counts the web windows it actually opened",
+          f"over {n} separate web windows" in cov_detail, True, cov_detail)
+    check("the port is closed when the phase ends", ser.opened_closed, True)
+
+    # A half-second of wire silence in the MIDDLE of a multi-line answer: the old
+    # reader stopped at the first empty readline and compared the truncated half.
+    gap_cmds = [("GET *", "every setting", "identical")]
+    three = ["SP1=0.400", "SP2=0.700", "SP3=1.000"]
+    checks, _board, _ser, _log = _run_phase({"GET *": three}, {"GET *": three},
+                                            gap_cmds, gap_after={"GET *": 1})
+    pair = _by_name(checks, "'GET *' agrees")
+    check("a silent gap mid-answer does not truncate the answer", pair[0], True,
+          pair[1])
+
+    # The regression itself: one window loses its answer, late, forever.
+    checks, board, _ser, _log = _run_phase(web_ans, uart_ans, MATRIX,
+                                           late_for={(lost_cmd, None)})
+    pair = _by_name(checks, f"{lost_cmd!r} agrees")
+    check(f"{lost_cmd!r} losing every answer is NOT EVALUATED, not red", pair[0], None,
+          pair[1])
+    states = [ok for name, ok, _d in checks if "agrees on both transports" in name]
+    check("no other pair turns red", states.count(False), 0, f"{states}")
+    check("every other pair is still compared", states.count(True), n - 1, f"{states}")
+    cov_ok, cov_detail = _by_name(checks, "every command in the table")
+    check("the phase reports its own hole as not evaluated", cov_ok, None, cov_detail)
+    check("...and names how many pairs were never compared",
+          f"1 of {n} pairs" in cov_detail, True, cov_detail)
+    check(f"a late answer never reaches a later command's window",
+          board.shifted, [], f"late={board.late} misdeliveries={board.shifted}")
+
+    # A window lost once is recovered by the retry, and the phase stays green.
+    checks, board, _ser, _log = _run_phase(web_ans, uart_ans, MATRIX,
+                                           late_for={(lost_cmd, 1)})
+    pair = _by_name(checks, f"{lost_cmd!r} agrees")
+    check(f"{lost_cmd!r} losing only its first window is compared on the retry",
+          pair[0], True, pair[1])
+    check("the retry asked on a fresh window", board.conns, n + 1, f"{board.conns}")
+    cov_ok, cov_detail = _by_name(checks, "every command in the table")
+    check("a recovered window leaves the phase fully evaluated", cov_ok, True, cov_detail)
+
+    # A shift that DOES land (a regression in the phase) must explain itself.
+    checks, _board, _ser, _log = _run_phase(web_ans, uart_ans, MATRIX,
+                                            shift_for={MATRIX[4][0]})
+    pair = _by_name(checks, f"{MATRIX[4][0]!r} agrees")
+    check("a self-consistent shifted window is still red", pair[0], False, pair[1])
+    check("...and the run says it looks shifted, not like a firmware disagreement",
+          "shifted" in pair[1], True, pair[1])
+    check("...and names the command whose answer was copied",
+          MATRIX[3][0] in pair[1], True, pair[1])
+    states = [ok for name, ok, _d in checks if "agrees on both transports" in name]
+    check("a shift does not spread to the commands after it", states.count(False), 1,
+          f"{states}")
+
+    # A handshake that is refused is an observation gap, not a disagreement.
+    checks, _board, _ser, _log = _run_phase(web_ans, uart_ans, MATRIX,
+                                            connect_fail={1, 2}, retries=0)
+    states = [ok for name, ok, _d in checks if "agrees on both transports" in name]
+    check("a refused handshake never reads as a firmware disagreement",
+          states.count(False), 0, f"{states}")
+
+    # UART2 with no stream resuming has no boundary anywhere: nothing is compared.
+    checks, _board, _ser, _log = _run_phase(web_ans, uart_ans, MATRIX,
+                                            stream_after=False, retries=0)
+    states = [ok for name, ok, _d in checks if "agrees on both transports" in name]
+    check("an answer with no uart boundary is never compared", states.count(True), 0,
+          f"{states}")
+    cov_ok, cov_detail = _by_name(checks, "every command in the table")
+    check("...and the phase says it compared none of them", cov_ok, None, cov_detail)
     return out
 
 
@@ -1569,6 +2067,17 @@ def main() -> int:
                     help="race GET /dive/<n>.csv against the dive's radio teardown: "
                          "an open dive must refuse with the handset's own sentence, "
                          "and the same URL must answer rows again at the surface")
+    ap.add_argument("--compare-window", type=float, default=WEB_WINDOW_S,
+                    help="seconds each command's web window is given to show its "
+                         "answer marker. Shrink it to witness the lost-window path "
+                         "on metal: pairs that miss their marker must come out NOT "
+                         "EVALUATED, one per lost window, never as a red on the "
+                         "commands after it")
+    ap.add_argument("--compare-retries", type=int, default=1,
+                    help="how many extra times to ask a command whose answer "
+                         "window lost its boundary (the link, not the firmware). "
+                         "Safe for this table: every entry is a read or a refusal, "
+                         "and the one write re-writes the value it reads back")
     ap.add_argument("--selftest", action="store_true",
                     help="grade the dive identity-row grader on known-good and "
                          "lying rows; no board, no ports, no network")
@@ -1578,7 +2087,7 @@ def main() -> int:
         fails = 0
         for name, ok_, detail in [*selftest_identity(), *selftest_scrub(),
                                   *selftest_page(), *selftest_surface(),
-                                  *selftest_export_lock()]:
+                                  *selftest_export_lock(), *selftest_compare()]:
             print(f"  [{'PASS' if ok_ else 'FAIL'}] {name}"
                   + ("" if ok_ else f": {detail}"))
             fails += 0 if ok_ else 1
@@ -1619,7 +2128,9 @@ def main() -> int:
     if args.handset:
         print(f"--- each command twice, back to back: WebSocket then UART2 "
               f"({args.handset})")
-        compare_transports(args.host, args.handset, MATRIX, checks)
+        compare_transports(args.host, args.handset, MATRIX, checks,
+                             retries=args.compare_retries,
+                             web_s=args.compare_window)
         print("--- dive export: handset LOG EXPORT vs web /dive/<n>.csv")
         before = len(checks)
         dive_row_equality(args.host, args.handset, checks)

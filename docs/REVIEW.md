@@ -681,8 +681,8 @@ made to name our bus, while the two `requestFrom` call sites in this repo are
 "that line again" into an attributable event. A host test can pin the sentence; whether it
 ever fires needs the console.
 
-### P11 — `web_probe`'s transport comparison loses one answer and then reports every
-later one as a firmware disagreement
+### P11 — `web_probe`'s transport comparison lost one answer and reported every
+later one as a firmware disagreement — **closed, 2026-11-29**
 
 `compare_transports` sends the same command over `/ws` and UART2 back to back and
 compares the answers. On 2026-11-28 an answer window was missed part-way through the
@@ -691,21 +691,66 @@ then carried the **previous** command's answer: `GET SCHEMA` "answered" `ERR out
 range` (the reply to the `SET SP2=2.5` before it), `GET FAULT` arrived with `GET *`'s
 marker `#36`, and so on — 13 of the phase's 15 pairs red in one run, 4 in the next
 (`logs/webprobe_exportlock_20261128_run3.log`, `_run4.log`). The board's answers were
-all present and correct: the sequence is shifted by exactly one window, which is the
-failure BENCH.md's web section already names ("replies attributed to the next command
-and all eight equality checks failed on good firmware"). What is missing is the
-recovery: the phase cannot notice the shift — a shifted window is self-consistent, its
-line count matching the marker it ends on — so one lost answer becomes a phase-wide
-red and the run says nothing about the pairs that were fine. Not firmware, and not the
-dive-lock work: the page legs and `--export-lock` went green in the same runs.
+all present and correct. Not firmware, and not the dive-lock work: the page legs and
+`--export-lock` went green in the same runs.
 
-**To close it:** make each pair independent rather than trying to detect the slip — a
-fresh WebSocket per command (the handshake is a few ms and the tool already builds
-one), or at least a re-handshake after an empty window — so an answer lost in flight
-cannot move into the next command's window; and have the phase report `window lost at
-command k, N pairs not compared` as a not-evaluated state rather than as red pairs
-whose detail reads like the two transports disagreeing. Host grading follows the
-sibling pattern: `--selftest` over planted shifted transcripts, like `selftest_scrub`.
+**The mechanism, now read out of the source rather than inferred from the shift.**
+The phase held **one** `Ws` for all 15 commands. `runCommand` addresses every reply to
+a client id (`src/comms/web_server.cpp:137-156` → `g_ws->text(id, …)`), so a reply
+produced after its window closed is still in that client's queue, and the next command
+that reads the same connection receives it — with a marker counting its own lines, so
+the pair looks self-consistent and no per-pair check can see the slip. The batching
+comment at `web_server.cpp:79-86` is why the reply can be late at all: a SCHEMA burst
+once stalled AsyncTCP's output for >13 s on this bench.
+
+**What the tool does now** (`tools/web_probe.py`):
+
+* one **window** per command: `web_answer_window` handshakes, asks, reads, closes. A
+  late reply is delivered to a client that is gone, so it cannot move sideways;
+* the pair's grade is a **three-state** function, `grade_transport_pair`: agree,
+  disagree, or *not comparable*, the last one whenever a window never showed its
+  answer boundary — the web's `#<n>` marker, or on UART2 the 2 Hz stream resuming.
+  UART2 has no marker, so silence with no boundary is never read as "answered nothing";
+* a lost boundary is retried once on a fresh window (`--compare-retries`), then reported
+  `NOT EVALUATED`, and the phase adds its own check naming the pairs nobody compared
+  (`--compare-window` shortens the window to witness that path on metal);
+* if a self-consistent shift ever does land, the pair stays red but the detail names the
+  command whose reply was quoted, so the red says "the tool's independence broke"
+  instead of reading like a firmware disagreement.
+
+| run | web load | pairs compared | pairs not evaluated | what came out red |
+|---|---|---|---|---|
+| `logs/webprobe_p11_calm_20261129.log` | none | 15 / 15 over 15 windows | 0 | nothing: 68 checks, 0 failures |
+| `logs/webprobe_p11_flood_20261129.log` | 12 keep-alive clients alongside, 766 / 789 requests answered | 15 / 15 | 0 | only the two `/surface.csv` `503 "no memory for export"` — §1 P12, not this phase |
+| `logs/webprobe_p11_heavy_20261129.log` | 24 clients + 120 half-open, 864 / 962 answered | 15 / 15 | 0 | the same two §1 P12 reds |
+| `logs/webprobe_p11_lostwindows_20261129.log` | answer window forced to 0.05 s | 11 / 15 | 4 | **nothing.** 7 of the 15 first windows lost their boundary, the retry recovered 3 of them, the other 4 pairs are `NOT EVALUATED` and the coverage check says so (22 web windows opened in all) |
+
+The last row is the item's own claim witnessed on metal: the load that used to produce
+a red on every later pair now produces four not-evaluated pairs and no firmware claim.
+
+Host grading: `--selftest` went 48 → **90 cases**, including a scripted board that
+addresses replies per client and can be told to answer late (`late_for`) or to hand a
+window the previous command's reply (`shift_for`), and a scripted UART2 that goes quiet
+mid-answer. **16 named mutations** of the new code are in
+`logs/comparegrade_mutation_20261129.log`: each reddens its named case, all 16 detected,
+file restored byte-exact, 0 failures before and after. Three defects were found in the
+new code by its own tests before any of it was run against a board — the marker regex's
+first group is the ` dropped` suffix, not the count, so the first cut crashed on
+`int(None)`; a failure text quoted the module's 6 s window instead of the one the run
+was given; and the retry hid the truncation case until the planted gap was made to
+repeat on every attempt.
+
+**Fixing it also removed a quieter defect in the same phase.** `uart_reply_lines` used
+to stop reading at the first `readline()` timeout — 0.5 s of wire silence — so a
+multi-line answer split across a gap was compared **half against whole**. That is the
+same class as the shift: a harness window that is shorter than the answer. It now reads
+the whole window unless it sees the boundary, pinned by mutation C13.
+
+**Not proven:** that the metal runs would have caught a shift on their own — none of the
+three lost a boundary, so the not-evaluated path is witnessed by the forced 0.05 s run
+(real board, artificial window) and the planted transcripts, not by a natural flood.
+The natural-flood rows prove the other half: fifteen independent windows survive a
+12-client and a 24-client flood that the old single connection did not.
 
 ### P12 — the board refuses exports for want of memory, and nothing anywhere records what its memory was
 
@@ -715,15 +760,28 @@ export"` 6 times out of 62 answers** (`logs/storm_twotransport_20261128_c8c.log`
 in `..._c8d.log`). That refusal is the designed degradation and the route is correct to
 make it: `serveDiveCsv` asks for a 64 KB block before reading any flash
 (`src/comms/web_server.cpp:305`, and the refusal at `:307`) so a failed export costs no
-allocation and no read. What does not exist is any record of the memory itself. The
-`HB` heartbeat line — the one line the bench, `soak_logger` and `hw_accept` all parse —
-carries no heap field, and grep finds no `esp_get_free_heap_size`/`heap_caps_*` call in
-`src/` at all except the web layer's boot line `web: AP … (heap %lu)`
-(`src/comms/web_server.cpp:455`) and the page greeting
-(`:169`). So the firmware told the bench "I could not get 64 KB" and told it nothing else:
+allocation and no read. What does not exist is any record of the memory itself that
+**anyone can read**. The `HB` heartbeat line — the one line the bench, `soak_logger` and
+`hw_accept` all parse — carries no heap field. Corrected 2026-11-29, because the first
+version of this paragraph overstated the grep: the web layer *does* watch its heap
+(`noteHeap()` at `src/comms/web_server.cpp:72-75` keeps `g_minHeap`, updated on connect,
+after each command, and at boot) and it even exports the number —
+`uint32_t minFreeHeap()` (`:534`, declared in `web_server.h:75`) — and **nothing in the
+tree calls it**: the only places the value reaches a human are the boot line
+`web: AP … (heap %lu)` (`:455`) and the page greeting (`:169`), both one-shot at connect.
+So the firmware told the bench "I could not get 64 KB" and told it nothing else:
 not how low the heap had gone, not whether it recovered after the flood, not whether the
-next export would fail. The 503 count is the *only* heap telemetry this repo has, and it
-arrives only after the allocation has already failed.
+next export would fail. The 503 count is the *only* heap telemetry this bench can see, and
+it arrives only after the allocation has already failed.
+
+Seen again on 2026-11-29, and this time on the **surface** route rather than the dive one:
+`GET /surface.csv` answered `503 "no memory for export"` during both floods run for §1
+P11 — `logs/webprobe_p11_flood_20261129.log` (12 keep-alive clients, 766/789 requests
+answered) and `logs/webprobe_p11_heavy_20261129.log` (24 clients + 120 half-open,
+864/962). Each run logged it twice, as the HTTP fetch failure and as the missing identity
+row, which is the page-side consequence: the surface log export came back as twenty bytes
+of refusal text where a `SURFACE,` header and its records should have been. The dive
+route's 64 KB block was not the only one that went wanting.
 
 Why it is worth queuing rather than closing: a diver's phone retrying an export sees
 refusals and the dive log shows nothing about why. And the two transports read the same
@@ -738,7 +796,11 @@ of someone else's decision: no rig, no gas path, no C3 hardware.
 `HB` field (append-only is the rule for that line, and `soak_logger`, `hw_accept` and
 `web_storm`'s parsers must all be updated in the same change — `soak_logger --selftest`'s
 fixtures are the ones that break first), or cheaper still, answer a `GET HEAP` console
-command; then have a storm run report **minimum free heap during the window** next to the
+command. `minFreeHeap()` is already there and already called at the right moments — connect,
+after every web command, boot — so the cheap version is plumbing an existing number out,
+not measuring a new one; what it will *not* answer is the minimum during a window in which
+no web command completed, which is what an `HB` field would.
+Then have a storm run report **minimum free heap during the window** next to the
 503 count, and grade it against the export's own 64 KB cap — a flood whose minimum heap
 is below the block the export path asks for is a flood that *must* produce 503s, and that
 is the sentence worth pinning. Whether the fragmentation is caused by the web layer's own
@@ -788,6 +850,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | a C3-b leg and PLAN.md's src tree still named depth parts that are not on the bench | the leg told the next operator to cross-check depth "vs BMP085 on the same standpipe" — a comparison this rig cannot run since 2026-11-23 — and the plan's tree listed `depth_sensor.*` and `bmp085.cpp`, **neither of which has existed since `1e1e15a`** | **closed** (2026-11-28) | the leg is re-pointed at the reference the bench actually has (tape marks at 0.0/2.0/5.0 m, each `T,` depth within 0.3 m, hysteresis through 3 m kept) and says out loud that a second-sensor comparison is not runnable here; the tree line now lists the seven files really in `src/sensors/`; the dated 2026-11-23 records in PLAN.md and BENCH.md's C3-a paragraph stay, because they are the reason depth is identity-gated at boot | new |
 | a bus error line the bench cannot attribute, plus an observation that was never captured | `requestFrom(): i2cWriteReadNonStop returned Error -1` names no bus and no address, so a probe NACK and a fault NACK look identical — and the "every ~6 s on a healthy bench" version of it, repeated in this session's own notes, is **not in any log the repo keeps** | **open (the tooling half), §1 P10**; both guesses about the line closed by counting | every copy in the repo's logs identified: once per boot in all four acceptance captures, immediately before the depth announce — the two-address identity probe (`src/sensors/lps28.cpp:15`) on a board whose XSA pad puts the chip at `0x5D`, so `0x5C` NACKs by design; and pairs 17 ms apart every ~25 s in `logs/soak_20261122_094738.log` at uptime 29 573 s, which is the arbiter recirculating one day **before** the LPS28DFW was fitted. Not the removed chip: absent from `lib_deps`, from `~/.platformio/lib`, and **0** `BMP085` symbols in `firmware.map`. Owed: a timestamped soak count, and a transport-level message that names bus + address (the core's line at `Wire.cpp:499` cannot) | new |
 | the acceptance matrix's reply window was a per-row custom, and a third multi-line answer walked into it | `GET *` had the amputation in 2026-11-26 — first-match stops at the first line of a 36-line reply, and the tail then answers the NEXT command — `GET SCHEMA` got its marker today, and `GET HIST` (one `HIST,` line per cell, `src/control/cellhist.h:62`, all of it a single `write()`) did not. Two of three rows patched by hand with the rule kept in a comment: the third one was still waiting | **closed** (2026-11-28): the rule lives in one reader (`ReplyWindow`) and a row declares `family:<regex>`. The window drains the family, steps over the controller's volunteered `T,`/`D,`/`E,`/`HB ` lines, and pushes back the first line belonging to neither — pushback is what makes draining safe instead of merely thorough. The old `collect` marker, which drained to silence and could not push back, is retired. Nine host cases grade **two consecutive windows** (what the first consumed, what the second found), including the defect reproduced on purpose: with no family, two `HIST,` lines answer `GET VBAT_MIN`. Five mutations, five reddened — drop a family marker, drop the pushback, end the drain at interleaved telemetry, remove the family boundary, restore `GET *`'s old shape. A sixth mutation attempt reported zero failures and meant nothing: it was a syntax error, so the suite never ran; re-run as a valid row it reddened. `--selftest` is 179 cases, the extra three being the replay guard below. **The rule then failed its first live drive (2026-11-28, over the S3 bridge): the drain's only exit was a silent line, and a bench is never silent** — the first family row (`GET *`) was still inside its drain **801 s** into a matrix-only run (`logs/stall_repro_run2_stdout.log`, last console line `[801.32s]`, its handset phase log never written), and two earlier full batteries (started 17:13:53 and 17:56:54) were killed with the console log frozen at its 2260 B boot flush and no phase log at all. Proven from outside first — `ptrace` tools were unavailable, so the witness is `/proc/<pid>/io` deltas: ~170 B/s read (the volunteered stream), no writes to the handset port — then read back from the code, one unbounded loop. Host fixtures could not have caught it: they run out and answer `""`, which is the exact silence a bench withholds. The drain is now bounded twice — the window's deadline, and at most 10 consecutive stepped-over lines (a family is ONE `write()`; at 2 Hz telemetry, ten volunteered lines means it is over) — and the tenth case drives a 4000-line never-quiet flood, its bound asserted as a literal so widening the constant cannot mutate the test green. Three more mutations, three named reddens: limit→10⁹, restore-the-unbounded-loop, remove-step-over. | new |
+| one web connection carried the whole transport-comparison phase | a reply produced after its window closed was read by the **next** command on that connection, self-consistently: 13 of 15 pairs red on good firmware (§1 P11) | **closed 2026-11-29** | one window per command, three-state pair grading keyed on the answer boundary, one retry, and a coverage check that names the pairs nobody compared; 90 `--selftest` cases, 16 named mutations | §1 P11 |
 | `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28): an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
 
 

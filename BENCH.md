@@ -91,9 +91,25 @@ tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export
                                  # §1 P11: one lost WebSocket answer window shifts every
                                  # later pair by one, and the board's answers are all
                                  # present and correct. The page, dive-lifecycle and
-                                 # dive-lock legs are green.
+                                 # dive-lock legs are green.  THAT DESYNC IS FIXED
+                                 # (2026-11-29, §1 P11): each command now asks on its own
+                                 # web window and a window that never shows its answer
+                                 # boundary is NOT EVALUATED, not a red.
+tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --no-dns
+                                 # 68 checks, 0 failures (2026-11-29, board idle): 15 of 15
+                                 # transport pairs over 15 separate web windows. Under a
+                                 # concurrent web_storm flood the pairs still came out
+                                 # 15 of 15 and the only reds were §1 P12's two
+                                 # `503 "no memory for export"` on /surface.csv —
+                                 # logs/webprobe_p11_{calm,flood,heavy}_20261129.log
 tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page +
-                                 # surface-log + export-lock graders, no board: 48 cases
+                                 # surface-log + export-lock + transport-comparison
+                                 # graders, no board: 90 cases (was 48). The transport
+                                 # cases drive the whole phase against a scripted board
+                                 # that answers per client and can be told to answer late
+                                 # or to hand a window the previous command's reply; its
+                                 # 16 named mutations are in
+                                 # logs/comparegrade_mutation_20261129.log
 tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no board and
                                  # no radio: the stall-grade join (the ceiling is
                                  # hw_accept's, read against `TASK_STALL_CONTROL_MS` from
@@ -707,7 +723,7 @@ the firmware for the operator's network.
 | Page (self-contained) | references nothing external but itself. The AP has no uplink, ever, so any CDN or cross-site reference is a dead page on the day it matters |
 | DNS | any name at all resolves to the AP IP — the other half of the captive portal (C2-e above: without it a phone resolves nothing and "the page does not load") |
 | WebSocket | handshake verified against RFC 6455 (`Sec-WebSocket-Accept` recomputed locally, no library: the point is to verify the server, so a dependency would be verifying itself); the `#boot <uptimeMs> <freeHeap>` hello on connect; then every command's answer must end with a `#<n>` marker whose **n equals the answer's line count** — if it does not, the browser renders half a table |
-| Equality | each command sent twice **back to back** — once over the WebSocket, once on UART2 — with identical non-stream reply lines. That is the project's central claim (PLAN: one command session, not one per transport) |
+| Equality | each command sent twice **back to back** — once over the WebSocket, once on UART2 — with identical non-stream reply lines. That is the project's central claim (PLAN: one command session, not one per transport). Each command asks on **its own web window** (handshake, ask, read, close): the board addresses replies per client, so a reply that arrives after its window has closed must be thrown away, not left on a shared connection for the next command to read as its own. A pair whose window never showed its **answer boundary** — the web's `#<n>` marker, or on UART2 the 2 Hz stream resuming — is `SKIP`/not evaluated after one retry on a fresh window, and the phase ends with its own check naming the pairs nobody compared. `--compare-retries` and `--compare-window` are there to exercise that path on metal |
 | `--dive-cycle` | `DIVE START` from the browser takes the radio out from under the associated client (HTTP stops answering, the socket dies), the dive is then closed over UART2 — the web cannot close the dive that switched itself off, which is itself the argument for the handset being the in-water transport — and the AP is broadcasting again with a fresh WebSocket working |
 
 Measured 2026-11-24 with the surface log, 62 checks, 0 failures; on 2026-11-23,
@@ -716,14 +732,26 @@ Measured 2026-11-24 with the surface log, 62 checks, 0 failures; on 2026-11-23,
 25 445 bytes identical to the repo, all eight commands identical on both
 transports, markers matched every answer (`GET *` → 32 lines, `#32`).
 
-Three traps this tool walked into, all of them harness bugs that looked like
+Four traps this tool walked into, all of them harness bugs that looked like
 firmware faults — worth re-reading before adding a check:
 
 * **`#` is not one vocabulary.** The server also sends `#boot <uptimeMs> <freeHeap>`
   when a socket connects. Treating any `#` line as the answer marker stopped
   reading at the hello, so every reply was attributed to the *next* command and
   all eight equality checks failed on good firmware. Match the marker shape
-  exactly (`#\d+( dropped)?`).
+  exactly (`#\d+( dropped)?`) — and note its one group is the ` dropped` suffix, not
+  the line count: a check that reads `group(1)` as the count is reading `None`.
+* **A late reply is a late reply, not the next command's reply.** With one connection
+  for the whole phase, a reply produced after its window closed was delivered to that
+  same client and read by the following command — self-consistently, marker and all,
+  since the marker counts the lines of the reply it belongs to. 13 of 15 pairs went red
+  on good firmware (docs/REVIEW.md §1 P11, closed 2026-11-29). The fix is not to detect
+  the slip: it is one connection per command, so a late reply has nowhere to land, plus
+  a pair grade that calls a window with no answer boundary NOT EVALUATED.
+* **A read window shorter than the answer truncates it.** The UART2 reader used to stop
+  at the first 0.5 s `readline()` timeout, so a multi-line answer split by a link gap was
+  compared half against the other transport's whole answer. On a transport with no
+  end-of-answer marker, silence is not the end of an answer — only the stream resuming is.
 * **Two separate passes compare different states.** Running the web matrix and
   then the UART matrix "disagreed" on `GET *` (`SP2=0.550` vs `0.700`) purely
   because the web pass had already executed `SET SP2=0.70`. Interleaving is the
@@ -733,6 +761,19 @@ firmware faults — worth re-reading before adding a check:
   command` for a reason that has nothing to do with the firmware. See the
   handset-link section below; `hw_accept.py` and `web_probe.py` both flush the
   controller's buffer, and report what the flush drew.
+
+Measured 2026-11-24 with the surface log, 62 checks, 0 failures; on 2026-11-23,
+34 checks, 0 failures: radio unreachable under the client
+0.5–1.0 s after `DIVE START`, AP back and serving 200 after `DIVE END`, page
+25 445 bytes identical to the repo, all eight commands identical on both
+transports, markers matched every answer (`GET *` → 32 lines, `#32`). Re-measured
+2026-11-29 after the §1 P11 fix: 68 checks, 0 failures with the board idle, and the
+equality phase still 15/15 under two concurrent `web_storm` floods (12 clients; 24
+clients plus 120 half-open) — `logs/webprobe_p11_calm_20261129.log` and its `_flood`
+and `_heavy` twins, which also caught §1 P12's `503 "no memory for export"` on
+`/surface.csv`. With `--compare-window 0.05` the same phase loses the boundary on 7 of
+its 15 first windows, recovers 3 of them on the retry, reports the other 4 NOT EVALUATED,
+and fails nothing: `logs/webprobe_p11_lostwindows_20261129.log`.
 
 ### The handset link on the bench (no USB-UART adapter in the drawer)
 

@@ -4,6 +4,14 @@ Rules that never expire: **never open `/dev/ttyUSB0` while
 `tools/soak_logger.py` runs** (two readers, both blind), and nothing here
 counts as done until it is *watched happening on the bench*.
 
+**Heavy web shapes from this PC are unmeasurable until its Wi-Fi is repaired (2026-11-29,
+docs/REVIEW.md §1 P16).** `iwlwifi` (Intel 9260) logged 209 `Microcode SW error` +
+`Queue … stuck for 10000 ms` restarts on 2026-11-29 — each one a ~10 s TCP blackout to
+everywhere, association and ICMP intact. In a flood log from this machine, a flap, a
+timeout or a refused connect is that card's signature until proven otherwise; console and
+firmware counters stay valid (the console is a wire), client-side tallies are floors. A
+phone is the free control: it does not flap.
+
 **The open-item list is `docs/REVIEW.md` §1, not this file.** The C3 checklist below is
 the bench's own view of the same work: ticking a C3 leg and closing the matching §1 item
 are one change, and a leg that ends with a number that contradicts a §1 claim means §1

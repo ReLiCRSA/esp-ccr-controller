@@ -1181,6 +1181,77 @@ silence about them.
 log (`iw dev wlan0 station dump`, or the tool's own nmcli probes) run across a heavy shape,
 so the loss gets a time and a side. Then decide whether it is a bench limit to document in
 BENCH.md — which shapes this PC can drive — or a firmware one to open as its own item.
+
+**Closed from the PC side on 2026-11-29 — see §1 P16.** The non-client witness asked for
+above exists: the kernel journal. It shows this PC's Wi-Fi driver dying by itself, in the
+same windows, with the association kept up underneath it — which is exactly the "one
+station associated while that station cannot open a socket" state P14 had to describe as a
+paradox. The heavy-shape numbers stay a bench limit until a rerun on repaired hardware
+says otherwise; what is re-attributed is *which* side failed.
+
+
+---
+
+### P16 — the bench PC's own Wi-Fi driver crashes every 10–45 s, and the dashboard's "board down" is that, not the board — **closed as a bench fault, 2026-11-29**
+
+Found watching the flap itself, and it started as a question about the page: the web
+dashboard periodically shows **NO DATA — the radio is off in a dive, or the link is
+down**, goes green again a few seconds later, and the same window a phone sees fine —
+the user's "it does not happen on mobile" is what pointed the bench at itself.
+
+**What watching produced** (page sampler in the browser, board beats from
+`tools/soak_logger.py`, `ping -i 0.4`, curl timelines — all in one clock window):
+
+* The page's WebSocket is never dropped during a flap: the pill stays `live` and only
+  the 3 s silence rule (`web_page.h`, `Date.now()-lastRx>3000`) greys the banner; then
+  the queued replies arrive as a burst — "it flows back with a few lines" is the queue
+  draining, not the link recovering.
+* The board never notices anything: console beats every 5 s with monotone `smp=` across
+  every flap, `worst=4` ms, `heapbig=110 580`, no stall, no WIFI line, no boot.
+* On the PC, TCP to the board dies in blocks: curl `connect` in 5–27 ms (SYN lands) then
+  **no answer at all for ~3–10 s**, in ~10 s blackouts every ~13–20 s; ICMP to the same
+  IP answered through them at 7–13 ms. 24 of 150 curls failed inside one such window.
+* The kernel journal names the side. `iwlwifi 0000:05:00.0` (Intel 9260, firmware
+  `46.7e3e4b69.0`, kernel 7.3.6-3-cachyos):
+  `Queue 10 is active on fifo 1 and stuck for 10000 ms` followed by
+  `Microcode SW error detected. Restarting 0x2000000.` — a 10 s TX-queue stall, a
+  firmware crash, a device restart, while wpa_supplicant keeps the association and the
+  kernel keeps replying to ping. **209 of these crashes on 2026-11-29 alone** (first at
+  02:53:35), 63 on 2026-11-28; during the observation they fire every 9–45 s.
+* Signal is not the variable: the board's AP is at **−28 dBm**, 81/150 MBit/s — a clean
+  close link. The mobile client that *doesn't* flap is the discriminator the bench
+  should have used first.
+
+**What it re-attributes.**
+
+* The dashboard flap: the PC's radio, for 10 s at a time. Nothing firmware-side was
+  involved, and `expref=`/`expab=` stayed flat through every window.
+* §1 P14's `EHOSTUNREACH` storms and its "station counter claims one station while that
+  station cannot open a socket": the driver is alive enough to hold the association and
+  answer ICMP, dead enough to stall TCP — the paradox is the restart, not the board.
+  P13 legs d–i were run on 2026-11-29, a day with 209 driver crashes; their **firmware
+  counters (console beats, `expref=`, the board's own answers) are unaffected** — the
+  console is a wire — but their *client-side* answer tallies are floors, not measurements.
+* §1 P15's own witness leg `p15_storm_8c_a` (ran ~18:35:30–18:37:26; crashes logged at
+  18:35:29, 18:36:45, 18:36:54, 18:37:01, 18:37:15, 18:37:25): its load was delivered
+  over a crashing Wi-Fi card. Its graded claims — 0 memory refusals, flat `expref=`,
+  the slot-cap 503 classified correctly — come from the console and the firmware's
+  counters and stand; the client-side `answered-200 48` total is a victim and is now
+  labelled so on the leg.
+
+**Not claimed:** whether any particular P13 `EHOSTUNREACH` cluster coincides with a crash
+line — the legs' epoch windows have not been cross-checked against the journal
+line-by-line. What IS claimed is that during 2026-11-29 this PC's Wi-Fi was down ~10 s at
+a time every tens of seconds, with kernel evidence, while the board's beats never blinked.
+
+**Next step (a bench decision, not taken yet).** Repair the PC before any further heavy
+shape is believed: the loaded 9260 firmware (46) is the newest installed; the known
+workaround directions are the TX-aggregation quirk (`iwlwifi.11n_disable=8`) and trying
+the older installed firmware (34/38 are on disk). Then rerun one P13-shape leg: if the
+client tally moves with the repair, P14 can be re-closed as hardware retired rather than
+a bench limit, and every P13 client-side number gets a graded floor. Until then BENCH.md
+says plainly: heavy web shapes from this PC load nothing for seconds at a time, and a
+flap or a refused connect in a flood log is this card's signature.
 ---
 
 ## 2. The finding index
@@ -1229,6 +1300,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **open (the mechanism), §1 P13** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg | §1 P13 |
 | the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
 | the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (witnessed on metal the same day) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
+| the dashboard flaps "board down" → green under no load, and heavy flood legs lose connects — and 209 kernel `iwlwifi Microcode SW error` / `Queue … stuck for 10000 ms` crashes on this bench PC on 2026-11-29 explain both | the page's socket survives and only its 3 s silence rule trips; the board's beats never blink; TCP to the board blacks out ~10 s at a time while ICMP answers at 7–13 ms, at −28 dBm; the same cadence as P14's EHOSTUNREACH | **closed as a bench fault, 2026-11-29** (PC repair + one rerun to retire P14 too) | BENCH.md names the card's signature; P13/P15 client-side tallies re-labelled as floors; firmware counters unaffected | §1 P16 |
 | `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28) | an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
 
 
@@ -2799,6 +2871,7 @@ who has to catch the next one.
 | `tools/heap_fragment.py`'s load claim keyed on the failure **errno names**, so a window that answered 96 of 280 was reported as having reached nobody | `logs/p13_fragment_20261129_c_stdout.log` prints `[NOT EVALUATED] the flood actually reached the controller: 24 connects failed with EHOSTUNREACH … the bench's radio was re-armed 1 time(s)` over a counters line reading `answered-200=34, answered-302=18, answered-404=32, answered-503=12` — 96 answers, against `web_storm.py`'s floor of 32 for that shape, whose own docstring says "the floor's only job is to catch the run that reached nobody" | the delivery verdict is keyed on that same floor (imported, not copied), and the errno counts and the re-arm count are printed as what happened inside the window rather than as the verdict. Re-graded on that floor, `c`'s 96 of 280 grades PASS today and `b`'s 32 of 545 — 368 of them `EHOSTUNREACH` — still reddens for missing the floor, not for the errno list (`logs/p13_fragment_20261129_b_stdout.log`). Mutations M20/M21 |
 | the leg's beats and its console lines were stamped by **two different clocks**, and a new check caught it on metal before any answer was drawn from it | `logs/p13_fragment_20261129_f_stdout.log` and `..._g_stdout.log` both print `[FAIL] the ap-down window lies between the console's own radio lines: console says down at 286.32s … ap-down beats taken with the radio back up: [118548.09…, 118553.10…]` — the beats carried raw `time.monotonic()` (33 h of machine uptime) while the log's own stamps were seconds since the reader started. Both legs then answered their two AP questions `NOT EVALUATED`, which is the correct output from wrong input | the beat and the stamp share the reader's zero (`time.monotonic() - t0`), a check scans the reader for it, and mutation M35 puts the raw call back and reddens. The two legs stay as they ran: their load, refusal and phase numbers are good, and their AP answers are not |
 | "both web export routes malloc one contiguous 64 KiB block before reading any flash" — true wherever it was written on 2026-11-29 (§1 P12's and P13's prose, BENCH.md's ruler section, `docs/HANDSET_PROTOCOL.md` §4) | it was true when written and stopped being true the same day: §1 P15 made the routes stream the handset's chunk walk, and the block is now a ruler no allocation asks for. The dated sections keep their sentences as records of what the P12/P13 legs measured; the protocol document and BENCH.md — the live instructions — were re-pointed, and a test now reddens any export route that names `kExportBlock` | §1 P15 |
+| "under a storm shape the board's access point stops answering this PC" (§1 P14 as filed 2026-11-29, and its "nothing on the board says so") | the side that stopped answering is this PC's Wi-Fi: `iwlwifi` (Intel 9260) logged 209 `Microcode SW error` + `Queue … stuck for 10000 ms` restarts on 2026-11-29, each a ~10 s TCP blackout while the association and ICMP survive — which is also why the station counter kept claiming one station | §1 P16 |
 | a scan written inside the file it scans passed on the broken file | a whole-file `sed` over `tools/heap_fragment.py` replaced the imported `FIRMWARE_EXPORT_BLOCK` with the literal `65536` — which broke the rule that the ruler has one owner — and the tool's own scan, which was checking that same file, was rewritten by the same `sed` and reported **0 failures**; the leg still ran and graded memory against a retyped constant | the durable guard lives on the other side of the language boundary: `test/test_heapwatch` greps both bench tools and reddens if one stops importing the heap-tail regex, stops applying it, grows a `heapmin=(` regex of its own, or grades memory without `FIRMWARE_EXPORT_BLOCK`. Mutations X1/X3 are probed by that C++ test, not by the tool, and both reddened; the in-file scans that survived now build their needles at runtime so a scan cannot contain the code it looks for
 
 

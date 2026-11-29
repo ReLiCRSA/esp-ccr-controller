@@ -24,16 +24,20 @@ What it verifies, and what each part is for:
            ends unless the marker count equals the answer's line count - and for
            the over-long case that the marker says `dropped`.
   EQUALITY each command sent twice, BACK TO BACK, once over the WebSocket and
-            once on UART2. Thirteen must be byte-identical (one command path, two
-            transports: the project's central claim) - including the over-long case,
-            comparable only since `proto::LineReader` drops the whole line on UART2
-            instead of truncating it and dispatching the tail as a second command;
-            `GET DS` and `GET WIFI` are each compared with one timing field excepted
-            (`age_s` is seconds since the sensor's last good read, `idle_left_s` a
-            live countdown, and the two sends are ~0.4 s apart). Each command asks on
-            its OWN web window: the board addresses replies per client, so one shared
-            connection hands a late reply to the NEXT command - docs/REVIEW.md §1 P11,
-            one lost answer and 13 reds on good firmware. A pair whose window never
+            once on UART2: sixteen commands, one command path and two transports
+            (the project's central claim). Thirteen must be byte-identical -
+            including the over-long case, comparable only since `proto::LineReader`
+            drops the whole line on UART2 instead of truncating it and dispatching
+            the tail as a second command. Three are compared with NAMED fields
+            excepted, and the exception is stated in the check itself: `GET DS`
+            (`age_s`), `GET WIFI` (`idle_left_s`, `stations`) and `GET HEAP` (all
+            four memory samples: they are samples of an allocating machine, and the
+            refusal count moves if any client is refused an export between the two
+            sends). The SHAPE of the HEAP line is compared, so a transport answering
+            heap out of its own copy is caught. Each command asks on its OWN web
+            window: the board addresses replies per client, so one shared connection
+            hands a late reply to the NEXT command - docs/REVIEW.md §1 P11, one lost
+            answer and 13 of 15 pairs red on good firmware. A pair whose window never
             showed its answer boundary (the web's `#<n>` marker, UART2's stream
             resuming) is retried once and then NOT EVALUATED, and the phase ends with
             a check naming the pairs nobody compared; --compare-window and
@@ -97,6 +101,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from port_id import open_quiet          # noqa: E402  (console reader, no reset)
+# The block both web export routes malloc, read out of src/comms/heapwatch.h by
+# hw_accept.py — imported, not retyped, so the ruler is the firmware's number and
+# not a remembered 64 KB (the same join web_storm.py uses).
+from hw_accept import FIRMWARE_EXPORT_BLOCK  # noqa: E402
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"     # RFC 6455
 
@@ -126,6 +134,20 @@ MATRIX = [
     ("GET SCHEMA", "ranges the page will enforce", "identical"),
     ("GET *", "every setting", "identical"),
     ("GET FAULT", "fuse/duty picture", "identical"),
+    # The memory behind a refused web export (docs/REVIEW.md §1 P12), on the same
+    # command path as everything else. All four fields are samples of an allocating
+    # machine and are excepted — free bytes and the biggest contiguous block move
+    # with every request, and the refusal count moves if any client on the network
+    # has an export refused in the ~0.4 s between the two sends, which is what
+    # happens when this phase runs beside a web_storm flood. What is NOT excepted is
+    # the shape: one `HEAP,` line of four decimal fields on both transports. That is
+    # the whole point of the key — the handset and the browser read the same four
+    # counters in comms/heapwatch.cpp, so a web layer answering heap out of its own
+    # private copy (the dead `minFreeHeap()` this item replaced) is caught here.
+    # The refusal COUNT's cross-transport equality is graded where it cannot move
+    # between reads: hw_accept.py's grade_heap and web_storm.py's pairing.
+    ("GET HEAP", "free / floor / biggest block / export refusals",
+     "identical-except-memory"),
     # Which chip owns depth. Compared with one field excepted, and the exception
     # is stated rather than waved at: `age_s` is seconds since that chip's last
     # good read, and the two sends are ~0.4 s apart, so THAT field may legitimately
@@ -836,6 +858,22 @@ def grade_transport_pair(web, marker, note, uart, uart_end, mode,
         same = scrub_timing(web) == scrub_timing(uart) and bool(got)
         return same, (f"web {web[:2]} | uart {uart[:2]} | marker {marker} — "
                       f"age field excepted (the sends are ~0.4 s apart)")
+    if mode == "identical-except-memory":
+        # Both sides must actually answer a HEAP line of the published shape; the
+        # fields inside it are then excepted (scrub_heap states why each one moves).
+        wshape = [heap_shape(l) for l in web if l.startswith("HEAP,")]
+        ushape = [heap_shape(l) for l in uart if l.startswith("HEAP,")]
+        well = len(wshape) == 1 and wshape[0] is not None
+        uell = len(ushape) == 1 and ushape[0] is not None
+        if not (well and uell):
+            return False, (f"web {web[:2]} | uart {uart[:2]} | marker {marker} — "
+                           "HEAP is not answered with one line of four decimal "
+                           "fields on both transports: a shape difference is a "
+                           "protocol difference, not a timing one")
+        return True, (f"web {web[:2]} | uart {uart[:2]} | marker {marker} — the four "
+                      "memory fields excepted (samples of an allocating machine, and "
+                      "the refusal count moves if any client is refused in between); "
+                      "the shape is compared")
     return False, f"unknown comparison mode {mode!r} in the check table"
 
 
@@ -972,6 +1010,183 @@ def scrub_timing(lines):
     return out
 
 
+# What a refused export looks like in this tool's own check details. It is a
+# matcher over the tool's words rather than a counter threaded through the code
+# because the refusals arrive in three different phases (the page probe's
+# /surface.csv fetch, the dive-row leg, the export-lock window) and a counter in
+# each one is three places to forget. The selftest pins the matcher against the
+# real captured strings, and a 503 that does NOT match it is reported as
+# unevaluated rather than counted as zero.
+EXPORT_REFUSAL_RE = re.compile(r"no memory for export|HTTP Error 503|503, ")
+# The route, pulled out of the same detail. Written as two named shapes rather
+# than a general path match because the two refused routes have different shapes
+# (`/surface.csv`, `/dive/2.csv`) and the details quote them inconsistently — the
+# identity-row text says `surface.csv` with no slash — and a general matcher
+# would either merge them or count the same refusal twice under two names.
+EXPORT_ROUTE_RE = re.compile(r"(/?dive/\d+\.csv|/?surface\.csv)")
+
+
+def refusals_in(checks):
+    """Which export ROUTES this run saw refused, and any 503 the matcher missed.
+
+    Distinct routes, not check lines: one refused `/surface.csv` reddens two
+    checks (the fetch and the identity row), and counting both would compare a
+    doubled tally against the firmware's counter.
+    """
+    routes, unmatched = set(), []
+    for name, ok_, d in checks:
+        if ok_ is not False:
+            continue
+        if EXPORT_REFUSAL_RE.search(d):
+            # The route is searched for in the check's NAME as well as its detail:
+            # the identity-row check's detail is just the refusal text, and the
+            # same refused /surface.csv would otherwise count a second time under
+            # an invented name.
+            n = EXPORT_ROUTE_RE.search(d) or EXPORT_ROUTE_RE.search(name)
+            routes.add(n.group(1).lstrip("/") if n else "unattributed")
+        elif "503" in d:
+            unmatched.append(d[:120])
+    return sorted(routes), unmatched
+
+
+def grade_export_refusal_memory(refused, unmatched, heap_line, heap_err, block):
+    """A refused export, and what the board says about memory, in one sentence.
+
+    This is the §1 P12 pairing on the transport that actually gets refused. The
+    web routes answer `503 \"no memory for export\"` because one malloc of
+    `heapwatch.h`'s `kExportBlock` failed; the number that decides that is the
+    biggest CONTIGUOUS block, not the free total, and the firmware samples it at
+    the refusal (`noteExportRefusal()`), so the moment of failure is in the
+    record rather than near it. Asking `GET HEAP` over UART2 right after the
+    refusal reads that record from the other transport — the same four counters,
+    and the handset port costs no console reset.
+
+    Three-state, because the sample and the refusal are not the same instant:
+
+      * `big` under the block the routes ask for → the 503 is arithmetic, and the
+        run says so with both numbers;
+      * `big` at or over it → NOT EVALUATED: the block has since come back (the
+        route frees what it allocates), so this window cannot say. Claiming the
+        refusal was not about memory would be inventing a cause;
+      * `refusals` at 0 while a client was refused → RED: the failure happened
+        where the counter could not see it, which is the whole defect this item
+        was about, in its original form.
+    """
+    out = []
+    if unmatched:
+        out.append(("every 503 this run saw is recognised as an export refusal", None,
+                    f"a 503 the matcher did not recognise: {unmatched[:1]}. The tally "
+                    "and the firmware's counter below may be short of the truth"))
+    if not refused:
+        return out
+    if heap_line is None:
+        out.append(("the refused export and the memory that refused it", False,
+                    f"{len(refused)} export(s) were refused and the board's memory "
+                    f"was not read: {heap_err}. The refusal is the only heap "
+                    "telemetry again — that is docs/REVIEW.md §1 P12 as filed"))
+        return out
+    f = heap_shape(heap_line)
+    if f is None:
+        out.append(("the refused export and the memory that refused it", False,
+                    f"{heap_line!r} is not HEAP,<free>,<min>,<big>,<refusals>: the "
+                    "board cannot answer the question the 503 raises"))
+        return out
+    free, floor, big, refs = (int(x) for x in f)
+    if block is None:
+        out.append(("the export block is readable from src/comms/heapwatch.h", False,
+                    "kExportBlock could not be read: block-vs-refusal has no ruler"))
+        return out
+    out.append((f"biggest block <= free bytes ({big} <= {free})", big <= free,
+                "a contiguous block larger than all free memory: one of the two "
+                "numbers is not a memory number"))
+    out.append((f"the firmware counted the refusals its clients saw "
+                f"({refs} >= {len(refused)})", refs >= len(refused),
+                f"clients were refused {len(refused)} export route(s) "
+                f"({', '.join(refused)}) while the board's own counter says {refs}: "
+                "the failure happened where the counter could not see it, and a soak "
+                "reading the console would call this run clean. The counter is per "
+                "boot, so a larger count than this run saw is normal — it includes "
+                "earlier refusals since the last reset"))
+    if big < block:
+        out.append((f"the refusal is arithmetic (biggest block {big} < {block})", True,
+                    f"the biggest contiguous block the board has is {big} B and both "
+                    f"web export routes malloc {block} B in one allocation, so this "
+                    f"export could not be served. Free bytes are {free}, and the "
+                    "board's floor is {m}: which is why `big`, not `free`, is the "
+                    "field that predicts a refusal".replace("{m}", str(floor))))
+    else:
+        out.append(("why this export was refused", None,
+                    f"{len(refused)} refusal(s), but the block sampled after them is "
+                    f"{big} >= {block}: the route frees what it fails to allocate, so "
+                    "the low moment is between samples. This window neither explains "
+                    "nor contradicts the 503 — and it is NOT a pass for the export, "
+                    "which already failed above"))
+    return out
+
+
+def ask_heap(port, window=2.0):
+    """One `GET HEAP` on the handset port, and what it answered (line, error)."""
+    try:
+        ser = open_quiet(port)
+    except Exception as e:                                       # noqa: BLE001
+        return None, f"cannot open {port}: {type(e).__name__}: {e}"
+    try:
+        time.sleep(1.2)                     # the bridge's own settle, as other legs do
+        ser.reset_input_buffer()
+        ser.write(b"\r\n")                  # flush the controller's line buffer
+        ser.flush()
+        time.sleep(0.2)
+        ser.reset_input_buffer()
+        ser.write(b"GET HEAP\r\n")
+        ser.flush()
+        end = time.monotonic() + window
+        while time.monotonic() < end:
+            l = ser.readline().decode(errors="replace").strip()
+            if l.startswith("HEAP"):
+                return l, None
+            if l.startswith("ERR"):
+                return None, f"the board answered {l!r}"
+        return None, f"no HEAP answer within {window} s on {port}"
+    finally:
+        ser.close()
+
+
+def heap_shape(line):
+    """The four fields of a `HEAP,` answer, as strings, or None if the line is not
+    one. Shape, not values: a transport that answers three fields, or a non-number,
+    or `ERR unknown key`, is not answering the same command as the other one."""
+    f = line.split(",")
+    if len(f) != 5 or f[0] != "HEAP" or not all(x.isdigit() for x in f[1:]):
+        return None
+    return f[1:]
+
+
+def scrub_heap(lines):
+    """Blank the four live fields of a HEAP answer and keep every other byte.
+
+    The exception is named field by field, because an unnamed exception is a
+    loophole. All four are samples of a machine that is allocating: free bytes and
+    the biggest contiguous block move with every request, the floor can step down at
+    any moment, and the refusal count is cumulative-per-boot and moves if ANY client
+    on the network has an export refused in the ~0.4 s between the two sends — which
+    is exactly what happens when this phase runs next to a web_storm flood. What is
+    NOT excepted is the shape: both transports must answer one `HEAP,` line with four
+    decimal fields, and a web bridge that answered heap out of its own copy (the old
+    dead `minFreeHeap()`) would have to answer that shape from different code to get
+    past this. The refusal COUNT's cross-transport equality is graded where the count
+    cannot move between the two reads: hw_accept.py's grade_heap joins the handset's
+    `GET HEAP` to the console's own HB tail, and web_storm.py pairs the firmware's
+    count with the 503s its clients were refused.
+    """
+    out = []
+    for l in lines:
+        if heap_shape(l) is not None:
+            out.append("HEAP,<free>,<min>,<big>,<refusals>")
+        else:
+            out.append(l)
+    return out
+
+
 def selftest_scrub():
     """The exception itself is under test: two transports may differ in the
     timing field and NOWHERE ELSE on these lines."""
@@ -996,6 +1211,32 @@ def selftest_scrub():
         same = scrub_timing(a) == scrub_timing(b)
         out.append((name, same == want,
                     f"scrubbed to {scrub_timing(a)} vs {scrub_timing(b)}"))
+
+    # The HEAP shape gate (§1 P12). scrub_heap blanks all four fields, so the ONLY
+    # thing keeping a bad answer red is heap_shape — which makes it the part worth
+    # testing on its own: a grader that scrubs everything and checks nothing would
+    # pass a web bridge answering `HEAP,0,0,0,0` from a stale private copy, and that
+    # is the exact bug this key exists to make visible.
+    shape_cases = [
+        ("four decimal fields is a HEAP answer", "HEAP,181234,96000,70000,0",
+         ["181234", "96000", "70000", "0"]),
+        ("three fields is not", "HEAP,181234,96000,70000", None),
+        ("six fields is not", "HEAP,1,2,3,4,5", None),
+        ("a non-numeric field is not", "HEAP,181234,96000,none,0", None),
+        ("a leading space is not", " HEAP,1,2,3,4", None),
+        ("an empty field is not", "HEAP,,2,3,4", None),
+        ("a refusal is not a HEAP answer", "ERR unknown key", None),
+    ]
+    for name, line, want in shape_cases:
+        got = heap_shape(line)
+        out.append((f"heap_shape: {name}", got == want, f"{line!r} -> {got!r}"))
+
+    # And the scrubber leaves everything that is not a HEAP answer alone: a HEAP
+    # exception that swallowed unrelated lines would hide a real disagreement.
+    kept = scrub_heap(["HEAP,1,2,3,4", "FAULT,0,0,0.0", "SP2=0.700"])
+    out.append(("scrub_heap touches only the HEAP line",
+                kept == ["HEAP,<free>,<min>,<big>,<refusals>", "FAULT,0,0,0.0",
+                         "SP2=0.700"], kept))
     return out
 
 
@@ -1159,6 +1400,116 @@ def _by_name(checks, frag):
     return "MISSING", "no such check"
 
 
+def selftest_memory():
+    """The refusal↔memory pairing (§1 P12), graded on captured refusals.
+
+    The strings in the matcher cases are the details this tool actually printed
+    on 2026-11-29 (`logs/p12_webprobe_compare_20261129.log`: a refused
+    `/surface.csv` and a refused `/dive/2.csv`), so the matcher is pinned to the
+    words in use, not to a guess about them.
+    """
+    out = []
+    honest = "HEAP,124276,107604,55284,8"
+    refused = ["/dive/2.csv", "/surface.csv"]
+
+    # The matcher, against the real strings — and note they arrive as NAME and
+    # DETAIL separately, which is why the route is looked for in both: the
+    # identity-row check's detail is only the refusal text.
+    checks = [("/surface.csv", False, "503, 20 bytes, first line 'no memory for export'"),
+              ("surface.csv has an identity row before any record", False,
+               "no memory for export"),
+              ("dive rows identical on both transports", False,
+               "GET /dive/2.csv: HTTPError: HTTP Error 503: Service Unavailable")]
+    routes, unmatched = refusals_in(checks)
+    out.append(("the matcher finds both refused routes and counts the doubled "
+                "surface sighting once", routes == ["dive/2.csv", "surface.csv"],
+                f"routes {routes}, unmatched {unmatched}"))
+    out.append(("...and misses nothing on those strings", not unmatched, unmatched))
+    r3, _u3 = refusals_in([("a leg that names no route", False,
+                             "503, 20 bytes, no memory for export")])
+    out.append(("a refusal with no route in either name or detail is counted once, "
+                "as unattributed", r3 == ["unattributed"], r3))
+    for name, ok_, detail in grade_export_refusal_memory(routes, unmatched, honest,
+                                                         None, 65536):
+        out.append((f"honest refusal: {name}", ok_ is not False, detail))
+
+    # A 503 phrased some other way must not silently count as zero refusals.
+    r2, u2 = refusals_in([("something else", False, "GET /x: HTTP 500 boom"),
+                          ("odd", False, "HTTP 503 whatever")])
+    out.append(("a 503 the matcher does not know is reported, not dropped",
+                bool(u2) and not r2, f"routes {r2}, unmatched {u2}"))
+    cs = grade_export_refusal_memory(r2, u2, honest, None, 65536)
+    out.append(("...and lands as NOT EVALUATED rather than a pass",
+                bool(cs) and all(c[1] is None for c in cs), cs))
+
+    def has(checks_, needle):
+        return [c for c in checks_ if needle in c[0]]
+
+    # Refused, and the board's counter says nothing happened: the original defect.
+    cs = grade_export_refusal_memory(refused, [], "HEAP,180000,150000,120000,0",
+                                     None, 65536)
+    red = [c for c in cs if c[1] is False]
+    out.append(("a client refused while the firmware counted nothing reddens",
+                bool(has(red, "counted the refusals")), cs))
+
+    # Refused, and the sampled block is big enough: neither an explanation nor a pass.
+    cs = grade_export_refusal_memory(refused, [], "HEAP,180000,150000,120000,4",
+                                     None, 65536)
+    ne = has(cs, "why this export was refused")
+    out.append(("a block big enough at the sample moment is NOT EVALUATED, not a "
+                "clean answer", bool(ne) and ne[0][1] is None, cs))
+
+    # The arithmetic case: the block under the ruler, both numbers in the sentence.
+    cs = grade_export_refusal_memory(refused, [], honest, None, 65536)
+    ar = has(cs, "the refusal is arithmetic")
+    out.append(("a block under the export block states the refusal as arithmetic",
+                bool(ar) and ar[0][1] is True and "55284" in ar[0][2], cs))
+
+    # The board cannot answer, or answers badly.
+    cs = grade_export_refusal_memory(refused, [], None,
+                                     "the board answered 'ERR unknown key'", None)
+    out.append(("a firmware that cannot answer GET HEAP reddens the pairing",
+                bool(cs) and cs[0][1] is False, cs))
+    cs = grade_export_refusal_memory(refused, [], "HEAP,180000,150000,120000",
+                                     None, 65536)
+    out.append(("a HEAP answer missing a field reddens", cs[0][1] is False, cs))
+    cs = grade_export_refusal_memory(refused, [], "HEAP,40000,40000,70000,2",
+                                     None, 65536)
+    out.append(("a block bigger than all free memory reddens the physics check",
+                bool(has(cs, "biggest block <= free")), cs))
+
+    # No ruler: grading a block against a remembered 64 KB is not grading.
+    cs = grade_export_refusal_memory(refused, [], honest, None, None)
+    out.append(("an unreadable export block reddens instead of using a remembered number",
+                bool(has(cs, "export block is readable")), cs))
+
+    # No refusal, healthy board: the leg says nothing and reddens nothing.
+    out.append(("a run with no refusal emits no memory checks",
+                grade_export_refusal_memory([], [], honest, None, 65536) == [],
+                grade_export_refusal_memory([], [], honest, None, 65536)))
+
+    # The live join: the tool asks the handset transport with the firmware's own
+    # block, so the pairing cannot be graded against a stale constant. Scanned in
+    # `main`'s own source: a grader that exists but is never called is how a soak
+    # passes next to a heap nobody read.
+    import inspect as _inspect
+    msrc = _inspect.getsource(main)
+    # The comparison matrix, not just the grader: a command that stops being asked
+    # is invisible in the coverage tally, which counts the rows that ARE there.
+    heap_rows = [r for r in MATRIX if r[0] == "GET HEAP"]
+    out.append(("the cross-transport matrix still asks GET HEAP, compared by shape",
+                len(heap_rows) == 1 and heap_rows[0][2] == "identical-except-memory",
+                f"rows: {[r[0] for r in MATRIX if 'HEAP' in r[0]]}"))
+    out.append(("...and the live run asks GET HEAP on the other transport, with the "
+                "firmware's block",
+                "ask_heap(args.handset)" in msrc
+                and "grade_export_refusal_memory(" in msrc
+                and "FIRMWARE_EXPORT_BLOCK" in msrc,
+                "the memory question went back to being asked on the transport that "
+                "refused, or against a number this tool typed itself"))
+    return out
+
+
 def selftest_compare():
     """docs/REVIEW.md §1 P11: one lost answer window must not become a phase-wide
     firmware disagreement. Graded two ways — the pure pair grader, and the whole
@@ -1228,6 +1579,35 @@ def selftest_compare():
                                       "identical-except-weather")
     check("an unknown comparison mode is red, not silently compared", ok, False, detail)
 
+    # ---- the HEAP answer (§1 P12): shape compared, four live fields excepted ----
+    ok, detail = grade_transport_pair(["HEAP,181234,96000,70000,0"], "#1", "",
+                                      ["HEAP,178000,94000,66000,0"], "complete",
+                                      "identical-except-memory")
+    check("HEAP with every live field moved still agrees", ok, True, detail)
+
+    ok, detail = grade_transport_pair(["HEAP,181234,96000,70000"], "#1", "",
+                                      ["HEAP,178000,94000,66000,0"], "complete",
+                                      "identical-except-memory")
+    check("a HEAP line missing its refusal field is red, not scrubbed equal",
+          ok, False, detail)
+
+    ok, detail = grade_transport_pair(["ERR unknown key"], "#1", "",
+                                      ["HEAP,178000,94000,66000,0"], "complete",
+                                      "identical-except-memory")
+    check("one transport that cannot answer HEAP is red: two command surfaces, "
+          "two vocabularies", ok, False, detail)
+
+    ok, detail = grade_transport_pair(["HEAP,181234,96000,none,0"], "#1", "",
+                                      ["HEAP,178000,94000,66000,0"], "complete",
+                                      "identical-except-memory")
+    check("a non-numeric memory field is red", ok, False, detail)
+
+    ok, detail = grade_transport_pair(["HEAP,181234,96000,70000,0", "HEAP,1,2,3,4"],
+                                      "#2", "", ["HEAP,178000,94000,66000,0"],
+                                      "complete", "identical-except-memory")
+    check("two HEAP lines on one transport is red: the shape must be one line",
+          ok, False, detail)
+
     # ---- the shift diagnostic -------------------------------------------------
     got = suspect_shift(["K,SP1,F,0.2,1.6,3,0.4"], {"GET *": ["K,SP1,F,0.2,1.6,3,0.4"],
                                                    "GET FAULT": ["FAULT,0,0,0.0"]})
@@ -1244,6 +1624,12 @@ def selftest_compare():
                                           ["DS,1,1,1,4,LPS28DFW @0x5D"])
         elif cmd == "GET WIFI":
             web_ans[cmd], uart_ans[cmd] = (["WIFI,1,0,600,1"], ["WIFI,1,0,597,1"])
+        elif cmd == "GET HEAP":
+            # The same four counters, sampled twice: every field moved between the
+            # sends, and the pair still agrees, because what is compared is the
+            # shape and the fact that both transports answer from one owner.
+            web_ans[cmd], uart_ans[cmd] = (["HEAP,181234,96000,70000,0"],
+                                           ["HEAP,178000,94000,66000,0"])
         else:
             web_ans[cmd], uart_ans[cmd] = [f"A {cmd}"], [f"A {cmd}"]
     n = len(MATRIX)
@@ -2087,7 +2473,8 @@ def main() -> int:
         fails = 0
         for name, ok_, detail in [*selftest_identity(), *selftest_scrub(),
                                   *selftest_page(), *selftest_surface(),
-                                  *selftest_export_lock(), *selftest_compare()]:
+                                  *selftest_export_lock(), *selftest_compare(),
+                                  *selftest_memory()]:
             print(f"  [{'PASS' if ok_ else 'FAIL'}] {name}"
                   + ("" if ok_ else f": {detail}"))
             fails += 0 if ok_ else 1
@@ -2157,6 +2544,25 @@ def main() -> int:
             export_lock_window(args.host, args.handset, checks)
         for name, ok, detail in checks[before:]:
             print(f"  [{mark(ok)}] {name}" + (f": {detail}" if detail else ""))
+
+    routes, unmatched = refusals_in(checks)
+    if routes or unmatched:
+        # A refused web export, and what the board says about the memory that
+        # refused it, in one window (docs/REVIEW.md §1 P12). Asked over the
+        # handset transport: the web transport is the one that just said it had no
+        # memory, and the handset port costs no console reset.
+        print("\n--- the export refusals this run saw, and the memory behind them "
+              "(§1 P12)")
+        heap_line, heap_err = (ask_heap(args.handset) if args.handset
+                               else (None, "no --handset port: no transport left to "
+                                           "ask the memory question on"))
+        if heap_line:
+            print(f"      GET HEAP -> {heap_err or heap_line}")
+        mem = grade_export_refusal_memory(routes, unmatched, heap_line, heap_err,
+                                          FIRMWARE_EXPORT_BLOCK)
+        for name, ok_, detail in mem:
+            print(f"  [{mark(ok_)}] {name}: {detail}")
+        checks += mem
 
     bad = [c for c in checks if c[1] is False]
     skipped = [c for c in checks if c[1] is None]

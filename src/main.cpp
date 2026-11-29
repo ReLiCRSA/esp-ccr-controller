@@ -20,6 +20,7 @@
 #include <Arduino.h>
 #include <new>
 #include <atomic>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 
@@ -36,6 +37,7 @@
 #include "sensors/lps28.h"
 #include "sensors/ms5837.h"
 #include "sensors/wire_transport.h"
+#include "comms/heapwatch.h"
 #include "comms/nvs_store.h"
 #include "comms/settings.h"
 #include "comms/settings_apply.h"
@@ -239,6 +241,27 @@ static ctrl::Config g_supervisorRules;  // supervisorTask only
 // the box makes it checkable — the pair `<published>/<chain>` on HB says whether
 // the two are the same number without anyone having to reason about task order.
 static volatile uint32_t g_chainCfgGen;
+
+// ---------------------------------------------------------------------------
+// heapwatch's device read (comms/heapwatch.h). Declared there, defined HERE
+// because this is the translation unit that has the platform headers: comms/
+// heapwatch.cpp keeps the tracking and the `HEAP,` formatting host-testable, and
+// the native build links neither this file nor comms/web_server.cpp, so the one
+// ESP-IDF call sits with the one owner of the beat.
+//
+// `MALLOC_CAP_DEFAULT` is what `std::malloc` allocates from, so the block this
+// reports is the block the two web export routes would have got. Reporting total
+// free instead would have been the number that lies: 150 KB free with no 64 KB
+// block still refuses an export.
+// ---------------------------------------------------------------------------
+namespace comms {
+namespace heapwatch {
+void sampleDevice() {
+    note(static_cast<uint32_t>(ESP.getFreeHeap()),
+         static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT)));
+}
+}  // namespace heapwatch
+}  // namespace comms
 
 // ---------------------------------------------------------------------------
 // SensorTask — core 0, high priority. Never blocks beyond one Wire timeout.
@@ -607,6 +630,27 @@ static void hudTask(void*) {
             // reading. `vrail=0.00 railstate=3` on the bench today is the review
             // item written as a number: the pack reads fine and nothing here has
             // ever looked at the boost.
+            //
+            // docs/REVIEW.md §1 P12, appended after railstate= on 2026-11-29:
+            //   heap=     total free bytes at this beat.
+            //   heapmin=  the lowest total this boot has been seen to hold, at the
+            //             beat, at the web layer's connect/after-command points, or
+            //             AT a refused export — whichever came first.
+            //   heapbig=  the biggest CONTIGUOUS free block. This is the number an
+            //             export decision turns on: both web routes malloc one
+            //             64 KB block (comms/heapwatch.h's kExportBlock), so a board
+            //             with 150 KB free in fragments refuses the download that
+            //             heap= says it can afford. Before this field existed the
+            //             503 count was the entire heap telemetry available here,
+            //             and it arrived only after the allocation had lost.
+            //   expref=   web exports refused for want of memory since this boot —
+            //             the §1 P12 failure, visible on a console capture from a
+            //             soak that never opened a browser. The handset's
+            //             `LOG EXPORT n` streams through a sink and cannot add to
+            //             this count; that asymmetry is the finding, not a quirk.
+            // All four are comms/heapwatch.cpp's counters, read once per beat.
+            comms::heapwatch::sampleDevice();
+            const comms::heapwatch::Snapshot mem = comms::heapwatch::snapshot();
             const uint32_t worstCycleMs = g_worstCycleMs;
             g_worstCycleMs = 0;  // "since the last HB beat": the bench grades
                                  // per-beat margin, not an ever-climbing max
@@ -616,7 +660,8 @@ static void hudTask(void*) {
                           " vote=%s sp=%s al=0x%04x mode=%d pulses=%lu sol=%d ctrl=%d"
                           " stk=%u u2stk=%u worst=%u logskip=%u surfskip=%u contskip=%u"
                           " cfggen=%u/%u"
-                          " vrail=%s railstate=%d\n",
+                          " vrail=%s railstate=%d"
+                          " heap=%lu heapmin=%lu heapbig=%lu expref=%lu\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -640,7 +685,9 @@ static void hudTask(void*) {
                           (unsigned)g_chainCfgGen,
                           numfmt::fixed(rl, sizeof(rl), g_rail.volts(), 2),
                           !VRAIL_SENSE ? 3 : (g_rail.implausible() ? 2
-                                              : (g_rail.low() ? 1 : (g_rail.sensed() ? 0 : 3))));
+                                              : (g_rail.low() ? 1 : (g_rail.sensed() ? 0 : 3))),
+                          (unsigned long)mem.freeHeap, (unsigned long)mem.minFreeHeap,
+                          (unsigned long)mem.largestBlock, (unsigned long)mem.exportRefusals);
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {
@@ -1693,6 +1740,10 @@ void setup() {
     Serial.println();
     Serial.println("=== ESP-CCR controller M1 boot ===");
     Serial.printf("reset reason: %s\n", resetReasonName(esp_reset_reason()));
+    // The first memory sample of this boot, taken before anything allocates:
+    // `heapmin=` and `GET HEAP` answer from a sample from the first beat, not
+    // from "never sampled". docs/REVIEW.md §1 P12.
+    comms::heapwatch::sampleDevice();
 #if defined(TEST_TWDT_PANIC) || defined(TEST_TWDT_MASKED)
     // The number the probe exists to produce, carried across the reset in
     // .noinit (see TwdtProbeRecord). Cleared after printing so a boot that did

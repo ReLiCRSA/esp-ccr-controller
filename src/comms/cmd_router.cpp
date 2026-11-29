@@ -10,6 +10,7 @@
 
 #include "comms/flags.h"
 #include "comms/export_lock.h"
+#include "comms/heapwatch.h"
 #include "util/numfmt.h"
 
 #include <cstdio>
@@ -562,6 +563,26 @@ void CommandRouter::getSpecial(Response& r, const char* key) {
     if (std::strcmp(key, "HIST") == 0) {
         if (!hist_) { replyErr(r, "no histogram"); return; }
         replyInPlace(r, cellhist::formatLines(*hist_, nowMs_, r.text, sizeof(r.text)));
+        return;
+    }
+    // `HEAP,<free>,<min_since_boot>,<biggest_block>,<export_refusals>` — the
+    // memory behind a refused export (docs/REVIEW.md §1 P12). This key is legal
+    // in the router because comms/heapwatch.cpp is integer bookkeeping: the chip
+    // is read by main.cpp's beat and by the web layer, and the router only
+    // reports what those samples left behind, so the handset and the browser get
+    // the same sentence from the same code. `biggest_block` is the one worth
+    // reading: both web export routes malloc heapwatch::kExportBlock as ONE
+    // contiguous block, and that route is the only way a diver's phone can read a
+    // dive file — the handset's `LOG EXPORT n` streams and never allocates the
+    // block, so the failure was the phone's and invisible.
+    //
+    // An older controller answers `ERR unknown key`, which per §7 rule 6 of
+    // docs/HANDSET_PROTOCOL.md means "this build cannot say", not "no memory".
+    // The three memory fields move between two sends ~0.4 s apart, so
+    // tools/web_probe.py compares this key with them excepted and the refusal
+    // count NOT excepted.
+    if (std::strcmp(key, "HEAP") == 0) {
+        replyInPlace(r, heapwatch::format(r.text, sizeof(r.text)));
         return;
     }
     // The web Settings page needs each key's type, range and flags to put a

@@ -13,6 +13,7 @@
 #include <string>
 
 #include "comms/cmd_router.h"
+#include "comms/heapwatch.h"
 #include "comms/settings_apply.h"
 
 using comms::CommandRouter;
@@ -828,6 +829,54 @@ void test_a_published_max_length_value_lands_whole() {
 
 // ---- GET DS: which chip owns depth, and whether anyone is using it ---------
 
+// `GET HEAP` — the memory behind a refused web export (docs/REVIEW.md §1 P12).
+// Graded here rather than only in test_heapwatch because the point of the key is
+// that it is a ROUTER answer: the handset and the browser read the same four
+// numbers from the same code, and the one thing that could quietly break that is
+// a settings key with the same name shadowing the display key (exec() asks the
+// registry first) or the router formatting a number the samples never produced.
+void test_get_heap_answers_the_samples_on_the_wire() {
+    Bench b;
+    CommandRouter::Response r;
+    comms::heapwatch::reset();
+
+    // Never sampled: 0 means "no sample since this boot", the same convention as
+    // GET TIME's epoch 0. It must not invent a floor.
+    b.run("GET HEAP", r);
+    TEST_ASSERT_TRUE_MESSAGE(has(r, "HEAP,0,0,0,0"),
+                             "an un-sampled GET HEAP invented memory numbers");
+
+    comms::heapwatch::note(181234u, 70000u);
+    comms::heapwatch::note(96000u, 41000u);
+    comms::heapwatch::noteExportRefusal();
+    comms::heapwatch::note(150000u, 60000u);   // the flood let go again
+    b.run("GET HEAP", r);
+    // free = the LAST sample, min = the floor, block = the last sample's biggest
+    // contiguous block, refusals = the count taken at the refusal. Each field is
+    // deliberately a different number, so a field-order slip cannot hide.
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("HEAP,150000,96000,60000,1\n", r.text,
+                                     "GET HEAP does not answer free/min/biggest-block/"
+                                     "refusals in that order from the samples: the field "
+                                     "order is append-only protocol vocabulary");
+
+    // A display key, never a setting: exec() asks the registry before it asks the
+    // formatters, so a real key called HEAP would take the name and the bench
+    // would grade a setting where a diagnostic used to be.
+    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, b.reg.find("HEAP"),
+                                  "the settings registry now has a HEAP key: the display "
+                                  "key is shadowed and `GET HEAP` answers a setting");
+
+    // SAFE mode refuses it exactly like every other GET: the memory picture is
+    // read-only, but the lockout's rule is that no command reaches a chain that
+    // is not running, and a key that answers inside SAFE while `GET FAULT` does
+    // not is two command surfaces with two opinions.
+    b.router.setSafeLockout(true);
+    b.run("GET HEAP", r);
+    TEST_ASSERT_TRUE(has(r, "ERR safe mode"));
+    b.run("GET FAULT", r);
+    TEST_ASSERT_TRUE(has(r, "ERR safe mode"));
+}
+
 void test_get_depth_source_names_the_chip_and_says_if_it_is_used() {
     // The claim a diver can check with his own eyes: the metre reading on `T,`
     // came from this named chip at this address, and it is being measured rather
@@ -1253,6 +1302,7 @@ int main() {
     RUN_TEST(test_unimplemented_calibrations_are_refused_not_acked);
     RUN_TEST(test_get_calair_reports_the_verdict_not_the_request);
     RUN_TEST(test_time_set_is_range_checked_and_delegated);
+    RUN_TEST(test_get_heap_answers_the_samples_on_the_wire);
     RUN_TEST(test_get_depth_source_names_the_chip_and_says_if_it_is_used);
     RUN_TEST(test_a_depth_source_name_cannot_run_past_its_field);
     RUN_TEST(test_the_wifi_policy_holds_on_depth_and_releases_shallow_and_straight);

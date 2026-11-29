@@ -253,6 +253,7 @@ outright.
 | `GET HIST` | 3 × `HIST,` lines / `ERR no histogram` |
 | `GET CALAIR` | `CALAIR,<code>,<age_s>,<samples>,<spread>,<raw0>,<raw1>,<raw2>,<warmup_left_s>` — the air calibration's verdict (§3) |
 | `GET TIME` | `TIME,<epoch>,<source>,<age_s>` — wall clock (see Wall clock below) |
+| `GET HEAP` | `HEAP,<free>,<min>,<big>,<refusals>` — the memory the web exports live or die by, and how many of them it has refused this boot (see §4) |
 | `GET SCHEMA` | one `K,` line per settings key |
 | `GET <KEY>` | `<KEY>=<value>` for a settings key |
 | `GET *` | one `<KEY>=<value>` line per settings key (36 keys today) |
@@ -605,8 +606,45 @@ L,<slot>,<epoch>,<seq>    dive directory entry (slot 1..10, seq 0 = unknown/pre-
 TIME,<epoch>,<source>,<age_s>  wall clock answer (GET TIME); epoch 0 = no clock, source 0 unset / 1 set / 2 carried across a reset
 CALAIR,<code>,<age_s>,<samples>,<spread>,<raw0>,<raw1>,<raw2>,<warmup_left_s>  air calibration verdict (GET CALAIR); codes in §3, counts raw
 K,<key>,<T>,<min>,<max>,<flags>,<default>   settings schema; T ∈ F I U B S (STRING defaults are text)
+HEAP,<free>,<min>,<big>,<refusals>  memory answer (GET HEAP): free bytes now, the lowest free seen since this boot, the biggest CONTIGUOUS free block, and the web exports refused for want of memory this boot
 <KEY>=<value>             settings GET answer
 ```
+
+#### `HEAP,` — what a client may and may not conclude (added 2026-11-29, docs/REVIEW.md §1 P12)
+
+The four numbers come from one owner, `src/comms/heapwatch.cpp`, sampled by the
+controller's 5 s console beat, by the web layer at connect / after every command /
+after every export, and **at every refused export** — so the moment of failure is in
+the record rather than merely near it. Additive to the command vocabulary: an older
+controller answers `ERR unknown key`, which per §7 rule 6 means *"this build cannot
+say"*, not *"no memory"*.
+
+* **`big` is the field that predicts a refused download.** Both web export routes
+  (`GET /dive/<n>.csv`, `GET /surface.csv`) malloc one contiguous block — 64 KiB,
+  `heapwatch.h`'s `kExportBlock` — before reading any flash, and answer `503 "no
+  memory for export"` when that allocation fails. A board with 150 KiB free in
+  fragments refuses the download that `free` says it can afford, so `free` is not the
+  number to compare against the export; `big` is. A handset cannot produce this
+  failure at all: `LOG EXPORT n` streams through a sink callback and never asks for a
+  block, which is why the client that sees this error is a phone, not a handset.
+* **`min` is a floor of SAMPLES, not a record.** The lowest value between two
+  samples is not reported, so a dip shorter than the beat can hide. `min` is also
+  per boot: it restarts at a reboot, and a client that diffs two answers across a
+  reboot is comparing different boots.
+* **`refusals` is per boot too**, and only the two web routes can raise it.
+* A single line may briefly carry `min` above `free`: the samples are updated by
+  several tasks without a lock, and a lower sample can be stored before its floor
+  lands. Compare trends across lines, not one line against itself.
+
+A client that shows this at all should show it as a *surface* diagnostic — the
+diver's question is "why did my download fail", and on this bench the answer, twice
+in each of two floods, was `503 "no memory for export"` with nothing else said
+(`logs/webprobe_p11_flood_20261129.log`, `..._heavy_20261129.log`).
+
+The same four counters, in the same order, are appended to the controller's console
+heartbeat (`HB … heap=<free> heapmin=<min> heapbig=<big> expref=<refusals>`) so a bench
+log that never opens a socket still records them. That line stays a debug line per §7
+rule 5 — a handset reads `HEAP,`, a bench reads both, and both come from the one owner.
 
 ## 5. Dive export rows (`LOG EXPORT n`)
 

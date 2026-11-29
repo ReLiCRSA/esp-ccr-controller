@@ -38,6 +38,7 @@
 
 #include "comms/session.h"
 #include "comms/export_lock.h"
+#include "comms/heapwatch.h"
 #include "comms/settings.h"
 #include "comms/uart_proto.h"
 #include "web_page.h"
@@ -53,7 +54,6 @@ AsyncWebServer* g_server = nullptr;
 AsyncWebSocket* g_ws = nullptr;
 DNSServer* g_dns = nullptr;
 bool g_on = false;
-uint32_t g_minHeap = 0xFFFFFFFFu;
 uint32_t g_framesIn = 0, g_framesOut = 0;
 
 /// Per-client receive buffer: command lines are short, and a fragmenting or
@@ -69,10 +69,12 @@ struct ClientLine {
     char text[proto::MAX_LINE + 2];
 };
 
-void noteHeap() {
-    const uint32_t f = ESP.getFreeHeap();
-    if (f < g_minHeap) g_minHeap = f;
-}
+// The heap is NOT watched here. This module used to keep its own private minimum
+// and export a getter for it, and nothing in the tree ever called that getter —
+// so the only heap telemetry the bench had was a refused export. comms/heapwatch.h
+// owns the number now: it is sampled here at connect, after every command and
+// after every export, and it reaches the console beat, `GET HEAP` on both
+// transports, and the refusal count. (docs/REVIEW.md §1 P12)
 
 // ---- the sink: protocol lines out to one client ----------------------------
 
@@ -154,7 +156,7 @@ void runCommand(uint32_t id, const char* line, size_t len, bool overflow) {
     session().handleLine(line, millis(), wsSink, &out);
     out.flush();   // the reply's tail leaves as one frame, then the marker
     sendStatusMarker(id, out.lines, false);
-    noteHeap();
+    heapwatch::sampleDevice();
 }
 
 // ---- WebSocket plumbing ----------------------------------------------------
@@ -165,7 +167,7 @@ void onWsEvent(AsyncWebSocket* /*server*/, AsyncWebSocketClient* client, AwsEven
         case WS_EVT_CONNECT: {
             ClientLine* cl = new (std::nothrow) ClientLine();
             client->_tempObject = cl;
-            noteHeap();
+            heapwatch::sampleDevice();
             // Greeting carries the clock and heap: the UI shows both, and a
             // phone that connects after a reboot sees that immediately.
             char hello[64];
@@ -299,11 +301,19 @@ void serveDiveCsv(AsyncWebServerRequest* req, int slot) {
         req->send(xdec.httpStatus, "text/plain", xdec.words);
         return;
     }
-    // ~15 KB per hour of dive by design (PLAN 10); 64 KB is generous and this
-    // runs only when a human asks for a file at the surface.
-    constexpr size_t kCap = 64 * 1024;
+    // ~15 KB per hour of dive by design (PLAN 10); the block is generous and this
+    // runs only when a human asks for a file at the surface. It is a named
+    // constant because the bench grade needs it: tools/web_storm.py reads
+    // kExportBlock out of comms/heapwatch.h and grades a flood's biggest free
+    // block against the block this route asks for (docs/REVIEW.md §1 P12).
+    constexpr size_t kCap = heapwatch::kExportBlock;
     char* buf = static_cast<char*>(std::malloc(kCap));
     if (!buf) {
+        // Sample FIRST, then count: the number that reaches the console beat and
+        // `GET HEAP` must say what the board had when it refused, not what it
+        // happened to hold at the last beat.
+        heapwatch::sampleDevice();
+        heapwatch::noteExportRefusal();
         req->send(503, "text/plain", "no memory for export");
         return;
     }
@@ -321,7 +331,7 @@ void serveDiveCsv(AsyncWebServerRequest* req, int slot) {
     r->addHeader("Content-Disposition", String("attachment; filename=") + name);
     req->send(r);
     std::free(buf);
-    noteHeap();
+    heapwatch::sampleDevice();
 }
 
 // ---- surface log CSV download ----------------------------------------------
@@ -330,12 +340,17 @@ void serveDiveCsv(AsyncWebServerRequest* req, int slot) {
 // handset commands for it — so a wired handset cannot read its own machine's
 // history, which the spec states rather than leaves to be discovered.
 void serveSurfaceCsv(AsyncWebServerRequest* req) {
-    // 256 records at ~90 B is ~23 KB; 64 KB also covers a log that grew past
-    // capacity because a compaction could not get a file handle, so the file a
-    // diver downloads is complete rather than quietly short.
-    constexpr size_t kCap = 64 * 1024;
+    // 256 records at ~90 B is ~23 KB; the same block as the dive route also covers
+    // a log that grew past capacity because a compaction could not get a file
+    // handle, so the file a diver downloads is complete rather than quietly short.
+    constexpr size_t kCap = heapwatch::kExportBlock;
     char* buf = static_cast<char*>(std::malloc(kCap));
     if (!buf) {
+        // Sample first, count second — the dive route's comment carries why. This
+        // is the route the 2026-11-29 floods actually refused
+        // (logs/webprobe_p11_{flood,heavy}_20261129.log).
+        heapwatch::sampleDevice();
+        heapwatch::noteExportRefusal();
         req->send(503, "text/plain", "no memory for export");
         return;
     }
@@ -351,7 +366,7 @@ void serveSurfaceCsv(AsyncWebServerRequest* req) {
     r->addHeader("Content-Disposition", "attachment; filename=surface.csv");
     req->send(r);
     std::free(buf);
-    noteHeap();
+    heapwatch::sampleDevice();
 }
 
 void onNotFound(AsyncWebServerRequest* req) {
@@ -451,7 +466,7 @@ bool start() {
     g_server->begin();
     g_ws->cleanupClients();   // sockets that died with the radio on the last dive
     g_on = true;
-    noteHeap();
+    heapwatch::sampleDevice();
     Serial.printf("web: AP \"%s\" on %s (heap %lu)\n", ssid.c_str(),
                   WiFi.softAPIP().toString().c_str(), (unsigned long)ESP.getFreeHeap());
     return true;
@@ -530,8 +545,6 @@ uint8_t stationCount() {
     const uint8_t n = static_cast<uint8_t>(WiFi.softAPgetStationNum());
     return n > 10u ? 10u : n;
 }
-
-uint32_t minFreeHeap() { return g_minHeap; }
 
 } // namespace web
 } // namespace comms

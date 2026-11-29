@@ -752,7 +752,7 @@ three lost a boundary, so the not-evaluated path is witnessed by the forced 0.05
 The natural-flood rows prove the other half: fifteen independent windows survive a
 12-client and a 24-client flood that the old single connection did not.
 
-### P12 — the board refuses exports for want of memory, and nothing anywhere records what its memory was
+### P12 — the board refuses exports for want of memory, and nothing anywhere recorded what its memory was — **closed, 2026-11-29**
 
 Queued from the §1 P3 storm runs, 2026-11-28. Under a modest flood — 8 keep-alive
 clients, no half-open sockets — `GET /dive/N.csv` answered **`503 "no memory for
@@ -807,6 +807,150 @@ is the sentence worth pinning. Whether the fragmentation is caused by the web la
 buffers or by the AsyncTCP socket table is a separate question this telemetry would make
 answerable; nothing here claims which it is.
 
+#### Closed 2026-11-29: the number is on the wire in three places, from one owner
+
+Both suggested shapes, plus the counter the suggestion did not mention, so that no
+copy of the number can drift from another:
+
+* **`src/comms/heapwatch.{h,cpp}`** is the single owner. `note(free, biggestBlock)`
+  keeps the last sample and a CAS-loop floor (the beat task, the web task and the
+  export path all sample; `if (f < min)` on three cores loses samples), `format()`
+  writes the answer line, and `kExportBlock = 64u * 1024u` is now the constant both
+  web routes malloc — the routes used to type `64u * 1024u` themselves in two places.
+  The only device read, `sampleDevice()` (`ESP.getFreeHeap()` plus
+  `heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT)`), is declared in the header
+  and defined in `main.cpp`, so the module is host-buildable and every case below runs
+  on the host.
+* **The console beat appends four fields**, per the append-only rule:
+  `… railstate=0 heap=191204 heapmin=191192 heapbig=110580 expref=0`. A soak that
+  straddles this flash reads every line it can and the summary says how many came from
+  an image that could not say.
+* **`GET HEAP`** answers `HEAP,<free>,<min>,<big>,<refusals>` on **both** transports,
+  from the same counters, and is in `docs/HANDSET_PROTOCOL.md` §3/§4 and in
+  `hw_accept.py`'s command matrix and `web_probe.py`'s cross-transport table.
+* **`expref=`** counts refused web exports, and a refusal samples the heap *before* it
+  counts, so the moment of failure is in the record and not merely near it. The web
+  layer's private `g_minHeap` / `minFreeHeap()` — dead, and the shape this item was
+  about — is gone, and a test reddens if a private minimum comes back.
+
+**The pairing the item asked for, measured the same day on the flashed board.**
+
+| run | what the beats said | what the clients saw | the grade |
+|---|---|---|---|
+| `web_storm` 8 clients + 120 half-open, 40 s (`logs/p12_storm_8c_d_stdout_20261129.log`; console `logs/p12_storm_8c_d_20261129.log`) | the tool's own line, verbatim: `9 beats: min free 117928, board floor 117928, biggest block down to 38900, firmware export refusals 19 (the export routes ask for 65536 in one block)` | 156 of 181 answered, of which **19 × `answered-503`** | **PASS, as arithmetic**: 19 counted = 19 seen, and the beats explain them — the flood's first beat reported 38 900, and two consecutive beats at +19.9 s and +24.9 s sit at **65 524, twelve bytes under** the 65 536 the routes ask, across which the counter went 15 → 17. Run total: **0 failures** |
+| the same shape earlier that day, first flood of a different boot (console only: `logs/p12_storm_8c_20261129.log`; that run's stdout was not kept, so its client-side tally is not cited) | 12 beats: the block went 110 580 → 69 620 → **55 284** by +23 s, then back to 81 908 by +48 s; `expref=` reached 8 | not in the kept artifact | the beats alone: 55 284 < 65 536, and 8 refusals the firmware itself counted |
+| a second flood in that boot, ~10 min later (`logs/p12_storm_8c_b_stdout_20261129.log`) | `8 beats: min free 132428, board floor 107604, biggest block down to 31732, firmware export refusals 8` — the counter did **not** climb in this run | 0 × 503; the flood answered 4 of 80 | **NOT EVALUATED** — beats are 5 s apart and the low moment and the export requests need not overlap; the tool refuses to grade that either way (its one red is the flood reaching nobody) |
+| `web_probe --handset` (`logs/p12_webprobe_pairing_b_20261129.log`) | `GET HEAP` on UART2: `HEAP,162228,107604,36852,14` | `/surface.csv` and `/dive/2.csv` both refused | PASS: 14 counted ≥ 2 routes refused, and 36 852 < 65 536 explains both refusals without a guess |
+| `hw_accept.py` full battery (`logs/p12_accept_full_b_stdout_20261129.log`) | 57 beats, block never under **110 580**, `expref=0`; the handset's floor sits inside the bracket the beats make (`191184 >= 191184 >= 171340`) | no export refused | **190 checks, 0 failures** |
+
+The ruler is the firmware's own number, not a remembered 64 KB: `hw_accept.py`
+reads `kExportBlock` out of the header at import (same join pattern as
+`TASK_STALL_CONTROL_MS`), `web_storm.py` and `web_probe.py` import that reader rather
+than a second copy, and `--selftest` reddens if the define is renamed, rewritten as a
+sum, or unreadable. The three tools parse ONE wire format: `web_storm` imports
+`hw_accept`'s `HB_HEAP_RE` instead of keeping its own, and
+`hw_accept --selftest`'s soak-contract legs check `soak_logger`'s copy against it —
+including the case where the tail matches and captures nothing, which used to crash
+the selftest with an `IndexError` instead of naming the broken contract.
+
+**Witnesses, both directions.**
+
+* `test/test_heapwatch` (new, 13 cases, host): the floor only goes down; the largest
+  block is the last sample, not a floor; a concurrent sampler cannot lose the lowest
+  sample (three threads, planted values); `format()` is byte-exact; a small buffer is
+  refused rather than truncated; a reset is a boot; the `HB` tail is appended after
+  `railstate=` and in order; the web layer samples at ≥ 4 points and owns no minimum of
+  its own; and the two cross-language joins — every tool parses `heapbig=`, and the
+  protocol document publishes `HEAP,<free>,<min>,<big>,<refusals>` verbatim.
+* `test/test_router`: `GET HEAP` answers the four counters in the published order from
+  planted samples, is NOT in the settings registry (it is a status query), and SAFE mode
+  refuses it the way it refuses `GET FAULT`.
+* `hw_accept --selftest` **218 checks, 0 failures**, of which the new legs are 19 heap
+  cases (missing tail, `heapbig > heap`, a rising floor, a refusal reported clean, the
+  block exactly at the ruler passes and one byte under it reddens, the handset's floor
+  outside the beats' bracket, the matrix row that stopped asking `GET HEAP`, regex group
+  order, and the scan that the live run calls `grade_heap` at all), plus 6 heap legs in
+  the soak-contract join and 14 for the air-calibration verdict; `web_storm --selftest`
+  **56**; `web_probe --selftest` **121**; `soak_logger --selftest` 9 fixtures.
+* Mutations (`logs/p12_mutation_20261129.log`): **14 applied, all caught**, each file
+  restored from the text read at the start and verified by sha256. H1 the ruler's `>=`
+  → `>`; H2 a rising floor stops reddening; H3 a refusal reported clean; H4 the
+  handset↔console join dropped; H5 the section never called on metal; H6 `soak_logger`
+  matches the tail and captures nothing; S1 a fragmented flood with no refusal becomes
+  a PASS; S2 the 503 tally stops meeting `expref=`; S3 the console reader drops the
+  fields; P1 `GET HEAP` compared byte-identical (6 checks); P2 the shape gate off (4);
+  P3 a refusal nobody counted; P4 the pairing not called; C1 the calibration verdict
+  bug below.
+
+**What the four numbers do *not* settle.** `heapmin` is a floor of samples, not a
+record: the lowest value between two 5 s beats is not reported, and one line can
+briefly carry `heapmin > heap` mid-update. Both limits are now in
+`docs/HANDSET_PROTOCOL.md` §4 next to the line. And the flood's fragmentation is still
+unattributed — the telemetry makes the question answerable, it does not answer it, and
+the observation that it is now *visible* is a new item: **§1 P13**.
+
+---
+
+### P13 — a flooded board's biggest free block sits under the export block while 160 KB is free, and whether it comes back is not predictable
+
+Sighted by the telemetry §1 P12 put on the wire, on 2026-11-29, across four boots and
+three tools' logs of one afternoon. The quantity that matters is the **biggest
+contiguous block** (`heapbig=`), against what a web export asks for in one allocation
+(`kExportBlock` = 65 536 B):
+
+| boot | moment | `heapbig` | `heap` | what the same log shows |
+|---|---|---|---|---|
+| A | its first flood's beats, `logs/p12_storm_8c_20261129.log` | 110 580 → 69 620 → **55 284** at +23 s, back to 81 908 at +48 s | 124 276 min | `expref=` reached 8 in that window |
+| A | ~10 min later, second flood, `logs/p12_storm_8c_b_20261129.log` | **31 732** at +4.8 s, then 34 804 for eight beats, 36 852 at +49.8 s | 132 428 min | the counter did not move (8), because the flood reached 4 requests |
+| A | ~20 min later, `logs/p12_webprobe_pairing_20261129.log` then `..._pairing_b_...log` | **36 852** in both | 161 988, then 162 228 | both legs refused `/surface.csv` and `/dive/2.csv`; the tool's pairing line reads `(12 >= 3)` in the first and `(14 >= 2)` in the second, next to `[PASS] the refusal is arithmetic (biggest block 36852 < 65536)` |
+| D (the next boot) | the full acceptance battery, `logs/p12_accept_full_b_stdout_20261129.log` | 110 580, never lower across 57 beats | 191 424 | no refusal, 190 checks 0 failures |
+| E | mid-flood, `logs/p12_storm_8c_d_20261129.log` | 38 900, 77 812, 57 332, **65 524**, 65 524, 110 580, 65 524, 86 004, 110 580 beat by beat | 117 928 min | 19 refusals, and the last beat of the window says the block is back at 110 580 |
+| F | the flood never landed (16 × EHOSTUNREACH), `logs/p12_storm_8c_c_20261129.log` | **73 716** and did not move for ten beats | 148 960 | 0 refusals: a board nothing is hammering keeps a block above the ruler |
+
+Three things follow from those rows and none of them was known before the field existed.
+
+**Free bytes are not the limit.** 162 228 B free and 36 852 B in the biggest piece, and
+both exports a diver asks for failed. A `free`-only telemetry line would have called
+that board healthy.
+
+**Within one boot the block does not behave like a quantity that relaxes.** In boot A it
+recovered to 81 908 while the first flood was still running, then sat between 31 732 and
+36 852 for at least the twenty minutes that took it to the two `web_probe` legs, where
+the same exports refused. In boot E it crossed the 65 536 line **five times inside one
+flood** — under, over, under, over, over — while 19 requests were refused. Nobody has
+explained the difference between those two boots, and this document does not claim to.
+
+**The refusal counter is monotone per boot on purpose**, so `expref=14` next to
+`heapbig=36852` says both "this happened" and "it can still happen"; it does **not** say
+an export would fail right now, and `heapbig=` is the field that does. In boot B the
+counter stayed at 19 for the last three beats while the block was 86 004 and 110 580 — a
+reader who watched only the counter would keep expecting refusals that the block says
+are now impossible.
+
+Not claimed here: that the fragments are the web layer's buffers rather than the
+AsyncTCP socket table; that a reboot is the right answer; that the 64 KB block is the
+right size; or what a fix costs. What is claimed is the table above, every row from a
+log this repo keeps.
+
+**To work on it:** the counters make the candidate causes separable without guessing —
+`heapbig` per beat against (a) an idle board with the AP up and no clients, (b) the same
+board during a flood, (c) after the flood stops, (d) with the AP taken down
+(`WIFI OFF DEPTH` or `WIFI OFF`) and back up. If (c) stays low and (d) recovers, the
+sockets are holding the fragments; if (d) does not recover, something allocated during
+the flood never came back. Boot C is already a half-answer for (a) — a board with the AP
+up and nothing reaching it held 73 716 for fifty seconds — and boot B says a
+"post-flood" sample must be taken **during** the traffic, not only after it, because the
+same boot reads both ways inside one window. `tools/web_storm.py --console` prints the
+memory line per window and `tools/soak_logger.py` prints it per beat, so the measuring
+is mostly running already; what is missing is a leg that takes the AP down and back up
+between samples, and a longer beat window than 40 s.
+
+A second decision, separate and cheaper to reason about: what a route does when it
+cannot get its block — refuse, as now, or stream the way the handset path does, which
+never asks for one at all (`diveLogExportCsv`, `src/comms/session_wiring.cpp:607`).
+§1 P12's table is the evidence: the streamed handset export never once failed in a
+window in which the web route's did.
+
 ---
 
 ## 2. The finding index
@@ -849,9 +993,12 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | `M,`'s pulses was the dive's total only in the spec | the dive file's summary column claimed the dive (docs say so) and `DiveTotals.totalPulses` was fed the injector's **boot-cumulative** counter with no base: the pre-dive solenoid test's 3 pulses were charged to the first dive while every `S,` window correctly said 0 — exactly the wall-of-zeros-beside-a-nonzero-total shape the bench's pulses check hunts. It had never been sighted because this bench's pack was unplugged, so the counter never left zero | **closed** (2026-11-28, bench-first) | one base captured at the dive edge, one subtraction (`main.cpp`). `lastPulseBase` cannot double as it: that one advances every cycle to feed the `T,`/event-row window. `main.cpp` is out of the host build's reach, so the witness is the wire and it runs both ways: pre-fix firmware reddened the check on hardware twice (`logs/accept_20261128_183319_*`, `_184225_*`: `M,` total 3, `S,` windows [0,0,0]), post-fix the full battery is 181 checks 0 failures (`logs/accept_20261128_185837_*`) | new |
 | a C3-b leg and PLAN.md's src tree still named depth parts that are not on the bench | the leg told the next operator to cross-check depth "vs BMP085 on the same standpipe" — a comparison this rig cannot run since 2026-11-23 — and the plan's tree listed `depth_sensor.*` and `bmp085.cpp`, **neither of which has existed since `1e1e15a`** | **closed** (2026-11-28) | the leg is re-pointed at the reference the bench actually has (tape marks at 0.0/2.0/5.0 m, each `T,` depth within 0.3 m, hysteresis through 3 m kept) and says out loud that a second-sensor comparison is not runnable here; the tree line now lists the seven files really in `src/sensors/`; the dated 2026-11-23 records in PLAN.md and BENCH.md's C3-a paragraph stay, because they are the reason depth is identity-gated at boot | new |
 | a bus error line the bench cannot attribute, plus an observation that was never captured | `requestFrom(): i2cWriteReadNonStop returned Error -1` names no bus and no address, so a probe NACK and a fault NACK look identical — and the "every ~6 s on a healthy bench" version of it, repeated in this session's own notes, is **not in any log the repo keeps** | **open (the tooling half), §1 P10**; both guesses about the line closed by counting | every copy in the repo's logs identified: once per boot in all four acceptance captures, immediately before the depth announce — the two-address identity probe (`src/sensors/lps28.cpp:15`) on a board whose XSA pad puts the chip at `0x5D`, so `0x5C` NACKs by design; and pairs 17 ms apart every ~25 s in `logs/soak_20261122_094738.log` at uptime 29 573 s, which is the arbiter recirculating one day **before** the LPS28DFW was fitted. Not the removed chip: absent from `lib_deps`, from `~/.platformio/lib`, and **0** `BMP085` symbols in `firmware.map`. Owed: a timestamped soak count, and a transport-level message that names bus + address (the core's line at `Wire.cpp:499` cannot) | new |
-| the acceptance matrix's reply window was a per-row custom, and a third multi-line answer walked into it | `GET *` had the amputation in 2026-11-26 — first-match stops at the first line of a 36-line reply, and the tail then answers the NEXT command — `GET SCHEMA` got its marker today, and `GET HIST` (one `HIST,` line per cell, `src/control/cellhist.h:62`, all of it a single `write()`) did not. Two of three rows patched by hand with the rule kept in a comment: the third one was still waiting | **closed** (2026-11-28): the rule lives in one reader (`ReplyWindow`) and a row declares `family:<regex>`. The window drains the family, steps over the controller's volunteered `T,`/`D,`/`E,`/`HB ` lines, and pushes back the first line belonging to neither — pushback is what makes draining safe instead of merely thorough. The old `collect` marker, which drained to silence and could not push back, is retired. Nine host cases grade **two consecutive windows** (what the first consumed, what the second found), including the defect reproduced on purpose: with no family, two `HIST,` lines answer `GET VBAT_MIN`. Five mutations, five reddened — drop a family marker, drop the pushback, end the drain at interleaved telemetry, remove the family boundary, restore `GET *`'s old shape. A sixth mutation attempt reported zero failures and meant nothing: it was a syntax error, so the suite never ran; re-run as a valid row it reddened. `--selftest` is 179 cases, the extra three being the replay guard below. **The rule then failed its first live drive (2026-11-28, over the S3 bridge): the drain's only exit was a silent line, and a bench is never silent** — the first family row (`GET *`) was still inside its drain **801 s** into a matrix-only run (`logs/stall_repro_run2_stdout.log`, last console line `[801.32s]`, its handset phase log never written), and two earlier full batteries (started 17:13:53 and 17:56:54) were killed with the console log frozen at its 2260 B boot flush and no phase log at all. Proven from outside first — `ptrace` tools were unavailable, so the witness is `/proc/<pid>/io` deltas: ~170 B/s read (the volunteered stream), no writes to the handset port — then read back from the code, one unbounded loop. Host fixtures could not have caught it: they run out and answer `""`, which is the exact silence a bench withholds. The drain is now bounded twice — the window's deadline, and at most 10 consecutive stepped-over lines (a family is ONE `write()`; at 2 Hz telemetry, ten volunteered lines means it is over) — and the tenth case drives a 4000-line never-quiet flood, its bound asserted as a literal so widening the constant cannot mutate the test green. Three more mutations, three named reddens: limit→10⁹, restore-the-unbounded-loop, remove-step-over. | new |
+| the acceptance matrix's reply window was a per-row custom, and a third multi-line answer walked into it | `GET *` had the amputation in 2026-11-26 — first-match stops at the first line of a 36-line reply, and the tail then answers the NEXT command — `GET SCHEMA` got its marker today, and `GET HIST` (one `HIST,` line per cell, `src/control/cellhist.h:62`, all of it a single `write()`) did not. Two of three rows patched by hand with the rule kept in a comment: the third one was still waiting | **closed** (2026-11-28) | the rule lives in one reader (`ReplyWindow`) and a row declares `family:<regex>`. The window drains the family, steps over the controller's volunteered `T,`/`D,`/`E,`/`HB ` lines, and pushes back the first line belonging to neither — pushback is what makes draining safe instead of merely thorough. The old `collect` marker, which drained to silence and could not push back, is retired. Nine host cases grade **two consecutive windows** (what the first consumed, what the second found), including the defect reproduced on purpose: with no family, two `HIST,` lines answer `GET VBAT_MIN`. Five mutations, five reddened — drop a family marker, drop the pushback, end the drain at interleaved telemetry, remove the family boundary, restore `GET *`'s old shape. A sixth mutation attempt reported zero failures and meant nothing: it was a syntax error, so the suite never ran; re-run as a valid row it reddened. `--selftest` is 179 cases, the extra three being the replay guard below. **The rule then failed its first live drive (2026-11-28, over the S3 bridge): the drain's only exit was a silent line, and a bench is never silent** — the first family row (`GET *`) was still inside its drain **801 s** into a matrix-only run (`logs/stall_repro_run2_stdout.log`, last console line `[801.32s]`, its handset phase log never written), and two earlier full batteries (started 17:13:53 and 17:56:54) were killed with the console log frozen at its 2260 B boot flush and no phase log at all. Proven from outside first — `ptrace` tools were unavailable, so the witness is `/proc/<pid>/io` deltas: ~170 B/s read (the volunteered stream), no writes to the handset port — then read back from the code, one unbounded loop. Host fixtures could not have caught it: they run out and answer `""`, which is the exact silence a bench withholds. The drain is now bounded twice — the window's deadline, and at most 10 consecutive stepped-over lines (a family is ONE `write()`; at 2 Hz telemetry, ten volunteered lines means it is over) — and the tenth case drives a 4000-line never-quiet flood, its bound asserted as a literal so widening the constant cannot mutate the test green. Three more mutations, three named reddens: limit→10⁹, restore-the-unbounded-loop, remove-step-over. | new |
 | one web connection carried the whole transport-comparison phase | a reply produced after its window closed was read by the **next** command on that connection, self-consistently: 13 of 15 pairs red on good firmware (§1 P11) | **closed 2026-11-29** | one window per command, three-state pair grading keyed on the answer boundary, one retry, and a coverage check that names the pairs nobody compared; 90 `--selftest` cases, 16 named mutations | §1 P11 |
-| `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28): an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
+| the board's heap was invisible to everything except a 503 count | `503 "no memory for export"` was the only heap telemetry this bench could see, and it arrived after the allocation had already failed; the web layer kept a minimum (`minFreeHeap()`) that **nothing in the tree called** | **closed 2026-11-29** | one owner (`comms/heapwatch`) for four counters: the `HB` beat's appended `heap=/heapmin=/heapbig=/expref=`, `GET HEAP` on both transports, and a refusal counter sampled at the refusal. Both export routes malloc the header's own `kExportBlock`, and the tools read that constant out of the header. Witnessed as arithmetic on metal (`logs/p12_storm_8c_d_stdout_20261129.log`): block 38 900 against the 65 536 asked, **19 refusals counted and the same 19 seen by clients** | §1 P12 |
+| a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **open, §1 P13** | the six-row four-boot table from three tools' logs; the separable experiment (idle / flood / after / AP down) is written out, and the streamed handset export never failed in the same window the web's did | §1 P13 |
+| the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
+| `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28) | an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
 
 
 ---
@@ -2416,6 +2563,7 @@ who has to catch the next one.
 | the reply-window rule recorded as **closed** — "nine host cases grade two consecutive windows and five planted mutations each reddened a case" (this file's own §2 row, `240652a`) | the rule's first live drive disproved the sufficiency of that evidence, not the rule: the drain's only exit was a silent line and a bench with 2 Hz telemetry never goes silent, so `GET *`'s drain ran 801 s without ending (`logs/stall_repro_run2_stdout.log`, last console line `[801.32s]`; two earlier full batteries killed with the console log frozen at its 2260 B boot flush and no phase log written at all). The host suite is **structurally** blind to this class: every fixture is a finite list, so its last read answers `""` — the exact courtesy a live bench never extends | `a7fa5b1`: the drain bounded twice (the window's deadline re-checked inside the loop, and at most 10 consecutive stepped-over non-family lines — a family is ONE `write()`, so at 2 Hz ten volunteered lines means it is over), plus a 4000-line never-quiet fixture whose bound is asserted as a literal so widening the constant cannot mutate the test green. Three further mutations reddened exactly their named cases. §2's row rewritten to say what the nine cases could not see |
 | "`M,` total 0 beside zero `S,` windows" had been passing the wall-of-zeros check for weeks, read as the chain honestly injecting nothing | the input was never non-zero: this bench's pack sat unplugged, so the injector counter never left 0 and the shape the check hunts was **unreachable**, not absent. Plugging the pack in for the battery leg is what made the defect visible — `M,` total 3, every `S,` window 0 | §2's new row plus `cd82d4b`: `DiveTotals.totalPulses` was fed the boot-cumulative counter, so the pre-dive solenoid test's pulses were charged to the first dive. Both directions witnessed on hardware: pre-fix reddens (`logs/accept_20261128_183319_*`, `_184225_*`), post-fix 181 checks 0 failures (`logs/accept_20261128_185837_*`). The general lesson is §1's: a green check on an input that cannot move is not evidence |
 | "the refused 10.5 is **not** written back, so that line repeats every boot until a `SET VBAT_MIN` replaces it" (BENCH.md, battery item) | half right and the wrong half load-bearing. `nvs_store.cpp::load()` does not write back — but `Store::save` rewrites **every** key from the in-force registry, so the first settings write of **any** key buries the stale string. Seed run, 2026-11-28: boot read `settings: 35 keys from NVS` beside `settings: NVS VBAT_MIN="4.400" refused (out of range) - …`; the matrix's own `SET SP2=0.55`/`SET GF_LOW=90` saved the registry; the next boot read `settings: 36 keys from NVS` with no refusal and `GET VBAT_MIN` already `3.400`, with no `SET` ever aimed at that key | BENCH.md's battery item rewritten around the mechanism, `hw_accept.py`'s finding text now says it, and the footprint is arithmetic rather than prose: the seeded matrix is 123 checks (`logs/accept_20261128_nvs_migration_seed_123p_0f.log`), the same matrix on a clean NVS is 118 (`logs/accept_20261128_after_seed_clean_118p_0f.log`) — 123 − 118 = 5 checks that exist only because a refusal existed |
+| "§1 P13 — after a flood, the biggest free block **never came back** for the rest of that boot", with a table row saying the exports "stayed refused until the board was reset" — written on 2026-11-29 from four logs | the next storm run of the same afternoon contradicted it, and the tool's own line was the witness: in a fresh boot the block went 38 900 → 77 812 → 57 332 → 65 524 → 65 524 → 110 580 → 65 524 → 86 004 → 110 580 beat by beat **while the flood was still running**, and the last beat of that window reads 110 580 (`logs/p12_storm_8c_d_20261129.log`). What survives is narrower and still worth having: in the earlier boot the same quantity sat between 31 732 and 36 852 for twenty minutes with both exports refused, and a near-idle boot held 73 716 throughout — so the question is why the recovery is not predictable, not why it never happens. The item was rewritten around the four-boot table before it was ever committed | §1 P13's table and its three findings; the `heapbig` sequence above is the contradicts-it artifact |
 
 
 ---

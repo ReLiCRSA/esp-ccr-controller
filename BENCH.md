@@ -20,11 +20,12 @@ reboots" from a log that begins with one.
 
 ```
 fuser /dev/ttyUSB0 /dev/ttyACM1 # must be empty; a reader here corrupts the run
-pio test -e native            # host gate, currently 468 cases (measured 2026-11-28;
-                                 # 462 before test/test_exportlock added 6. The number
-                                 # here had drifted to 448 — a count copied forward
+pio test -e native            # host gate, currently 482 cases (measured 2026-11-29;
+                                 # 468 before test/test_heapwatch added 13 and the
+                                 # `GET HEAP` router case added 1. The number
+                                 # here had drifted to 448 once — a count copied forward
                                  # instead of re-run, the same failure §1 warns about)
-pio test -e native -e native_o2   # both levels: 936 cases. The -O2 env is the
+pio test -e native -e native_o2   # both levels: 964 cases. The -O2 env is the
                                  # optimizer gate (platformio.ini's comment carries
                                  # what it has and has not been shown to catch)
 tools/port_id.py --listen 4   # name the ports before trusting any of the below:
@@ -84,7 +85,35 @@ tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
                                  # 2026-11-27 (batch E, no --predive: the pack is
                                  # unplugged so its BATTERY step refuses, and no
                                  # --expect-depth: no squeeze operator at the bench)
-tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window graders, no board: 179 cases (re-counted 2026-11-28: batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read
+tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
+                                  --cal-air --predive --dive-persist  # 190 checks, 0 failures
+                                  # 2026-11-29 (the same battery after §1 P12, no
+                                  # --expect-depth: no squeeze operator here either.
+                                  # Ten of the 190 are the new memory legs: all 57
+                                  # beats carry the heap tail, `heapbig` never fell
+                                  # under the 65 536 B the export routes malloc
+                                  # (110 580 >= 65 536), `expref=0` with no client
+                                  # 503, and the handset's `GET HEAP` floor sits
+                                  # inside the bracket the beats make (191 184 >=
+                                  # 191 184 >= 171 340), so two heap owners cannot
+                                  # disagree. logs/p12_accept_full_b_stdout_20261129.log
+                                  # and logs/accept_20261129_025344_console.log /
+                                  # _watch.log / _handset.log / _calair.log /
+                                  # _predive.log / _framing.log. The attempt 20 min
+                                  # earlier failed FIVE checks in --cal-air on good
+                                  # firmware: the leg took a stale warm-up refusal for
+                                  # the verdict — see "Calibration honesty" below.)
+tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window/memory/air-calibration graders, no board: 218 cases (re-counted 2026-11-29: batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read. The 2026-11-29 additions are the four
+                                 # memory fields — a beat with no tail, `heapbig > heap`, a floor
+                                 # that RISES, a refusal reported clean, a block one byte under the
+                                 # ruler and one exactly on it, the handset's `GET HEAP` floor
+                                 # outside the bracket the beats make — the ruler itself, read out
+                                 # of `kExportBlock` in `src/comms/heapwatch.h` the same way the
+                                 # stall ceiling is read out of `defaults.h`, scans that the live
+                                 # run really calls `grade_heap` and that `soak_logger`'s copy of
+                                 # the heap regex captures all four numbers, and the
+                                 # air-calibration fixtures that plant the stale-refusal
+                                 # window
 tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock
                                  # 83 checks (2026-11-28). 4 failures, all of them the
                                  # transport-comparison desync recorded as docs/REVIEW.md
@@ -102,14 +131,37 @@ tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --no-dns
                                  # 15 of 15 and the only reds were §1 P12's two
                                  # `503 "no memory for export"` on /surface.csv —
                                  # logs/webprobe_p11_{calm,flood,heavy}_20261129.log
-tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page +
-                                 # surface-log + export-lock + transport-comparison
-                                 # graders, no board: 90 cases (was 48). The transport
-                                 # cases drive the whole phase against a scripted board
-                                 # that answers per client and can be told to answer late
-                                 # or to hand a window the previous command's reply; its
-                                 # 16 named mutations are in
-                                 # logs/comparegrade_mutation_20261129.log
+tools/.../python tools/web_probe.py --handset /dev/ttyACM1
+                                  # 2026-11-29, the §1 P12 memory legs. 16 of 16
+                                  # transport pairs, and `GET HEAP` is now one of them,
+                                  # compared identical-except-memory: same shape on
+                                  # both transports, the four live numbers excepted
+                                  # because they are live. The new refusal↔memory leg
+                                  # printed `GET HEAP -> HEAP,162228,107604,36852,14`
+                                  # beside a refused /surface.csv and a refused
+                                  # /dive/2.csv and graded it as arithmetic: the
+                                  # biggest block (36 852) is under the 65 536 the
+                                  # routes ask for, and the firmware's own counter
+                                  # (14) covers the refusals the client saw (2). The
+                                  # run STILL EXITS NON-ZERO, correctly: the refused
+                                  # exports are a real failure, now with a number
+                                  # beside them — which is §1 P13.
+                                  # logs/p12_webprobe_compare_20261129.log,
+                                  # logs/p12_webprobe_pairing_20261129.log,
+                                  # logs/p12_webprobe_pairing_b_20261129.log
+ tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page +
+                                  # surface-log + export-lock + transport-comparison +
+                                  # memory graders, no board: 121 cases (was 90). The
+                                  # transport cases drive the whole phase against a
+                                  # scripted board that answers per client and can be
+                                  # told to answer late or to hand a window the
+                                  # previous command's reply; its 16 named mutations
+                                  # are in logs/comparegrade_mutation_20261129.log.
+                                  # The memory cases pin the HEAP, shape gate (a
+                                  # transport that cannot answer at all must not scrub
+                                  # equal), the refusal↔block pairing, and scans that
+                                  # the live run still asks `GET HEAP` and still calls
+                                  # the pairing grader
 tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no board and
                                  # no radio: the stall-grade join (the ceiling is
                                  # hw_accept's, read against `TASK_STALL_CONTROL_MS` from
@@ -117,9 +169,10 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # reddens the run), the request classifier (an answer on
                                  # a keep-alive socket counts as ANSWERED, which it did
                                  # not), the shape-derived answer floor, and the handset
-                                 # export leg: 46 cases. Its 34 named mutations are in
-                                 # logs/stormgrade_mutation_20261128.log
-tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 5 fixtures
+                                 # export leg, and the memory pairing: 56 cases. Its 34 + 10
+                                 # named mutations (logs/stormgrade_mutation_20261128.log, and the
+                                 # ten §1 P12 ones in logs/p12_mutation_20261129.log)
+tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 9 fixtures (the four extra are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum)
 ```
 
 Two radio-policy legs are opt-in on top of the run above: `--wifi-idle
@@ -436,7 +489,7 @@ grade, both tools — the review's §2 row "the stall warning and the stall rebo
 the same number written three times" was closed in `hw_accept.py` on 2026-11-27 and
 `web_storm.py` was found still carrying its own copies a day later (`--max-worst
 default=800` and a hand-typed "measured watchdog expiry 3011..3061 ms" in its own
-failure text). `tools/web_storm.py --selftest` (46 cases, no board) pins that join and
+failure text). `tools/web_storm.py --selftest` (56 cases, no board) pins that join and
 the request counting; `logs/stormgrade_mutation_20261128.log` names the 34 mutations
 and the case each reddened.
 
@@ -565,6 +618,79 @@ if it never did. It needs that, because on the first run the console open reset 
 board, NetworkManager kept `ESP-CCR-3828` "activated" while ARP for 192.168.4.1
 went `INCOMPLETE`, and 240 connects answered nothing. A load test that quietly
 loads nothing is the easiest false PASS there is.
+
+### The heap is on the wire: `heap=` / `heapmin=` / `heapbig=` / `expref=` (added 2026-11-29)
+
+The heartbeat grew four fields at its tail — append-only, after `railstate=`:
+
+```
+HB st=0 c0=1578 … cfggen=1/1 vrail=0.00 railstate=3 heap=191204 heapmin=191192 heapbig=110580 expref=0
+```
+
+and `GET HEAP` answers `HEAP,<free>,<min>,<big>,<refusals>` on both transports, from
+the same counters (`src/comms/heapwatch.{h,cpp}` is the one owner; the console and the
+handset are two readers of it, never two copies). Why `heapbig` and not `free` is the
+field that matters: an export route asks for its block **in one allocation**, so a
+board with 162 228 free and 36 852 in its biggest piece refuses, and `free` alone would
+have read as healthy. The ruler is the firmware's own number — `kExportBlock` in
+`src/comms/heapwatch.h`, the constant both web routes malloc — read out of that header
+by `hw_accept.py` at import (`firmware_export_block()`), exactly like the stall ceiling
+comes out of `defaults.h`. `web_storm.py` and `web_probe.py` import that reader; a
+second hand-typed 64 KB in a tool reddens `--selftest`.
+
+What each tool now says, with the witness from the day it landed:
+
+```
+# storm: the memory line sits beside the answer tally, and the refusal pairing is
+# graded against the beats, not guessed
+~/.platformio/penv/bin/python tools/web_storm.py --seconds 40 --clients 8 \
+    --console /dev/ttyUSB0 --nmcli-profile ESP-CCR-3828 --log logs/p12_storm_8c_d_20261129.log
+#   memory (HB beats)  9 beats: min free 117928, board floor 117928, biggest block
+#   down to 38900, firmware export refusals 19 (the export routes ask for 65536 in
+#   one block);  answered-503  19   ->  PASS, as arithmetic: 19 counted, 19 seen,
+#   and the block was under the ruler in the beats that carried them. 0 failures.
+#   logs/p12_storm_8c_d_stdout_20261129.log is the report,
+#   logs/p12_storm_8c_d_20261129.log the console beats it reads
+
+# soak: the summary line says what the beats could not have served
+~/.platformio/penv/bin/python tools/soak_logger.py --port /dev/ttyUSB0 --hours 0.01 --logdir logs
+#   heap: min free 191204, board floor 191192, biggest block ever seen down to
+#   110580, exports refused 0 (max in one boot, 0 beats carrying one) — every beat
+#   could have served a 65536 B export      logs/p12_soak_20261129.log
+```
+
+Three states, and the middle one is the point. Block ≥ the ruler and no refusal is a
+**PASS**; block under the ruler with **no client refused** is **NOT EVALUATED** — the
+beat is 5 s apart from the export request, and on 2026-11-29 a second 8-client flood
+took the block to 31 732 while its own export requests happened in a better moment
+(`logs/p12_storm_8c_b_stdout_20261129.log`), which is not evidence that the flood could
+have served an export; and a client 503 the firmware did **not** count is a **RED**,
+because then the counter and the wire have come apart. `hw_accept.py`'s memory legs add
+two more joins: `heapmin=` must never rise across beats (a rising floor is the shape of
+two independent counters, which is exactly the dead private `g_minHeap` this change
+removed), and the handset's `GET HEAP` floor must sit inside the bracket the console's
+beats make.
+
+`heapmin` is a floor **of samples**, not a record: the lowest value between two beats is
+not reported, and one line can briefly carry `heapmin > heap` while a sample and its
+floor land in different orders. Both limits are in `docs/HANDSET_PROTOCOL.md` §4 next to
+the line, and `soak_logger --selftest` pins the second one (it must report the pair as
+it arrived, not "fix" it).
+
+What pins all of it: `test/test_heapwatch` (13 host cases, including the two
+cross-language scans — every bench tool must parse `heapbig=`, and the protocol document
+must publish `HEAP,<free>,<min>,<big>,<refusals>` verbatim), the `GET HEAP` router case,
+and the four tools' `--selftest`. The graders were also broken on purpose in both
+directions: 14 mutations, all caught, in `logs/p12_mutation_20261129.log` — the ruler's
+`>=` → `>`, a rising floor let through, a refusal reported clean, the handset↔console
+join dropped, `soak_logger` matching the tail while capturing nothing from it, a
+fragmented flood promoted from NOT EVALUATED to PASS, and the pairing never called.
+Two of those taught something: the `soak_logger` one first surfaced as an `IndexError`
+that killed the selftest instead of naming the broken contract, so the contract check
+now reads through a bounds-checked getter; and the `GET HEAP` byte-identity mutation
+reddened six checks at once, which is how the shape gate proved it was load-bearing.
+
+---
 
 ### `cfggen=` — the applied rules as a generation pair
 
@@ -1213,7 +1339,8 @@ tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 --cal-ai
 It does not guess the 120 s warm-up clock: it asks inside the gate, reads
 `warmup_left_s` back off the protocol and waits exactly that long — the honest
 refusal schedules the check. Then it samples and asserts `CALAIR,2,0,12,<spread>,
-<raw0>,<raw1>,<raw2>,0` arrives, that it ended unprompted as `E,<t>,7,2`, and that
+<raw0>,<raw1>,<raw2>,0` arrives, that it ended unprompted as `E,<t>,7,<code>` —
+carrying **the verdict's own code**, not always 2 — and that
 the console's `cal air: OK raw cell0=… worst spread … (12 samples)` carries **the
 same numbers** as the wire line. Captured on 2026-11-24:
 
@@ -1222,6 +1349,19 @@ E,129,7,2
 CALAIR,2,2,12,21,1514,1519,1528,0
 cal air: OK  raw cell0=1514 cell1=1519 cell2=1528  worst spread 21  (12 samples)
 ```
+
+One thing this leg had to learn the hard way, the same day §1 P12's telemetry landed:
+`OK CAL AIR` is a **receipt**, so the state `GET CALAIR` answers immediately after it
+can legitimately be the state from *before* the request — on this bench, the warm-up
+refusal the leg had just waited out. Taking the first answer whose code is not `1` as
+the verdict therefore graded a 64-second-old `CALAIR,3,64,0,0,0,0,0,61` as *this*
+calibration's result and reddened five checks against firmware whose console printed
+`cal air: sampling (1 Hz x 12, trend-band-limited)` at +123.28 s
+(`logs/p12_accept_full_stdout_20261129.log`). The leg now waits for a **terminal** code
+(2/4/5/6), and "the refusal was replaced" is graded on a fresh `GET CALAIR` after the
+verdict rather than inferred from the verdict's own code. `--selftest`'s calibration
+fixtures plant that exact stale sequence; the fix is C1 in
+`logs/p12_mutation_20261129.log`, which reddens again when the stale break comes back.
 
 `web_probe.py` compares the refusals and `GET CALAIR` across the two transports
 byte for byte, and it fails the run if the served page still offers a button for

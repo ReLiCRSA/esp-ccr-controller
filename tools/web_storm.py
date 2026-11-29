@@ -83,6 +83,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # firmware's stall budget. This tool grades the SAME field, so it asks that module
 # rather than keeping its own copy of either number — see the block below.
 from hw_accept import (  # noqa: E402
+    FIRMWARE_EXPORT_BLOCK,
+    HB_HEAP_RE,
     HB_WORST_CYCLE_MS,
     MEASURED_WORST_RECORD_MS,
     STALL_BUDGET_MIN_FRACTION,
@@ -93,6 +95,10 @@ from hw_accept import (  # noqa: E402
 HB_RE = re.compile(r"^HB st=(\d)")
 HB_CYCLE_RE = re.compile(r"worst=(\d+) logskip=(\d+) surfskip=(\d+) contskip=(\d+)")
 HB_CFGGEN_RE = re.compile(r"cfggen=(\d+)/(\d+)")
+# The heap tail (docs/REVIEW.md §1 P12) comes from hw_accept's copy of the
+# contract, imported rather than retyped: soak_logger, hw_accept and this tool
+# grade ONE wire format, and three regexes that drift is how a flood's memory story
+# silently stops being read. Same reason the export block is read there.
 
 # Anything that means "the board stopped being a controller during the flood".
 # Same vocabulary hw_accept.py watches for, kept in one place here.
@@ -239,9 +245,17 @@ def grade_storm(obs: dict) -> list[tuple[str, bool | None, str]]:
         checks.append(("the control cycle was measured during the flood", None,
                        "console not read: worst= and the fatal-marker checks did NOT "
                        "run (pass --console to run them)"))
+        checks.append(("the flood reported its memory, and the 503 count was paired "
+                       "with it (§1 P12)", None,
+                       "console not read: no HB heap tail was read, so the window's "
+                       "biggest free block and the client-side 503s were never put in "
+                       "one sentence (pass --console)"))
         return checks
     if obs["console_error"]:
         checks.append(("the console was readable", False, obs["console_error"]))
+        checks.append(("the flood reported its memory, and the 503 count was paired "
+                       "with it (§1 P12)", None,
+                       "the console stopped being readable, so no heap tail was read"))
         return checks
 
     if obs["cfggen_behind"] is not None and obs["cfggen_behind"] > 1:
@@ -269,6 +283,67 @@ def grade_storm(obs: dict) -> list[tuple[str, bool | None, str]]:
                        "console showed a fatal marker during the flood: "
                        + obs["fatals"][0]))
 
+    # ---- the memory the exports live or die by (docs/REVIEW.md §1 P12) --------
+    # This is the pairing the review asked for: the 503 count from the clients and
+    # the biggest contiguous block from the beats, in the same window. Both export
+    # routes malloc comms::heapwatch::kExportBlock as ONE block, read out of that
+    # header by hw_accept.firmware_export_block(); a flood whose smallest sampled
+    # block is under it is a flood in which a dive download could not have been
+    # served, and that sentence is only worth having if both halves come from the
+    # machine.
+    heap, seen503, need = obs["heap"], obs["seen_503"], obs["export_block"]
+    if not heap:
+        checks.append(("HB carried the memory tail during the flood", False,
+                       "no HB heap=/heapbig= line during the flood: the flood is the "
+                       "thing that fragments the heap, and the window in which the "
+                       "503s happen would again say nothing about memory"))
+    else:
+        free_min = min(h[0] for h in heap)
+        floor_min = min(h[1] for h in heap)
+        block_min = min(h[2] for h in heap)
+        ref_max = max(h[3] for h in heap)
+        checks.append((f"the flood reported its memory ({len(heap)} beats)", True,
+                       f"min free {free_min}, board floor {floor_min}, biggest block "
+                       f"down to {block_min}, export refusals counted by the firmware "
+                       f"{ref_max}; clients saw {seen503} x 503"))
+        if need is None:
+            checks.append(("the export block is readable from src/comms/heapwatch.h",
+                           False, "kExportBlock could not be read: block-vs-export has "
+                                  "no ruler, so the 503 count is folklore again"))
+        elif block_min < need and seen503:
+            checks.append(("a flood that must refuse exports does refuse them", True,
+                           f"biggest block fell to {block_min} and the routes ask for "
+                           f"{need} in one allocation: the {seen503} client-side 503s are "
+                           "arithmetic, not a mystery — this is the sentence §1 P12 "
+                           "queued the telemetry for"))
+        elif block_min < need:
+            checks.append(("a flood that must refuse exports does refuse them", None,
+                           f"biggest block fell to {block_min} under the {need} B the "
+                           "export routes ask for, but no client saw a 503. Beats are "
+                           "5 s apart: the low moment and the export requests need not "
+                           "have overlapped, so this run neither proves nor contradicts "
+                           "the refusal path"))
+        elif seen503:
+            checks.append(("503s with every sampled block big enough", None,
+                           f"clients saw {seen503} x 503 while every beat's biggest "
+                           f"block was >= {block_min} (the routes ask {need} plus malloc's "
+                           "own header). Either the low moment fell between beats or the "
+                           "allocation needs margin the beat did not sample — neither is "
+                           "a contradiction, and neither is a pass: it is what a 5 s "
+                           "sample cannot answer"))
+        if ref_max and obs["fatals"] and ref_max != seen503:
+            # expref= is a per-boot counter and the flood contained a boot: the
+            # clients' tally spans both boots. Comparing them would be a grade
+            # about the reboot, not about the counter.
+            checks.append(("the firmware's refusal count covers what clients were refused",
+                           None, f"expref= is per boot and the flood contained a boot: "
+                                 f"{ref_max} vs {seen503} cannot be compared"))
+        elif ref_max < seen503:
+            checks.append(("the firmware's refusal count covers what clients were refused",
+                           False,
+                           f"the console's expref= peaked at {ref_max} while clients saw "
+                           f"{seen503} x 503: two counters for one fact — and the one on "
+                           "the console is the one a soak reads"))
     # The two-transport flash leg: the web flood plus handset LOG EXPORTs reading
     # the same SPI flash in the same window. Three-state, because "the board has no
     # closed dive to export" is not a firmware finding and must not be a pass either.
@@ -304,7 +379,10 @@ def selftest_storm() -> list[tuple[str, bool | None, str]]:
                 cfggen_behind=0, worst=9, max_gap_ms=5010, max_hb_gap=6000,
                 fatals=[], handset_requested=False, handset_error="",
                 handset_ok=0, handset_tried=0, handset_rows=0, handset_errs=[],
-                max_recover=90.0, recover_probes=1, recover_unreachable=0)
+                max_recover=90.0, recover_probes=1, recover_unreachable=0,
+                # §1 P12: one healthy beat, a block bigger than the export asks
+                # for, no refusal on either side of the pairing.
+                heap=[(180000, 96000, 70000, 0)], seen_503=0, export_block=65536)
 
     def lie(**over):
         return {**base, **over}
@@ -510,6 +588,63 @@ def selftest_storm() -> list[tuple[str, bool | None, str]]:
              handset_requested=True, handset_error="no closed dive on the board"))),
          [c[1] for c in grade_storm(lie(handset_requested=True,
                                         handset_error="no closed dive on the board"))]),
+        # ---- §1 P12: the memory pairing, in both directions ------------------
+        # The claim this telemetry exists for is the pairing: the flood's biggest
+        # contiguous block against the block both export routes malloc. A run that
+        # lost the tail, or whose ruler went unreadable, must not grade green; and a
+        # run whose sample cannot answer the question (5 s beats, malloc's own
+        # header) must say NOT EVALUATED instead of picking a side.
+        ("a flood whose heap tail never arrived reddens",
+         bool(bad(grade_storm(lie(heap=[])))),
+         bad(grade_storm(lie(heap=[])))),
+        ("a flood that fragmented below the export block and refused exports says so as arithmetic",
+         [c[1] for c in grade_storm(lie(heap=[(120000, 90000, 41000, 2)], seen_503=2))
+          if c[0].startswith("a flood that must refuse")] == [True],
+         [c for c in grade_storm(lie(heap=[(120000, 90000, 41000, 2)], seen_503=2))
+          if c[0].startswith("a flood that must refuse")]),
+        ("...and a fragmented flood with no refusal is NOT EVALUATED, not a pass and not a red",
+         (lambda cs: cs and cs[0][1] is None)(
+             [c for c in grade_storm(lie(heap=[(120000, 90000, 41000, 0)], seen_503=0))
+              if c[0].startswith("a flood that must refuse")]),
+         [c for c in grade_storm(lie(heap=[(120000, 90000, 41000, 0)], seen_503=0))
+          if c[0].startswith("a flood that must refuse")]),
+        ("a client-side 503 the firmware did not count reddens the pairing",
+         any("did not count" in n or "count covers what clients" in n
+             for n in bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0)], seen_503=3)))),
+         bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0)], seen_503=3)))),
+        ("...and 503s with every sampled block big enough are NOT EVALUATED, not a firmware red",
+         (lambda cs: cs and cs[0][1] is None)(
+             [c for c in grade_storm(lie(heap=[(180000, 96000, 70000, 4)], seen_503=3))
+              if c[0].startswith("503s with every sampled block")]),
+         [c for c in grade_storm(lie(heap=[(180000, 96000, 70000, 4)], seen_503=3))
+          if c[0].startswith("503s with every sampled block")]),
+        ("an unreadable export block reddens instead of grading against a remembered 64 KB",
+         bool(bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0)], export_block=None)))),
+         bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0)], export_block=None)))),
+        ("a flood that contained a boot does not compare a per-boot refusal count to it",
+         (lambda cs: cs and cs[0][1] is None)(
+             [c for c in grade_storm(lie(heap=[(150000, 80000, 66000, 2)], seen_503=6,
+                                         fatals=["reset reason: PANIC"]))
+              if "expref= is per boot" in c[2]]),
+         [c for c in grade_storm(lie(heap=[(150000, 80000, 66000, 2)], seen_503=6,
+                                     fatals=["reset reason: PANIC"]))
+          if "expref= is per boot" in c[2]]),
+        # The regex contract is imported from hw_accept, not re-typed here: three
+        # copies of one wire format is how the memory story stops being read in one
+        # of the three tools that grades it.
+        ("web_storm does not keep a second copy of the heap-tail regex",
+         're.compile(r"heap=' not in inspect.getsource(grade_storm)
+         and 're.compile(r"heap=' not in inspect.getsource(main),
+         "a local heap regex would drift from hw_accept's and soak_logger's in silence"),
+        # Wired, not just written: the reader has to capture the tail and `main`
+        # has to hand it to the grader. Either half missing and the flood's memory
+        # report is a paragraph nobody computed.
+        ("the console reader actually records the heap tail per beat",
+         "self.heap.append(" in inspect.getsource(Console.run),
+         "Console kept the cycle numbers and dropped the memory ones"),
+        ("...and main hands those beats to the grader along with the 503 tally",
+         "heap=heap_rows" in inspect.getsource(main) and "seen_503=seen_503" in msrc,
+         "the beats were read and never graded against the refusals the clients saw"),
         ("a healthy capture grades green",
          not bad(grade_storm(base)) and not unresolved(grade_storm(base)),
          bad(grade_storm(base)) + unresolved(grade_storm(base))),
@@ -547,6 +682,10 @@ class Console(threading.Thread):
         self.port, self.log = port, log
         self.worst = None
         self.cfggen = []           # (published, chain) pairs, in arrival order
+        # (free, floor, biggest block, export refusals) per beat. §1 P12: the
+        # flood is the thing that fragments the heap, so the flood's own window is
+        # where the biggest-block number has to be looked at.
+        self.heap: list[tuple[int, int, int, int]] = []
         self.beats = 0
         self.max_gap_ms = None
         self.fatals: list[str] = []
@@ -600,6 +739,9 @@ class Console(threading.Thread):
                         g = HB_CFGGEN_RE.search(line)
                         if g:
                             self.cfggen.append((int(g.group(1)), int(g.group(2))))
+                        h = HB_HEAP_RE.search(line)
+                        if h:
+                            self.heap.append(tuple(int(x) for x in h.groups()))
         finally:
             ser.close()
 
@@ -1178,6 +1320,20 @@ def main() -> int:
     print(f"  {'answered/attempted':<24} {answered_ct} / {attempted} "
           f"(floor {min_ok}, ~{expected:.0f} attempts this shape can make)")
 
+    # The memory picture beside the answer tally (docs/REVIEW.md §1 P12). The 503s
+    # are in the table above as `answered-503`: the refusal is the web layer
+    # degrading honestly, and what used to be missing was the number that says WHY.
+    seen_503 = counts.get("answered-503", 0)
+    heap_rows = console.heap if console else []
+    if heap_rows:
+        print(f"  {'memory (HB beats)':<24} {len(heap_rows)} beats: min free "
+              f"{min(h[0] for h in heap_rows)}, board floor "
+              f"{min(h[1] for h in heap_rows)}, biggest block down to "
+              f"{min(h[2] for h in heap_rows)}, firmware export refusals "
+              f"{max(h[3] for h in heap_rows)} (the export routes ask for "
+              f"{FIRMWARE_EXPORT_BLOCK if FIRMWARE_EXPORT_BLOCK else 'UNREADABLE'} "
+              f"in one block)")
+
     # How long the listener stays dead after the load stops. Measured, not
     # assumed: the flood ending is not the same event as the dashboard working
     # again, and "it recovered" without a number is the claim that hides a
@@ -1298,6 +1454,7 @@ def main() -> int:
         handset_rows=handset.rows if handset else 0,
         handset_errs=handset.errs if handset else [],
         max_recover=args.max_recover,
+        heap=heap_rows, seen_503=seen_503, export_block=FIRMWARE_EXPORT_BLOCK,
     ))
 
     print()

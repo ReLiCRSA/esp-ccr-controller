@@ -69,10 +69,9 @@ uint8_t stationCount();
 /// still connected before the radio drops is worth seeing).
 size_t clientCount();
 
-/// Heap high-water seen by the network stack, for the boot log / serial
-/// diagnostics: dive exports allocate a file buffer, and the number matters
-/// when the log grows.
-uint32_t minFreeHeap();
+// The heap getter that used to be declared here was dead: nothing called it, so
+// the heap the web layer watched never reached a client, a soak or the console.
+// comms/heapwatch.h owns that number now, on the console beat and on `GET HEAP`.
 
 } // namespace web
 } // namespace comms

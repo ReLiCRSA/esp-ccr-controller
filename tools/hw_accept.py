@@ -199,6 +199,13 @@ PROTOCOL_CHECKS = [
     ("GET HIST", r"^(HIST,|ERR no histogram)", "histogram answer, or the truth",
      "family:^HIST,"),
     ("GET FAULT", r"^FAULT,", "fuse/stuck-open/duty on request"),
+    # The memory behind a refused web export (docs/REVIEW.md §1 P12). The matrix
+    # asks for the SHAPE; grade_heap joins the four numbers against the console's
+    # own HB tail, which is the only way to catch the failure this item is about:
+    # a web layer that answers heap out of its own private copy is exactly what
+    # `minFreeHeap()` was, and it is invisible on either transport alone.
+    ("GET HEAP", r"^HEAP,\d+,\d+,\d+,\d+$",
+     "free / floor / biggest block / export refusals, on request"),
     # Which chip owns depth, and whether the control path is using it (2026-11-25).
     # The matrix only asks for the SHAPE; the meaning is graded against the boot
     # announce in grade_depth_source below, because `1,1,1,0,...` says nothing until
@@ -424,6 +431,31 @@ HB_CFGGEN_RE = re.compile(r"cfggen=(\d+)/(\d+)")
 # the coherence rule is the one that keeps `railstate=3` honest: an input that
 # says "there is no reading" must not also report a voltage.
 HB_RAIL_RE = re.compile(r"vrail=([\d.]+) railstate=(\d)")
+
+# docs/REVIEW.md §1 P12, appended after railstate= under the same append-only
+# rule. `heap` is free bytes at the beat, `heapmin` the lowest free this boot has
+# been seen to hold, `heapbig` the biggest CONTIGUOUS free block, and `expref` the
+# web exports refused for want of memory since this boot.
+#
+# `heapbig` is the number the finding turns on. Both web export routes malloc one
+# contiguous block (src/comms/heapwatch.h's kExportBlock, which
+# firmware_export_block() below reads out of that header), so a beat whose
+# heapbig is under that block is a beat where a diver's phone was going to be
+# refused — whether or not anyone was there to see the 503. `expref` is the
+# refusal itself arriving on the console a soak reads, which until 2026-11-29 it
+# never did: the floods of 2026-11-28/29 refused dive and surface CSVs and the
+# console beside them said nothing about memory.
+#
+# What this regex does NOT claim: that one line's four numbers are one instant.
+# heapwatch.cpp documents that a lower sample can be stored before its floor
+# lands, so a line can briefly carry heapmin above heap; grade_heap() tolerates
+# that on a single line and grades the TREND (a floor that rises across beats is
+# not a floor).
+HB_HEAP_RE = re.compile(r"heap=(\d+) heapmin=(\d+) heapbig=(\d+) expref=(\d+)")
+
+# `GET HEAP` on the handset: the same four numbers, from the same counters, over
+# the other transport. Shape here, meaning in grade_heap.
+HEAP_REPLY_RE = re.compile(r"^HEAP,(\d+),(\d+),(\d+),(\d+)$")
 
 # The stall -> expiry interval measured on the controller 2026-11-27 with
 # env:esp32_twdtmeasure / env:esp32_twdtmask (BENCH.md): 3061 and 3011 ms with
@@ -1915,6 +1947,48 @@ def firmware_stall_budget(path=FIRMWARE_DEFAULTS_H):
     return stall_budget_from(Path(path).read_text(encoding="utf-8"))
 
 
+# --------------------------------------------------------------------------------
+# The web export block, read out of the firmware that asks for it (docs/REVIEW.md
+# §1 P12). Same join rule as the stall budget: the grade "a flood whose biggest
+# free block is under the export block MUST produce 503s" is only worth pinning if
+# 64 KB here is the firmware's 64 KB, not a number this file remembers. Both web
+# export routes malloc comms::heapwatch::kExportBlock, so that constant is the
+# ruler; a literal in a caller would be a second ruler to drift, and test_heapwatch
+# reddens one.
+# --------------------------------------------------------------------------------
+FIRMWARE_HEAPWATCH_H = Path(__file__).resolve().parent.parent / "src/comms/heapwatch.h"
+
+
+def export_block_from(text):
+    """Pulls `kExportBlock` out of header TEXT, not from a path — the fixture case
+    is a string, and a file read inside the grader would make that case a
+    statement about the filesystem. Accepts a product of integers only (the header
+    writes `64u * 1024u`); anything else is a refusal, not a guess."""
+    m = re.search(r"constexpr uint32_t\s+kExportBlock\s*=\s*([^;]+);", text)
+    if not m:
+        raise ValueError("no `constexpr uint32_t kExportBlock = <n>;` in "
+                         "src/comms/heapwatch.h: the export block moved or was "
+                         "renamed, and the storm grade is now an unanchored number")
+    expr = m.group(1)
+    if not re.fullmatch(r"[\s0-9u*]+", expr):
+        raise ValueError(f"kExportBlock is not a plain product of integers "
+                         f"({expr.strip()!r}); refusing to guess what it evaluates to")
+    parts = [int(p) for p in re.findall(r"\d+", expr)]
+    if len(parts) < 1 or expr.count("*") != len(parts) - 1:
+        raise ValueError(f"kExportBlock expression is not a product of integers: "
+                         f"{expr.strip()!r}")
+    value = 1
+    for p in parts:
+        value *= p
+    if value <= 0:
+        raise ValueError(f"kExportBlock evaluates to {value}: no export asks for that")
+    return value
+
+
+def firmware_export_block(path=FIRMWARE_HEAPWATCH_H):
+    return export_block_from(Path(path).read_text(encoding="utf-8"))
+
+
 # Read ONCE at import, and say so loudly if the header cannot answer: a tool that
 # quietly falls back to a remembered number is the failure mode this join exists
 # to prevent. selftest_stall_budget() reddens on the same condition.
@@ -1923,6 +1997,14 @@ try:
 except Exception as _budget_err:  # noqa: BLE001 - the message IS the finding
     FIRMWARE_STALL_BUDGET_MS = None
     print(f"hw_accept: WARNING: cannot read the stall budget: {_budget_err}",
+          file=sys.stderr)
+
+# Read ONCE, same rule and same failure mode as the stall budget above.
+try:
+    FIRMWARE_EXPORT_BLOCK = firmware_export_block()
+except Exception as _block_err:  # noqa: BLE001
+    FIRMWARE_EXPORT_BLOCK = None
+    print(f"hw_accept: WARNING: cannot read the export block: {_block_err}",
           file=sys.stderr)
 
 
@@ -2827,6 +2909,303 @@ def selftest_control_margin():
     return checks
 
 
+def grade_heap(lines, pairs=()):
+    """The memory picture, graded across the console beats and joined to the
+    handset's own `GET HEAP` answer (docs/REVIEW.md §1 P12).
+
+    Three things are graded, and each catches a different lie:
+
+      * the fields EXIST. A web export that fails for want of memory is invisible
+        on a console capture without them — that was the finding: 6 refusals in 62
+        dive-CSV answers on 2026-11-28, and /surface.csv twice on 2026-11-29, with
+        nothing in the log beside them but the client's own retry;
+      * the physics. `heapbig` (one contiguous block) can never exceed `heap` (all
+        of it), and a floor can only go DOWN. A floor that rises between beats is
+        not one boot's floor: it is two counters, which is how `minFreeHeap()`
+        already worked — a number only the web layer could see;
+      * one number per fact across TRANSPORTS. The handset's `GET HEAP` and the
+        console's `HB` tail are the same four counters in comms/heapwatch.cpp, so
+        the handset's floor must sit INSIDE the bracket the beats bracket — at or
+        below the first beat's, at or above the last one's. Two surfaces with two
+        heap stories is the failure this whole command-path rule exists to catch,
+        and it is not visible from either transport alone.
+
+    The export-block comparison is made against the firmware's own constant
+    (firmware_export_block() reads it out of src/comms/heapwatch.h). A beat whose
+    biggest block is under that block is a beat where a diver's download COULD NOT
+    have been served, refusal or no refusal; that sentence is the reason the field
+    is on the wire, and it is graded here rather than left as a comment.
+    """
+    checks = []
+    beats = []
+    for l in lines:
+        m = HB_HEAP_RE.search(l)
+        if m:
+            free, floor, block, refusals = (int(x) for x in m.groups())
+            beats.append((free, floor, block, refusals))
+    if not beats:
+        return [("HB reports the memory picture (heap/heapmin/heapbig/expref)", False,
+                 "no HB line carries the §1 P12 tail: a refused export is invisible "
+                 "on a soak or an acceptance capture again") ]
+
+    free_l, floor_l, block_l, ref_l = list(zip(*beats))
+    min_block, min_free = min(block_l), min(free_l)
+    max_ref = max(ref_l)
+
+    checks.append((f"every HB beat carries the heap tail ({len(beats)} beats)",
+                   True, f"{len(beats)} beats sampled"))
+    checks.append((f"a beat reported 0 memory ({len([f for f in free_l if not f])} beats)",
+                   not [f for f in free_l if not f],
+                   "heapwatch prints 0 to MEAN 'never sampled since this boot'; a beat "
+                   "carrying it means the beat ran before setup()'s first sample"))
+    impossible = [(f, b) for f, b in zip(free_l, block_l) if b > f]
+    checks.append((f"biggest block never exceeds free bytes ({len(impossible)} impossible "
+                   f"beats: {impossible[:3]})", not impossible,
+                   "a contiguous block larger than all free memory: one of the two "
+                   "numbers is not a memory number"))
+
+    rises = [(a, b) for a, b in zip(floor_l, floor_l[1:]) if b > a]
+    checks.append((f"heapmin never rises across beats ({len(rises)} rises: {rises[:3]})",
+                   not rises,
+                   "a floor that goes up is not one boot's floor: it is two counters, "
+                   "which is the §1 P12 shape — the web layer keeping a heap number "
+                   "nobody else could read"))
+
+    checks.append((f"expref= export refusals == 0 (max seen {max_ref})", max_ref == 0,
+                   "a web export was refused for want of memory during this run: the "
+                   "dive file the page asked for did not arrive"))
+
+    if FIRMWARE_EXPORT_BLOCK is None:
+        checks.append(("export block readable from src/comms/heapwatch.h", False,
+                       "cannot read kExportBlock: the block-vs-heapbig grade has no ruler"))
+    else:
+        checks.append((f"biggest free block >= the export block "
+                       f"({min_block} >= {FIRMWARE_EXPORT_BLOCK})",
+                       min_block >= FIRMWARE_EXPORT_BLOCK,
+                       f"a beat with less than {FIRMWARE_EXPORT_BLOCK} B in one block "
+                       "could not have served either web export at all: the 503 is not a "
+                       "maybe, it is arithmetic (docs/REVIEW.md §1 P12)"))
+
+    # The handset join. `GET HEAP` comes from the PROTOCOL_CHECKS matrix, so its
+    # absence is a change to the matrix, not a skip: the check is graded.
+    asks = [(c, r) for c, r in pairs if c.strip() == "GET HEAP"]
+    if not asks:
+        checks.append(("the handset asks GET HEAP (the join to the console needs it)",
+                       False, "no GET HEAP in the command matrix: the cross-transport "
+                              "heap join is not running"))
+    else:
+        reply = next((l for l in (asks[0][1] or []) if HEAP_REPLY_RE.match(l)), None)
+        if reply is None:
+            checks.append(("the handset's GET HEAP answers four numbers", False,
+                           f"replies were {asks[0][1][:2]}"))
+        else:
+            h_free, h_floor, h_block, h_ref = (int(x) for x in
+                                               HEAP_REPLY_RE.match(reply).groups())
+            first_floor, last_floor = floor_l[0], floor_l[-1]
+            checks.append((f"the handset's heap floor is bracketed by the beats "
+                           f"({first_floor} >= {h_floor} >= {last_floor})",
+                           first_floor >= h_floor >= last_floor,
+                           "the handset and the console are not reading one counter: "
+                           "heapwatch.cpp has a single owner for these numbers, and two "
+                           "answers is the web-layer's-old-private-copy bug back again")),
+            checks.append((f"the handset sees the same export-refusal count "
+                           f"({h_ref} == {max_ref})", h_ref == max_ref,
+                           "an export refused on the web is not counted where the "
+                           "handset can read it: the failure is invisible again"))
+            checks.append((f"the handset's block <= free ({h_block} <= {h_free})",
+                           h_block <= h_free, "one transport's heap numbers are physics-"
+                           "impossible"))
+    return checks
+
+
+def selftest_heap():
+    """grade_heap, proven in both directions on planted beats.
+
+    The honest case is what the firmware prints on a healthy bench. The lies are
+    the shapes the finding takes: the tail missing (the finding unfixed), the two
+    numbers swapped so a block exceeds all free memory, a floor that rises (two
+    counters, which is what `minFreeHeap()` was), a refusal present and reported as
+    clean, and the handset answering a heap the console never saw — the transport
+    split this item exists to close. The bracket lies are pinned to the ruler: with
+    the firmware's own export block as the threshold, a planted 41 000 B block must
+    redden the beat-vs-block check and nothing else.
+    """
+    def beat(free=181234, floor=96000, block=70000, ref=0):
+        return ("HB st=1 c0=1515 c1=1518 c2=1524 fresh=111 smp=30 i2cerr=0 rec=0 "
+                "vbat=1.56 stale=0 batlow=0 vote=1.320 sp=1.30 al=0x0000 mode=0 "
+                "pulses=4 sol=0 ctrl=1 stk=1408 u2stk=1536 worst=45 logskip=0 "
+                "surfskip=0 contskip=0 cfggen=4/4 vrail=11.90 railstate=0 "
+                f"heap={free} heapmin={floor} heapbig={block} expref={ref}")
+
+    honest = [beat(), beat(free=176000, floor=91000, block=68000),
+              beat(free=180000, floor=91000, block=71000)]
+    honest_pairs = [("GET HEAP", ["HEAP,178000,91000,69000,0"])]
+
+    cases = [
+        ("an honest boot: three beats, the handset's floor inside the bracket",
+         honest, honest_pairs, None),
+        ("no heap tail at all: §1 P12 is unfixed on the console",
+         [beat().split(" heap=")[0]], honest_pairs, "(heap/heapmin/heapbig/expref)"),
+        ("heapbig above heap: a block bigger than all the memory there is",
+         [beat(free=40000, floor=40000, block=70000)], honest_pairs,
+         "biggest block never exceeds free bytes"),
+        ("the floor rises between beats: two counters, not one",
+         [beat(floor=96000), beat(floor=99000)], honest_pairs, "heapmin never rises"),
+        ("an export was refused and the run still calls itself clean",
+         [beat(ref=2)], [("GET HEAP", ["HEAP,178000,91000,69000,2"])],
+         "export refusals == 0"),
+        (f"a beat whose biggest block is under the firmware's export block: the 503 "
+         f"is arithmetic, not a maybe",
+         [beat(block=41000)], honest_pairs, "biggest free block >="),
+        ("the handset answers a floor no beat ever showed: two heap owners",
+         honest, [("GET HEAP", ["HEAP,178000,150000,69000,0"])], "is bracketed by the beats"),
+        ("the handset does not see the refusal the console does",
+         [beat(ref=3)], [("GET HEAP", ["HEAP,178000,91000,69000,0"])],
+         "same export-refusal count"),
+        ("the matrix never asks GET HEAP: the join quietly stopped running",
+         honest, [("GET FAULT", ["FAULT,0,0,0.0"])], "the handset asks GET HEAP"),
+        ("the matrix asks and the board answers something else",
+         honest, [("GET HEAP", ["ERR unknown key"])], "answers four numbers"),
+        ("a beat reports 0, which heapwatch means as 'never sampled'",
+         [beat(free=0, floor=0, block=0)], honest_pairs, "reported 0 memory"),
+    ]
+    checks = []
+    for name, hb_lines, pairs, want in cases:
+        got = [(n, ok, d) for n, ok, d in grade_heap(hb_lines, pairs)]
+        failed = [n for n, ok, _ in got if not ok]
+        if want is None:
+            checks.append((f"heap: {name}", not failed, f"unexpected failures: {failed}"))
+        else:
+            checks.append((f"heap: {name}",
+                           any(want in f for f in failed),
+                           f"no failure matching {want!r}; failures seen: {failed}"))
+    # The ruler itself, joined to the header it reads (same shape as the stall
+    # budget's selftest, and for the same reason: a remembered 65536 is a grade
+    # that stops meaning anything the day the firmware moves the constant).
+    good = export_block_from("constexpr uint32_t kExportBlock = 64u * 1024u;")
+    checks.append(("the export block is read as a product (64u * 1024u -> 65536)",
+                   good == 65536, f"got {good}"))
+    checks.append(("the live header's export block is readable",
+                   FIRMWARE_EXPORT_BLOCK == 65536,
+                   f"got {FIRMWARE_EXPORT_BLOCK!r} from src/comms/heapwatch.h"))
+    for bad, why in (("const int kExportBlock = 64;", "no constexpr uint32_t"),
+                     ("constexpr uint32_t kExportBlock = 64 + 1024;", "not a product")):
+        try:
+            v = export_block_from(bad)
+            checks.append((f"a rewritten constant is refused ({why})", False,
+                           f"it returned {v} instead of refusing"))
+        except ValueError:
+            checks.append((f"a rewritten constant is refused ({why})", True, ""))
+    # The grade sits exactly on the ruler: at the ruler it is a pass, one byte
+    # under it is not. `>=` and `<` on a threshold this round is where a check
+    # quietly stops catching anything.
+    def block_check(lines):
+        return [(ok, d) for n, ok, d in grade_heap(lines) if "biggest free block" in n]
+
+    at_ruler = block_check([beat(block=FIRMWARE_EXPORT_BLOCK)])
+    checks.append(("a beat whose block is EXACTLY the export block passes",
+                   len(at_ruler) == 1 and at_ruler[0][0], at_ruler))
+    under = block_check([beat(block=FIRMWARE_EXPORT_BLOCK - 1)])
+    checks.append(("...and one byte under it reddens",
+                   len(under) == 1 and not under[0][0], under))
+    # HB_HEAP_RE's group ORDER is the wire's: (free, floor, block, refusals). The
+    # physics checks depend on it — swap block and free in the regex and
+    # "block never exceeds free" compares two numbers it did not read.
+    m = HB_HEAP_RE.search("… heap=181234 heapmin=96000 heapbig=70000 expref=5")
+    checks.append(("HB_HEAP_RE's groups are free, floor, block, refusals — in that order",
+                   bool(m) and m.groups() == ("181234", "96000", "70000", "5"),
+                   f"got {m.groups() if m else None}"))
+    # And the phase is actually wired into the live run: a grader nobody calls is
+    # how a soak passes next to a heap nobody read.
+    src = inspect.getsource(main)
+    checks.append(("the live acceptance run calls grade_heap",
+                   "grade_heap(" in src,
+                   "the memory grade exists only in --selftest: on metal the section "
+                   "would never print"))
+    return checks
+
+
+def selftest_cal_air():
+    """The air-calibration grader, on planted answer sequences. No board, no warm-up.
+
+    The case that matters is the stale one. On 2026-11-29 the leg's window held
+    only `CALAIR,3,64,0,0,0,0,0,61` — the warm-up refusal from BEFORE its second
+    `CAL AIR` — and graded it as the calibration's verdict: five reds against
+    firmware whose console was saying `cal air: sampling`. `OK CAL AIR` is a
+    receipt; the state publish happens on ControlTask's next cycle. So the
+    grader must refuse to call a non-terminal answer a verdict, and must say
+    which window condition it actually found.
+    """
+    honest = ["CALAIR,3,64,0,0,0,0,0,61",        # the stale pre-request state
+              "CALAIR,1,0,0,0,0,0,0,0",
+              "CALAIR,1,3,4,0,0,0,0,0",
+              "CALAIR,2,0,12,3,1000,1010,1005,0"]
+    events = ["E,129,7,2"]
+    checks = []
+
+    def bad(cs):
+        return [n for n, ok_, _ in cs if ok_ is False]
+
+    got = grade_cal_air(honest, events, [])
+    checks.append(("a window that starts with the stale refusal still finds the verdict",
+                   not bad(got), bad(got)))
+    checks.append(("...and the verdict it names is the code-2 line, with its numbers",
+                   any("codes seen" in d for _, _, d in got), got))
+
+    # The capture as it actually happened, and the empty window, each named for
+    # what it is instead of being graded as a result.
+    got = grade_cal_air(["CALAIR,3,64,0,0,0,0,0,61"], [], [])
+    checks.append(("a window holding only the old warm-up refusal is not a verdict",
+                   bad(got) == ["the calibration left 'running' and reached a verdict"],
+                   got))
+    checks.append(("...and the failure says the receipt is not a completion",
+                   any("receipt" in d for _, _, d in got), got))
+    checks.append(("...and counts how many answers named the warm-up gate",
+                   any("1 of them still name the warm-up gate" in d for _, _, d in got),
+                   got))
+    got = grade_cal_air([], [], [])
+    checks.append(("an empty window says nothing answered, not 'it refused'",
+                   bool(bad(got)) and not any("warm-up gate" in d for _, _, d in got),
+                   got))
+
+    # A real bench verdict that is not OK, and a short calibration.
+    got = grade_cal_air(["CALAIR,1,0,0,0,0,0,0,0", "CALAIR,5,0,12,44,1000,1010,1005,0"],
+                        ["E,131,7,5"], [])
+    checks.append(("a code-5 verdict reaches a verdict but is not CALAIR_OK",
+                   bad(got) == ["the verdict is CALAIR_OK with numbers, not a bare code"],
+                   got))
+    checks.append(("...and says it is a bench condition, not a harness fault",
+                   any("stability band" in d for _, _, d in got), got))
+    got = grade_cal_air(["CALAIR,2,0,6,3,1000,1010,1005,0"], events, [])
+    checks.append(("six samples is not twelve",
+                   "it sampled 12 samples, not fewer" in bad(got), got))
+    got = grade_cal_air(["CALAIR,2,0,12,3,1000,1010,1005,0"], [], [])
+    checks.append(("a verdict with no E, row is still missing its event",
+                   any("7,2" in n for n in bad(got)), got))
+
+    # Shape gate: a truncated line is not an answer, so it cannot be a verdict.
+    checks.append(("a malformed CALAIR line is never the verdict",
+                   cal_air_verdict(["CALAIR,2,0,12", "CALAIR,2,0,12,3,1,2"]) is None,
+                   cal_air_verdict(["CALAIR,2,0,12", "CALAIR,2,0,12,3,1,2"])))
+    checks.append(("...and a code that is not terminal is never the verdict",
+                   cal_air_verdict(["CALAIR,1,0,3,0,0,0,0,0", "CALAIR,3,1,0,0,0,0,0,5"])
+                   is None, "running and warm-up are both non-terminal"))
+
+    # Wired: the leg waits for a terminal code, and the stale-break is gone.
+    src = inspect.getsource(run_cal_air)
+    checks.append(("the leg waits for a terminal code, not for 'not running'",
+                   "cal_air_verdict(progress) is not None" in src
+                   and 'split(",")[1] != "1"' not in src,
+                   "breaking on any non-running answer is how the stale refusal "
+                   "became the verdict"))
+    checks.append(("and it re-reads the state after the verdict instead of trusting "
+                   "the verdict's own code",
+                   "the newest verdict replaced the earlier refusal" in src
+                   and 'ask("GET CALAIR"' in src,
+                   "the claim is about the newest state, which only a second read can show"))
+    return checks
+
+
 def selftest_soak_contract():
     """Pin the two copies of the HB status-line regex against each other.
 
@@ -2836,8 +3215,11 @@ def selftest_soak_contract():
     learns the batch-E rail tail, the other does not; one mis-anchors the
     appended fields — the soak keeps logging and the grader keeps PASSing
     lines the logger never counted, and nobody finds out until a soak's
-    summary is read. Both lines below are the CURRENT firmware format:
-    everything before vrail= is the pre-batch-E line, byte-identical.
+    summary is read. Three shapes are graded: the current firmware line (rail tail
+    and heap tail), the line from between batch E and §1 P12 (rail only), and the
+    pre-batch-E line (neither). Everything before `vrail=` is byte-identical in all
+    three, which is what the append-only rule buys: a soak that straddles either
+    flash still reads every line it can.
     """
     checks = []
     try:
@@ -2851,8 +3233,14 @@ def selftest_soak_contract():
               "worst=45 logskip=0 surfskip=0 contskip=0 cfggen=4/4 "
               "vrail=11.90 railstate=0")
     line_pre = line_e.split(" vrail=")[0]
+    # docs/REVIEW.md §1 P12 (2026-11-29): the heap tail, appended after the rail
+    # exactly as the append-only rule requires. line_p12 is what the firmware
+    # prints now; line_e is what it printed between batch E and now, and a soak
+    # that straddles THAT flash must still read every line it can.
+    line_p12 = line_e + " heap=181234 heapmin=96000 heapbig=70000 expref=0"
     for name, line in (("batch-E line (rail tail present)", line_e),
-                       ("pre-batch-E line (no rail tail)", line_pre)):
+                       ("pre-batch-E line (no rail tail)", line_pre),
+                       ("§1 P12 line (heap tail present)", line_p12)):
         mh, ms = HB_RE.match(line), soak_logger.HB_RE.match(line)
         checks.append((f"both HB_RE copies parse the {name}",
                        bool(mh and ms),
@@ -2876,6 +3264,40 @@ def selftest_soak_contract():
     checks.append(("soak_logger reports no rail tail on a pre-batch-E line",
                    bool(m2) and m2.group(14) is None,
                    "a pre-batch-E line parsed with a phantom rail value"))
+    # And the heap tail, same discipline: matching past `heap=` while failing to
+    # CAPTURE it is the silent half of §1 P12 — the soak reports a healthy machine
+    # next to a heap it never read. hw_accept grades the same tail with its own
+    # HB_HEAP_RE, so both copies have to see the same four numbers.
+    #
+    # `grp()` rather than `m.group(16)`: a regex that lost a group must produce a
+    # graded FAIL naming the missing capture, not an IndexError that ends the
+    # selftest run. That mutation (H6 in logs/p12_mutation_20261129.log) first
+    # showed up as a crash, which is loud but says nothing about WHICH contract
+    # broke.
+    def grp(m, i):
+        return m.group(i) if m is not None and i <= m.re.groups else None
+
+    m3 = soak_logger.HB_RE.match(line_p12)
+    checks.append(("soak_logger extracts heap/heapmin/heapbig/expref from the §1 P12 line",
+                   bool(m3) and (grp(m3, 16), grp(m3, 17), grp(m3, 18), grp(m3, 19))
+                   == ("181234", "96000", "70000", "0"),
+                   "the heap tail matched but was not captured"))
+    mhb = HB_HEAP_RE.search(line_p12)
+    checks.append(("hw_accept's HB_HEAP_RE reads the same four numbers",
+                   bool(mhb) and mhb.groups() == ("181234", "96000", "70000", "0"),
+                   "hw_accept's copy of the heap contract drifted from soak_logger's"))
+    m4 = soak_logger.HB_RE.match(line_e)
+    checks.append(("soak_logger reports no heap tail on a pre-P12 line",
+                   bool(m4) and grp(m4, 16) is None,
+                   "a pre-P12 line parsed with a phantom heap value"))
+    # Wired, not just parsed: soak_logger has to PUT the counters in its summary or
+    # the days of beats it collected never reach the operator. Scanned here because
+    # this tool already owns the cross-tool HB contract, and a soak that logs a heap
+    # it never prints is the silent half of §1 P12.
+    src = inspect.getsource(soak_logger.main)
+    checks.append(("soak_logger's summary reports the heap it collected",
+                   "heap_summary_line(" in src,
+                   "the soak parsed heap= into counters nobody prints"))
     return checks
 
 
@@ -3230,6 +3652,84 @@ def run_framing(port, baud, log, settle=1.5):
     return checks
 
 
+def cal_air_fields(line):
+    """The nine fields of a `CALAIR,` answer, or None if the line is not one.
+
+    All-decimal is the published shape (§4); a line that does not match it is not
+    an answer and must not be graded as one.
+    """
+    f = line.split(",")
+    if len(f) != 9 or f[0] != "CALAIR" or not all(x.isdigit() for x in f[1:]):
+        return None
+    return f
+
+
+# 1 sampling, 3 refused for warm-up; 2/4/5/6 are the terminal verdicts (OK,
+# aborted, no stable window, cells absent — see the spec's CALAIR, section).
+CALAIR_TERMINAL = (2, 4, 5, 6)
+
+
+def cal_air_verdict(progress):
+    """The newest TERMINAL `CALAIR,` answer in the window, or None.
+
+    'Terminal' is the whole point. `OK CAL AIR` is a RECEIPT: the router answers
+    it and ControlTask does the sampling on its next cycle, so the first
+    `GET CALAIR` after the receipt can legitimately answer the state from BEFORE
+    the request — on this bench the warm-up refusal the phase just waited out.
+    Reading any non-running answer as the verdict graded that stale refusal as
+    this calibration's result (the five reds of `logs/
+    p12_accept_full_stdout_20261129.log`: console `cal air: sampling` at
+    +123.28 s, leg's 'verdict' `CALAIR,3,64,0,0,0,0,0,61`).
+    """
+    last = None
+    for l in progress:
+        f = cal_air_fields(l)
+        if f and int(f[1]) in CALAIR_TERMINAL:
+            last = l
+    return last
+
+
+def grade_cal_air(progress, events, watch):
+    """The air calibration's own answers, graded. Split out so --selftest can
+    grade planted captures — including the stale-refusal capture that reddened
+    five checks on good firmware — without a board and two minutes of warm-up.
+    """
+    checks = []
+    codes = [(cal_air_fields(l) or ["", "?"])[1] for l in progress]
+    verdict = cal_air_verdict(progress)
+    if verdict is None:
+        stale = sum(1 for c in codes if c == "3")
+        checks.append(("the calibration left 'running' and reached a verdict", False,
+                       f"answers in the window: codes {codes or 'none'}" +
+                       (f" — {stale} of them still name the warm-up gate. `OK CAL AIR` "
+                        "is a receipt, not a completion: ControlTask publishes the "
+                        "state on its next cycle, so the first GET CALAIR can answer "
+                        "the refusal the phase waited out. A window with no terminal "
+                        "code means the calibration did not finish — it does NOT mean "
+                        "the stale refusal is its verdict" if stale else
+                        " — no CALAIR, answer at all reached this window")))
+        return checks
+    f = cal_air_fields(verdict)
+    checks.append(("the calibration left 'running' and reached a verdict", True,
+                   f"codes seen {codes}; terminal {f[1]}"))
+    checks.append(("it sampled 12 samples, not fewer", int(f[3]) >= 12,
+                   f"answer: {verdict}"))
+    # The terminal verdict must ALSO arrive unprompted as E,<t>,7,<code>, and the
+    # code in the row is the verdict's own — a check that only ever wants 7,2
+    # reddens twice for one code-5 bench condition and says nothing about a code-4
+    # abort at all.
+    code = int(f[1])
+    checks.append((f"the calibration ended unprompted as E,<t>,7,{code}",
+                   any(re.match(rf"^E,\d+,7,{code}$", e) for e in events),
+                   f"events seen: {events or 'none'}; the verdict's code is {code}"))
+    ok = code == 2
+    checks.append(("the verdict is CALAIR_OK with numbers, not a bare code", ok,
+                   f"answer: {verdict}" + ("" if ok else
+                   " — no cell window stayed inside its stability band on this bench "
+                   "(code 5) or aborted: a real bench condition, not a harness fault")))
+    return checks
+
+
 def run_cal_air(console, port, baud, watch, settle=1.5, log=None,
                 web_host=None, boot_hi=None):
     """The air calibration, end to end, with its numbers on the wire.
@@ -3295,43 +3795,52 @@ def run_cal_air(console, port, baud, watch, settle=1.5, log=None,
                    f"{left} s, as the controller said)")
         time.sleep(left + 3.0)
 
-        # 2. Ask again: this time it samples. Watch until the verdict is terminal.
+        # 2. Ask again: this time it samples. Watch until a TERMINAL code appears.
+        #
+        # `OK CAL AIR` is only a receipt — the router answers it, ControlTask does
+        # the work on its next cycle. So the first `GET CALAIR` after the receipt
+        # can still answer the PREVIOUS state, which on this bench is the warm-up
+        # refusal the phase just waited out. Taking the first answer that is not
+        # 'running' as the verdict therefore graded a 64-second-old refusal as this
+        # calibration's result and reddened five checks on good firmware
+        # (logs/p12_accept_full_stdout_20261129.log, 2026-11-29: the console shows
+        # `cal air: sampling (1 Hz x 12 ...)` at +123.28 s while the leg's last
+        # answer was `CALAIR,3,64,0,0,0,0,0,61`). A terminal code, or the window
+        # ending, is what ends this loop.
         asked = time.time()
         ask("CAL AIR", r"^OK CAL AIR$")
-        progress, verdict, events = [], [], []
+        progress, events = [], []
         while time.time() - asked < 45.0:
             for l in ask("GET CALAIR", None, window=2.0):
                 if l.startswith("CALAIR,"):
-                    verdict = l
-                    if l.split(",")[1] != "1":
-                        break
+                    progress.append(l)
                 elif l.startswith("E,"):
                     events.append(l)
-            if verdict and verdict.split(",")[1] != "1":
+            if cal_air_verdict(progress) is not None:
                 break
-            progress.append(verdict)
-        f = verdict.split(",") if verdict else []
-        code = int(f[1]) if len(f) == 9 else None
-        checks.append(("the calibration left 'running' and reached a verdict",
-                       code in (2, 4, 5, 6), f"last answer: {verdict}"))
-        checks.append(("it sampled 12 samples, not fewer",
-                       len(f) == 9 and int(f[3]) >= 12, f"last answer: {verdict}"))
-        checks.append(("the calibration ended unprompted as E,<t>,7,2",
-                       any(re.match(r"^E,\d+,7,2$", e) for e in events),
-                       f"events seen: {events or 'none'}"))
-        ok = code == 2
-        checks.append(("the verdict is CALAIR_OK with numbers, not a bare code", ok,
-                       f"answer: {verdict}" + ("" if ok else
-                       " — no cell window stayed inside its stability band on this bench "
-                       "(code 5) or aborted: a real bench condition, not a harness fault")
-                       if not ok else verdict))
+        checks.extend(grade_cal_air(progress, events, watch))
+        verdict = cal_air_verdict(progress)
+        f = cal_air_fields(verdict) if verdict else []
+        ok = bool(f) and int(f[1]) == 2
+
+        # And the record AFTER the verdict, read again: `GET CALAIR` must answer the
+        # calibration, not the warm-up refusal from before it. Graded on a fresh read
+        # rather than inferred from the verdict's own code — the claim is about what
+        # the newest state IS, so only a second read can say.
+        if ok or verdict is not None:
+            read_back = [l for l in ask("GET CALAIR", None, window=2.0)
+                         if cal_air_fields(l)]
+            checks.append(("the newest verdict replaced the earlier refusal",
+                           bool(read_back) and int(cal_air_fields(read_back[-1])[1]) == 2,
+                           f"read-back after the verdict: {read_back or 'nothing answered'}"))
+
+        # Two records of one event. The console line is the machine's own words;
+        # CALAIR, is the client's. They must carry the same numbers, or the thing an
+        # engineer reads and the thing a diver's handset shows have come apart — the
+        # drift this change exists to prevent.
         if ok:
             checks.append(("a committed calibration carries non-zero raw counts",
                            all(int(x) > 0 for x in f[5:8]), f"raw: {f[5:8]}"))
-            # 3. Two records of one event. The console line is the machine's own
-            # words; CALAIR, is the client's. They must carry the same numbers, or
-            # the thing an engineer reads and the thing a diver's handset shows
-            # have come apart — the drift this change exists to prevent.
             cons = next((l for l in watch if l.startswith("cal air: OK")), None)
             checks.append(("the console reported the same calibration", cons is not None,
                            cons or "no 'cal air: OK' on the console while the protocol "
@@ -3345,10 +3854,6 @@ def run_cal_air(console, port, baud, watch, settle=1.5, log=None,
                          and bool(samples) and int(samples.group(1)) == int(f[3]))
                 checks.append(("console and CALAIR, agree on the numbers", agree,
                                f"console: {cons!r} vs wire: {verdict!r}"))
-        # The refusal's row must not still be the newest verdict: `CALAIR,3` after a
-        # successful calibration would mean the record never updated.
-        checks.append(("the newest verdict replaced the earlier refusal",
-                       code == 2, f"newest answer: {verdict}"))
 
         # And the durable copy. Everything above proves the verdict reached a client
         # that was listening; only this proves the machine WROTE it down, which is
@@ -4269,6 +4774,8 @@ def main() -> int:
                                   *selftest_value_caps(),
                                   *selftest_dive_file(), *selftest_wifi_legs(),
                                   *selftest_control_margin(),
+                                  *selftest_heap(),
+                                  *selftest_cal_air(),
                                   *selftest_soak_contract(), *selftest_stream(),
                                   *selftest_stall_budget(),
                                   *selftest_matrix_window(),
@@ -4532,6 +5039,14 @@ def main() -> int:
             failures += 0 if ok else 1
         (logdir / f"accept_{stamp}_watch.log").write_text(
             "\n".join(f"[{t:7.2f}s] {l}" for t, l in watch_stamps) + "\n")
+
+        # docs/REVIEW.md §1 P12: the memory the web exports live or die by. Graded
+        # from the same beats the watch block above graded, joined to the handset's
+        # `GET HEAP` from the command matrix — one number, two transports.
+        print("\n--- memory: the block the web exports ask for (§1 P12) ---")
+        for name, ok, detail in grade_heap(watch, proto_pairs):
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f": {detail}"))
+            failures += 0 if ok else 1
     else:
         print("\n(handset checks skipped: pass --handset PORT)")
     cal_mark = len(watch)

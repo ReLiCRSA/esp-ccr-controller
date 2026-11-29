@@ -30,11 +30,14 @@ reboots" from a log that begins with one.
 
 ```
 fuser /dev/ttyUSB0 /dev/ttyACM1 # must be empty; a reader here corrupts the run
-pio test -e native            # host gate, currently 494 cases (re-measured 2026-11-29
+pio test -e native            # host gate, currently 500 cases (re-measured 2026-11-29
                                  # after §1 P15: 482 before the streaming change, which
                                  # added the chunk-walker cases to test_logfmt, the
                                  # per-chunk lock cases to test_exportlock, and the
-                                 # ruler/cut-stream cases to test_heapwatch. The number
+                                 # ruler/cut-stream cases to test_heapwatch; §1 P10's
+                                 # test/test_i2cfault adds 6 more — the attributable
+                                 # fault sentence, its cap rules, and source-pinned
+                                 # reads of the two Arduino-only call sites. The number
                                  # here had drifted to 448 once — a count copied forward
                                  # instead of re-run, the same failure §1 warns about)
 pio test -e native -e native_o2   # both levels: 988 cases. The -O2 env is the
@@ -200,7 +203,7 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # a third concurrent stream on purpose and the firmware
                                  # does not count it, so a pairing that reddens it would
                                  # punish the honest answer
-tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 11 fixtures (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; the fifth and the rest are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200)
+tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 17 fixtures (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; the last six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused)
 tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation leg, no port:
                                    # the phase table (beats per phase, the block RANGE not
                                    # one sample, the state a window ENDED IN and not only

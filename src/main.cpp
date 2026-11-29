@@ -177,7 +177,7 @@ static cal::AirCal g_airCal{cal::AirCal::Cfg{
 // The arbiter picks the source at boot by identity — dive-rated MS5837
 // preferred, bench LPS28DFW as fallback — and the choice is LOCKED until
 // the next power cycle. Nothing swaps the depth source mid-dive.
-static press::WireTransport g_pBus(Wire1, PIN_I2C1_SDA, PIN_I2C1_SCL);
+static press::WireTransport g_pBus(Wire1, PIN_I2C1_SDA, PIN_I2C1_SCL, "Wire1");
 static press::Ms5837        g_ms5837(g_pBus);
 static press::Lps28         g_lps28(g_pBus);
 static press::DepthArbiter  g_depth(g_ms5837, g_lps28);

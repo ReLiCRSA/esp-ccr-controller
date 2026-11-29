@@ -7,6 +7,9 @@ firmware prints every 5 s, logs everything raw, and watches for:
   * boot banners      -> counted as resets (yank SDA/SCL and see this move)
   * SAFE MODE / FATAL -> the fault-protection stack firing
   * stale=1 / i2cerr / rec growth -> bus health accounting per boot epoch
+  * I2C FAULT lines      -> bus faults attributed to bus+chip+failed call
+                            (docs/REVIEW.md §1 P10; the core's own unattributable
+                            line is counted separately beside it)
 
 Exit code 0 = no unexpected resets in a clean soak (no yanking), 1 otherwise.
 
@@ -21,6 +24,7 @@ Fault-injection drill during the soak (do physically, note the time):
 A reset during (1)-(3) is the failure the design promises never to have.
 """
 import argparse
+import copy
 import json
 import re
 import sys
@@ -58,6 +62,28 @@ HB_RE = re.compile(
 )
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
+
+# docs/REVIEW.md §1 P10: the attributable sentence the two transports print for
+# every failed transaction (formatter pinned by test/test_i2cfault:
+# src/sensors/i2c_fault.h), and the Arduino core's own UNattributable line that
+# appears beside some of them. Both are counted, separately on purpose: a core
+# line with no attributable sentence means a Wire user OUTSIDE the two
+# transports, and that distinction is the whole finding. This is the count the
+# 24 h bench half of §1 P10 asks for; the raw log carries the timestamps.
+I2C_FAULT_RE = re.compile(
+    r"^I2C FAULT bus=(\S+) sda=(\d+) scl=(\d+) addr=(0x[0-9A-F]{2}) "
+    r"op=(\S+) len=(\d+)$")
+CORE_I2C_RE = re.compile(r"requestFrom\(\): i2cWriteReadNonStop returned Error")
+
+
+def apply_i2c_fault(m, stats) -> str:
+    """Fold one attributable fault line into the counts; returns its key.
+    Split out of the read loop like apply_hb, so the counting is gradeable by
+    --selftest without a port or a board."""
+    key = f"{m.group(1)}/{m.group(5)}/{m.group(4)}"
+    stats["i2c_fault_lines"] += 1
+    stats["i2c_faults"][key] = stats["i2c_faults"].get(key, 0) + 1
+    return key
 
 
 def apply_hb(m, stats) -> dict:
@@ -170,6 +196,7 @@ def selftest() -> int:
         "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
         "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
         "last_stats": None, "max_i2cerr": 0, "max_rec": 0,
+        "i2c_fault_lines": 0, "i2c_faults": {}, "core_i2c_lines": 0,
     }
     hb = ("HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=3 "
           "rec=1 vbat=3.64 stale=0 batlow=0 vote=1.320 sp=1.30 al=0x0000 "
@@ -177,7 +204,7 @@ def selftest() -> int:
           "logskip=0 surfskip=0 contskip=0 cfggen=4/4 vrail={v} railstate={r}")
     shapes = [("3", "rail_unseen_lines"), ("0", None), ("1", "rail_low_lines"),
               ("2", "rail_high_lines")]
-    stats = dict(base_stats)
+    stats = copy.deepcopy(base_stats)
     fails = []
     fixtures = 0
     for rstate, key in shapes:
@@ -210,7 +237,7 @@ def selftest() -> int:
     # refused exports (6 of 62 dive CSVs; then /surface.csv twice) and the soak
     # capture beside them said nothing about memory. A soak that cannot see
     # heapbig= cannot say which floods COULD NOT have served an export.
-    stats = dict(base_stats)
+    stats = copy.deepcopy(base_stats)
     full = hb.format(v="11.90", r="3") + " heap=181234 heapmin=96000 heapbig=70000 expref=0"
     stats["hb_lines"] += 1
     fixtures += 1
@@ -300,6 +327,45 @@ def selftest() -> int:
         fails.append(f"pre-P12 line did not clear/counter the heap keys: {last}")
     if stats["heap_min_block"] != 41000:
         fails.append(f"a pre-P12 line reset the soak's block minimum: {stats}")
+
+    # ---- the §1 P10 attributable fault lines --------------------------------
+    # The lines below are the REAL witness of 2026-11-29 20:11:17-19
+    # (logs/soak_20261129_201110.log): three MS5837-slot probes at boot and the
+    # 0x5C identity-probe sentence printed right after the core's own
+    # `Wire.cpp:499` line, one beat before `depth: LPS28DFW @0x5D ready`.
+    # The counters must key them apart, and near-misses — a lowercase address,
+    # a stripped field, an HB line — must NOT count as attributable faults.
+    stats = copy.deepcopy(base_stats)
+    witnessed = [
+        "I2C FAULT bus=Wire1 sda=19 scl=18 addr=0x76 op=endTransmission len=1",
+        "I2C FAULT bus=Wire1 sda=19 scl=18 addr=0x5C op=requestFrom len=1",
+    ]
+    for line, want in ((witnessed[0], 3), (witnessed[1], 1)):
+        m = I2C_FAULT_RE.match(line)
+        if not m:
+            fails.append(f"a witnessed fault line did not match: {line}")
+            continue
+        fixtures += 1
+        for _ in range(want):
+            apply_i2c_fault(m, stats)
+    if stats["i2c_fault_lines"] != 4:
+        fails.append(f"attributable fault lines miscounted: {stats}")
+    if (stats["i2c_faults"].get("Wire1/endTransmission/0x76") != 3
+            or stats["i2c_faults"].get("Wire1/requestFrom/0x5C") != 1):
+        fails.append(f"fault keys not kept apart: {stats['i2c_faults']}")
+    # The core's own line counts SEPARATELY — pairing the two counts is the
+    # diagnosis (a core complaint with no attributable sentence = a Wire user
+    # outside the two transports). And near-misses must not match.
+    fixtures += 1
+    if not CORE_I2C_RE.search("[  2519][E][Wire.cpp:499] requestFrom(): "
+                              "i2cWriteReadNonStop returned Error -1"):
+        fails.append("the core's own line does not match CORE_I2C_RE")
+    for near in ("I2C FAULT bus=Wire1 sda=19 scl=18 addr=0x5c op=requestFrom len=1",
+                 "I2C FAULT bus=Wire1 addr=0x5C op=requestFrom len=1",
+                 hb.format(v="11.90", r="3")):
+        fixtures += 1
+        if I2C_FAULT_RE.match(near):
+            fails.append(f"near-miss counted as an attributable fault: {near[:48]}")
 
     for f in fails:
         print(f"[soak selftest] FAIL: {f}")
@@ -407,6 +473,14 @@ def main() -> int:
         "last_stats": None,
         "max_i2cerr": 0,   # max per-epoch counters seen
         "max_rec": 0,
+        # docs/REVIEW.md §1 P10: bus faults named by bus+chip+call (the
+        # transports' attributable sentence) and the core's unattributable
+        # line counted separately. Not part of the exit-code gate: boot-time
+        # identity probes fault by design, so counting is observation, not
+        # a verdict — the same stance as the heap counters.
+        "i2c_fault_lines": 0,
+        "i2c_faults": {},      # "bus/op/addr" -> count
+        "core_i2c_lines": 0,   # the core's own requestFrom error line
     }
 
     ser = serial.Serial(args.port, args.baud, timeout=1.0)
@@ -438,6 +512,16 @@ def main() -> int:
                     elif "FATAL" in line or "PRIOR FAULT" in line:
                         stats["fatal"] += 1
                         print(f"[soak] {time.strftime('%X')} ** {line} **")
+
+                    mf = I2C_FAULT_RE.match(line)
+                    if mf:
+                        key = apply_i2c_fault(mf, stats)
+                        if stats["i2c_fault_lines"] == 1:
+                            print(f"[soak] {time.strftime('%X')} i2c bus fault "
+                                  f"attributed: {key} (§1 P10 — later ones count "
+                                  "quietly; the raw log carries every timestamp)")
+                    elif CORE_I2C_RE.search(line):
+                        stats["core_i2c_lines"] += 1
 
                     m = HB_RE.match(line)
                     if m:
@@ -479,12 +563,21 @@ def main() -> int:
 
     stats["finished"] = datetime.now().isoformat()
     stats["heap_note"] = heap_summary_line(stats)
+    if stats["i2c_fault_lines"] or stats["core_i2c_lines"]:
+        keys = ", ".join(f"{k} x{v}"
+                         for k, v in sorted(stats["i2c_faults"].items()))
+        stats["i2c_note"] = (
+            f"i2c faults (§1 P10): {stats['i2c_fault_lines']} attributable — "
+            f"{keys}; the core's own unattributable line appeared "
+            f"{stats['core_i2c_lines']} time(s)")
     sum_path.write_text(json.dumps(stats, indent=2))
     print(f"[soak] done. boots={stats['boots']} safe={stats['safe_boots']} "
           f"fatal={stats['fatal']} gaps={stats['gap_events']} "
           f"rail(low/high/unseen)={stats['rail_low_lines']}/"
           f"{stats['rail_high_lines']}/{stats['rail_unseen_lines']} -> {sum_path}")
     print(f"[soak] {stats['heap_note']}")
+    if "i2c_note" in stats:
+        print(f"[soak] {stats['i2c_note']}")
     # The clean gate stays boots-and-gaps on purpose. A refused export needs a
     # client to ask for one, and a 24 h soak usually has no browser attached:
     # failing the soak's exit code on a refusal would be a gate about whether

@@ -4,9 +4,20 @@
 #include <Wire.h>
 #include <algorithm>
 #include "sensors/ads1115_bus.h"
+#include "sensors/i2c_fault.h"
 #include "sensors/i2c_recovery.h"
 #include "config/pins.h"
 #include "config/defaults.h"
+
+// The attributable half of every bus fault on the cell bus (§1 P10): the
+// Arduino core's own error line names no bus and no address, so this sentence
+// prints beside it naming Wire, this bus's pins, and the ADS1115 address.
+static void reportBusFault(const char* op, uint8_t len) {
+    char line[i2cfault::kLineCap];
+    if (i2cfault::formatLine(line, sizeof line, "Wire", PIN_I2C_SDA, PIN_I2C_SCL,
+                             Ads1115Bus::ADDR, op, len))
+        Serial.println(line);
+}
 
 // CONFIG register layout written on each MUX switch:
 //   OS=1 (dummy in continuous) | MUX=AINx/GND | PGA=101 (x16) | MODE=0 cont.
@@ -37,6 +48,7 @@ bool Ads1115Bus::writeReg(uint8_t reg, uint16_t value) {
     Wire.write(static_cast<uint8_t>(value & 0xFF));
     const uint8_t err = Wire.endTransmission(true);
     if (err != 0) {
+        reportBusFault("endTransmission", 3);
         _stats.i2cErrors++;
         _stats.consecutiveFails++;
         return false;
@@ -50,11 +62,13 @@ bool Ads1115Bus::readReg(uint8_t reg, uint16_t& value) {
     Wire.beginTransmission(ADDR);
     Wire.write(reg);
     if (Wire.endTransmission(false) != 0) {
+        reportBusFault("endTransmission", 1);
         _stats.i2cErrors++;
         _stats.consecutiveFails++;
         return false;
     }
     if (Wire.requestFrom(static_cast<int>(ADDR), 2) != 2) {
+        reportBusFault("requestFrom", 2);
         _stats.i2cErrors++;
         _stats.consecutiveFails++;
         return false;

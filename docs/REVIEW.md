@@ -891,7 +891,7 @@ the observation that it is now *visible* is a new item: **§1 P13**.
 
 ---
 
-### P13 — a flooded board's biggest free block sits under the export block while 160 KB is free, and whether it comes back is not predictable
+### P13 — a flooded board's biggest free block sits under the export block while 160 KB is free, and whether it comes back is not predictable — **closed, 2026-11-29**
 
 Sighted by the telemetry §1 P12 put on the wire, on 2026-11-29, across four boots and
 three tools' logs of one afternoon. The quantity that matters is the **biggest
@@ -1041,6 +1041,22 @@ window in which the web route's did. **Taken 2026-11-29: stream** — that is §
 below, and the wrapper named in this paragraph is gone together with the buffered
 path it wrapped; the sentence above records what existed when P13 was filed.
 
+**Closed 2026-11-29, on two legs.** First, the §1 P16 PC-Wi-Fi fault was checked for
+contamination and does not touch this finding's evidence: every claim in the table and
+the nine legs rests on the **console wire** — the board's own `heapbig=` samples — and
+each leg's flood-reached-the-board gate passed on board-side counters (rising heap
+cost, refusal deltas matching), never on the client's errno; the legs' *client-side*
+answer tallies are floors (§1 P16), and none of this section's claims depends on them.
+Second, the consequence that made the number worth chasing is closed by §1 P15: no
+export pays for the ruler any more, so "the block dips under it and returns
+unpredictably" is no longer a question anyone has to act on. The attribution — which
+owner holds those bytes — and the squeeze `--expect-depth` battery were the deeper
+study the section itself called curiosity-grade once the allocation was gone; they
+stay described here as legs the tool *can* run, not work queued. What remains true
+from P13 forever: a board's biggest contiguous block under load is not its free heap,
+and the six-row four-boot table plus the AP-down witness on `b` are the measurement of
+that. What is closed: the expectation that the firmware must do anything about it.
+
 ---
 
 ### P15 — the web's two CSV downloads stop asking for one contiguous 64 KiB block: they stream — **closed, 2026-11-29**
@@ -1147,7 +1163,7 @@ firmware at this section's own commit, flashed with the explicit-port gate):
 
 ---
 
-### P14 — under a storm shape the board's access point stops answering this PC, and nothing on the board says so
+### P14 — under a storm shape the board's access point stops answering this PC, and nothing on the board says so — **closed as this PC's hardware fault, 2026-11-29 (§1 P16)**
 
 Raised by the §1 P13 legs, not by the firmware review, and it is a bench item: it caps
 which shapes this bench can put on the board, and one P13 leg was already lost to it.
@@ -1192,7 +1208,7 @@ says otherwise; what is re-attributed is *which* side failed.
 
 ---
 
-### P16 — the bench PC's own Wi-Fi driver crashes every 10–45 s, and the dashboard's "board down" is that, not the board — **closed as a bench fault, 2026-11-29**
+### P16 — the bench PC's own Wi-Fi driver crashes every 10–45 s, and the dashboard's "board down" is that, not the board — **closed as this PC's hardware fault, 2026-11-29**
 
 Found watching the flap itself, and it started as a question about the page: the web
 dashboard periodically shows **NO DATA — the radio is off in a dive, or the link is
@@ -1244,14 +1260,15 @@ line — the legs' epoch windows have not been cross-checked against the journal
 line-by-line. What IS claimed is that during 2026-11-29 this PC's Wi-Fi was down ~10 s at
 a time every tens of seconds, with kernel evidence, while the board's beats never blinked.
 
-**Next step (a bench decision, not taken yet).** Repair the PC before any further heavy
-shape is believed: the loaded 9260 firmware (46) is the newest installed; the known
-workaround directions are the TX-aggregation quirk (`iwlwifi.11n_disable=8`) and trying
-the older installed firmware (34/38 are on disk). Then rerun one P13-shape leg: if the
-client tally moves with the repair, P14 can be re-closed as hardware retired rather than
-a bench limit, and every P13 client-side number gets a graded floor. Until then BENCH.md
-says plainly: heavy web shapes from this PC load nothing for seconds at a time, and a
-flap or a refused connect in a flood log is this card's signature.
+**Next step (a bench-hardware decision, not taken yet).** This is the PC's own hardware
+at fault — the Intel 9260 card and its firmware — not the bench tooling and not the
+controller, and the controller is exonerated by its own beats through every crash. Repair
+or replace the card before any further heavy client-side shape is believed: the loaded
+9260 firmware (46) is the newest installed; the known workaround directions are the
+TX-aggregation quirk (`iwlwifi.11n_disable=8`) and trying the older installed firmware
+(34/38 are on disk). A rerun of one P13-shape leg after the repair is optional — it is
+only needed if a *client-side* heavy-shape number is ever wanted again; P13 and P14 are
+closed on the console-wire evidence, which never depended on this card.
 ---
 
 ## 2. The finding index
@@ -1297,10 +1314,11 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the acceptance matrix's reply window was a per-row custom, and a third multi-line answer walked into it | `GET *` had the amputation in 2026-11-26 — first-match stops at the first line of a 36-line reply, and the tail then answers the NEXT command — `GET SCHEMA` got its marker today, and `GET HIST` (one `HIST,` line per cell, `src/control/cellhist.h:62`, all of it a single `write()`) did not. Two of three rows patched by hand with the rule kept in a comment: the third one was still waiting | **closed** (2026-11-28) | the rule lives in one reader (`ReplyWindow`) and a row declares `family:<regex>`. The window drains the family, steps over the controller's volunteered `T,`/`D,`/`E,`/`HB ` lines, and pushes back the first line belonging to neither — pushback is what makes draining safe instead of merely thorough. The old `collect` marker, which drained to silence and could not push back, is retired. Nine host cases grade **two consecutive windows** (what the first consumed, what the second found), including the defect reproduced on purpose: with no family, two `HIST,` lines answer `GET VBAT_MIN`. Five mutations, five reddened — drop a family marker, drop the pushback, end the drain at interleaved telemetry, remove the family boundary, restore `GET *`'s old shape. A sixth mutation attempt reported zero failures and meant nothing: it was a syntax error, so the suite never ran; re-run as a valid row it reddened. `--selftest` is 179 cases, the extra three being the replay guard below. **The rule then failed its first live drive (2026-11-28, over the S3 bridge): the drain's only exit was a silent line, and a bench is never silent** — the first family row (`GET *`) was still inside its drain **801 s** into a matrix-only run (`logs/stall_repro_run2_stdout.log`, last console line `[801.32s]`, its handset phase log never written), and two earlier full batteries (started 17:13:53 and 17:56:54) were killed with the console log frozen at its 2260 B boot flush and no phase log at all. Proven from outside first — `ptrace` tools were unavailable, so the witness is `/proc/<pid>/io` deltas: ~170 B/s read (the volunteered stream), no writes to the handset port — then read back from the code, one unbounded loop. Host fixtures could not have caught it: they run out and answer `""`, which is the exact silence a bench withholds. The drain is now bounded twice — the window's deadline, and at most 10 consecutive stepped-over lines (a family is ONE `write()`; at 2 Hz telemetry, ten volunteered lines means it is over) — and the tenth case drives a 4000-line never-quiet flood, its bound asserted as a literal so widening the constant cannot mutate the test green. Three more mutations, three named reddens: limit→10⁹, restore-the-unbounded-loop, remove-step-over. | new |
 | one web connection carried the whole transport-comparison phase | a reply produced after its window closed was read by the **next** command on that connection, self-consistently: 13 of 15 pairs red on good firmware (§1 P11) | **closed 2026-11-29** | one window per command, three-state pair grading keyed on the answer boundary, one retry, and a coverage check that names the pairs nobody compared; 90 `--selftest` cases, 16 named mutations | §1 P11 |
 | the board's heap was invisible to everything except a 503 count | `503 "no memory for export"` was the only heap telemetry this bench could see, and it arrived after the allocation had already failed; the web layer kept a minimum (`minFreeHeap()`) that **nothing in the tree called** | **closed 2026-11-29** | one owner (`comms/heapwatch`) for four counters: the `HB` beat's appended `heap=/heapmin=/heapbig=/expref=`, `GET HEAP` on both transports, and a refusal counter sampled at the refusal. Both export routes malloc the header's own `kExportBlock`, and the tools read that constant out of the header. Witnessed as arithmetic on metal (`logs/p12_storm_8c_d_stdout_20261129.log`): block 38 900 against the 65 536 asked, **19 refusals counted and the same 19 seen by clients** | §1 P12 |
-| a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **open (the mechanism), §1 P13** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg | §1 P13 |
+| a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **closed, 2026-11-29** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg. Closed on two legs: the evidence is console-wire (immune to the §1 P16 PC fault, flood-reached gates passed board-side), and §1 P15 removed the allocation that made the dip actionable; attribution and the squeeze battery stay described, not queued | §1 P13 |
+| under a storm shape the board's AP appeared to stop answering this PC (368/392 `EHOSTUNREACH` on legs b/c) while its `WIFI,` line kept claiming an associated station | the PC's own Wi-Fi (Intel 9260 `iwlwifi`) crashed 209× on 2026-11-29 — `Queue … stuck for 10000 ms` + `Microcode SW error` restarts: association and ICMP survive, TCP blacks out ~10 s at a time | **closed as this PC's hardware fault, 2026-11-29 — not the bench tooling, not the controller** | §1 P16 names it with kernel evidence; P13 legs' client tallies re-labelled as floors (firmware counters unaffected); repair or replace the card, then one rerun if any client-side heavy-shape number is ever needed again | §1 P14, §1 P16 |
 | the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
 | the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (witnessed on metal the same day) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
-| the dashboard flaps "board down" → green under no load, and heavy flood legs lose connects — and 209 kernel `iwlwifi Microcode SW error` / `Queue … stuck for 10000 ms` crashes on this bench PC on 2026-11-29 explain both | the page's socket survives and only its 3 s silence rule trips; the board's beats never blink; TCP to the board blacks out ~10 s at a time while ICMP answers at 7–13 ms, at −28 dBm; the same cadence as P14's EHOSTUNREACH | **closed as a bench fault, 2026-11-29** (PC repair + one rerun to retire P14 too) | BENCH.md names the card's signature; P13/P15 client-side tallies re-labelled as floors; firmware counters unaffected | §1 P16 |
+| the dashboard flaps "board down" → green under no load, and heavy flood legs lose connects — and 209 kernel `iwlwifi Microcode SW error` / `Queue … stuck for 10000 ms` crashes on this bench PC on 2026-11-29 explain both | the page's socket survives and only its 3 s silence rule trips; the board's beats never blink; TCP to the board blacks out ~10 s at a time while ICMP answers at 7–13 ms, at −28 dBm; the same cadence as P14's EHOSTUNREACH | **closed as this PC's hardware fault, 2026-11-29** — neither the bench tooling nor the controller | BENCH.md names the card's signature; P13/P15 client-side tallies re-labelled as floors; firmware counters unaffected; P14 closed on this | §1 P16 |
 | `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28) | an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
 
 

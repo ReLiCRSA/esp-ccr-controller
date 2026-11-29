@@ -169,10 +169,18 @@ static const int PIN_LINK_LED = 21;  // steady = link up
 // pads are only the LP GPIOs 4/5, and this board sold those two to the TF
 // card. The link on 10/11 therefore rides UART1 there, while the classic and
 // S3 builds keep the Serial2 the bench notes and BENCH.md are written around.
+// A reference to the right object, not a #define pair: the .ino conversion
+// pass line-scans every branch with the target macros undefined, and a pair
+// of #defines made it warn `HS_UART redefined` at every build (2026-11-29) —
+// misleading noise in an otherwise warning-free gate. The reference is
+// guarded the same way and warns nowhere. Which one compiled is verifiable
+// on the artifact: `nm -C .pio/build/<env>/src/example_esp32_handset.ino.cpp.o`
+// shows exactly one Serial symbol — Serial1 for the c6 build, Serial2 for the
+// other two (pinned on metal 2026-11-29).
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
-#define HS_UART Serial1
+static HardwareSerial& hsUart = Serial1;
 #else
-#define HS_UART Serial2
+static HardwareSerial& hsUart = Serial2;
 #endif
 
 // ---- link -------------------------------------------------------------------
@@ -200,10 +208,18 @@ struct View {
     bool haveDs = false;
     hs::WifiState wifi{};          // is the AP up, and who holds it down (WIFI,)
     bool haveWifi = false;
+    // The screen's reply band (design/handset-screen §4): the controller's last
+    // answer, kept verbatim and stamped, separable from anything the handset
+    // made up — and the moment any byte last arrived, so link loss can say how
+    // many seconds of silence that is rather than just "down".
+    char reply[72] = "";
+    uint8_t replyKind = 0;         // 0 none, 1 OK, 2 ERR (refusal), 3 ERR (unknown key)
+    uint32_t replyMs = 0;
+    uint32_t lastByteMs = 0;
 } view;
 
 // A callback writer: hs::Link calls this for every command it sends.
-static void putLine(const char* line, void*) { HS_UART.println(line); }
+static void putLine(const char* line, void*) { hsUart.println(line); }
 
 // ---- callbacks (ctx = &view, so no globals are required) --------------------
 static void onT(const hs::Telemetry& t, void* ctx) {
@@ -224,11 +240,22 @@ static void onOk(const char* note, void* ctx) {
     View& v = *static_cast<View*>(ctx);
     if (note) snprintf(v.lastNote, sizeof(v.lastNote), "%s", note);
     else snprintf(v.lastNote, sizeof(v.lastNote), "ok");
+    snprintf(v.reply, sizeof(v.reply), "OK %s", note ? note : "");
+    v.replyKind = 1;
+    v.replyMs = millis();
 }
 static void onErr(const char* why, void* ctx) {
     // Refusals are shown, never hidden: "predive required" and "dive locked"
     // are the safety model talking.
-    snprintf(static_cast<View*>(ctx)->lastErr, 48, "%s", why);
+    View& v = *static_cast<View*>(ctx);
+    snprintf(v.lastErr, sizeof(v.lastErr), "%s", why);
+    snprintf(v.reply, sizeof(v.reply), "ERR %s", why);
+    // Design rule (§2): `unknown key` / `not implemented` are not a refusal of
+    // something the diver could do — the controller just has no word for it.
+    // Those get `held`, not red; everything else that says no to a real
+    // affordance is red.
+    v.replyKind = (strstr(why, "unknown key") || strstr(why, "not implemented")) ? 3 : 2;
+    v.replyMs = millis();
 }
 static void onSchema(const hs::SchemaEntry&, void* ctx) {
     static_cast<View*>(ctx)->schemaKeys++;
@@ -322,11 +349,12 @@ static void linkSelfTest() {
     uint32_t got = 0;
     const uint32_t stop = millis() + 1500;
     while (millis() < stop) {
-        while (HS_UART.available() > 0) {
-            const int c = HS_UART.read();
+        while (hsUart.available() > 0) {
+            const int c = hsUart.read();
             if (c < 0) break;
             ++got;
             ++linkRxBytes;
+            view.lastByteMs = millis();
             hsLink.feedByte(c);          // the link state machine must still see it
             if (c == '\n' || c == '\r') {
                 if (n) { line[n] = '\0'; Serial.printf("   << %s\n", line); n = 0; }
@@ -371,7 +399,7 @@ static void linkSelfTest() {
 static void linkPinProbe() {
     Serial.printf("link pin probe: detaching the UART for ~90 ms, then re-opening it "
                   "on rx%d tx%d\n", H_RX_PIN, H_TX_PIN);
-    HS_UART.end();
+    hsUart.end();
     const int pins[2] = { H_RX_PIN, H_TX_PIN };
     const char* names[2] = { "rx", "tx" };
     for (int i = 0; i < 2; ++i) {
@@ -388,7 +416,7 @@ static void linkPinProbe() {
         else if (hiUp < totDn / 4) Serial.println("held LOW (shorted to GND?)");
         else Serial.println("indeterminate: watch it change, or check ground");
     }
-    HS_UART.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
+    hsUart.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
     Serial.println("   UART re-opened. A link that was up may drop for a moment: the "
                    "probe had to let go of the pins to read them.");
 }
@@ -451,7 +479,7 @@ static void pinSweep() {
 #endif
     Serial.printf("pin sweep: UART detached, %d pins, ~1.2 s. Looking for anything an "
                   "external wire drives.\n", int(sizeof(cand) / sizeof(cand[0])));
-    HS_UART.end();
+    hsUart.end();
     int driven = 0;
     for (int p : cand) {
         int hiUp = 0, hiDn = 0, totUp = 0, totDn = 0;
@@ -485,7 +513,7 @@ static void pinSweep() {
             Serial.println("        ^ that is the controller's TX arriving in the link RX "
                            "hole. Correct: that wire is where it belongs.");
     }
-    HS_UART.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
+    hsUart.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
     restoreOwnPins();
     Serial.printf("sweep done: %d pin(s) driven from outside. Re-opened the link on "
                   "rx%d tx%d.\n", driven, H_RX_PIN, H_TX_PIN);
@@ -608,142 +636,14 @@ static void runBuzzer(uint32_t now) {
 }
 
 // ---- display (handset_c6 only, built with -DHS_HAS_DISPLAY=1) ----------------
-// The 1.47" panel is an ST7789 showing a 172x320 window of a 240-column
-// driver: the two 34-column offsets below are that panel's own geometry —
-// Arduino_GFX's published recipe for 1.47" modules — not a knob this file
-// tunes. The pins are Waveshare's interface table, one block above.
-//
-// Rotation 1 puts it landscape, 320x172: the shape a handset lies flat in.
-// At the 8x16 font that is 40 columns x 10 rows. The console readout is one
-// long line and wider than 40 on purpose; the screen instead takes the
-// diver-facing facts in priority order, one row each, and leaves the rest to
-// the console. It draws from `view` and nothing else, so it cannot disagree
-// with the console about what the link said.
 #if defined(HS_HAS_DISPLAY) && HS_HAS_DISPLAY
-static Arduino_ESP32SPI lcdBus(LCD_DC, LCD_CS, LCD_SCLK, LCD_MOSI, GFX_NOT_DEFINED);
-static Arduino_ST7789 lcd(&lcdBus, LCD_RST, 0 /*rotation*/, true /*IPS*/,
-                          172 /*width*/, 320 /*height*/,
-                          34 /*col offset 1*/, 0, 34 /*col offset 2*/, 0);
-static bool displayUp = false;
-
-static void lcdInit() {
-    if (!lcd.begin(40000000)) return;   // no init ack: dead panel or wrong pins
-    lcd.setRotation(1);
-    lcd.fillScreen(RGB565_BLACK);
-    displayUp = true;
-    pinMode(LCD_BL, OUTPUT);
-    analogWrite(LCD_BL, 220);           // the panel does not need full backlight
-}
-
-// Write a row and blank its tail, so a shorter line cannot leave last frame's
-// letters behind it.
-static void lcdRow(int row, const char* s, uint16_t color = RGB565_WHITE) {
-    char line[41];
-    snprintf(line, sizeof(line), "%-40.40s", s);
-    lcd.setTextColor(color);
-    lcd.setCursor(0, row * 16);
-    lcd.print(line);
-}
-
-static void drawLcd() {
-    if (!displayUp) return;
-    const hs::Telemetry& t = view.t;
-    const hs::Deco& d = view.d;
-    char s[64];
-
-    snprintf(s, sizeof(s), "ESP-CCR HS (%s)", HS_BOARD);
-    lcdRow(0, s);
-    lcdRow(1, view.linkUp ? "LINK UP" : "LINK DOWN",
-           view.linkUp ? RGB565_GREEN : RGB565_RED);
-
-    snprintf(s, sizeof(s), "%6.2f m  %s", t.depthM,
-             t.mode == 1 ? "AUTO" : t.mode == 2 ? "MANUAL" : t.mode == 3 ? "SAFE!" : "standby");
-    lcdRow(2, s);
-    snprintf(s, sizeof(s), "ppO2 %6.3f  sp %5.3f  batt %5.2fV",
-             t.votedBar, t.setpointBar, t.battV);
-    lcdRow(3, s);
-    snprintf(s, sizeof(s), "cells %5.3f/%5.3f/%5.3f", t.cells[0], t.cells[1], t.cells[2]);
-    lcdRow(4, s);
-
-    if (view.haveD) {
-        char ndl[12];
-        if (d.ndlMin < 0) snprintf(ndl, sizeof(ndl), "---");           // no valid vote
-        else if (d.ndlMin >= 480) snprintf(ndl, sizeof(ndl), "inf");
-        else snprintf(ndl, sizeof(ndl), "%dmin", d.ndlMin);
-        snprintf(s, sizeof(s), "NDL %-5s ceil %4.1fm CNS %3.0f%%", ndl, d.ceilingM, d.cnsPct);
-        lcdRow(5, s);
-        if (d.stopCount) {
-            char stops[41] = "";
-            size_t used = 0;
-            for (int i = 0; i < d.stopCount && used < sizeof(stops) - 9; ++i)
-                used += static_cast<size_t>(
-                    snprintf(stops + used, sizeof(stops) - used, "%s%.0f@%.1fm",
-                             used ? " " : "", d.stops[i].minutes, d.stops[i].depthM));
-            lcdRow(6, stops, RGB565_YELLOW);
-        } else {
-            lcdRow(6, "");
-        }
-    } else {
-        lcdRow(5, "no deco data yet");
-        lcdRow(6, "");
-    }
-
-    if (t.flags) {
-        static const char* flagNames[7] = { "LOW-O2", "HIGH-O2", "DRIFT", "MAJOR",
-                                            "BATT", "CLAMP", "PROOF-FAIL" };
-        char fl[41] = "FLAGS";
-        size_t n = 5;
-        for (int b = 0; b < 7 && n < sizeof(fl) - 12; ++b)
-            if (t.flags & (1u << b))
-                n += static_cast<size_t>(
-                    snprintf(fl + n, sizeof(fl) - n, "%s%s", n > 5 ? " " : "", flagNames[b]));
-        // Red for the two the diver must act on now; yellow for the rest.
-        lcdRow(7, fl, (t.flags & ((1u << 0) | (1u << 3))) ? RGB565_RED : RGB565_YELLOW);
-    } else {
-        lcdRow(7, "");
-    }
-
-    // The two facts a diver cannot infer from any reading: an undated dive, and
-    // cells that read nominal because nobody ever calibrated them.
-    {
-        const char* clkTxt = !view.haveClock ? "clock ?" : view.clk.epoch ? "clock ok" : "** NO CLOCK **";
-        const char* calTxt = !view.haveCal ? "cal ?"
-                             : view.cal.code == hs::CalAir::OK ? "cal ok"
-                             : view.cal.code == hs::CalAir::RUNNING ? "cal sampling"
-                             : "** NOT CALIBRATED **";
-        snprintf(s, sizeof(s), "%s  %s", clkTxt, calTxt);
-        const bool bad = (!view.haveClock || !view.clk.epoch) ||
-                         (view.haveCal && view.cal.code != hs::CalAir::OK &&
-                          view.cal.code != hs::CalAir::RUNNING);
-        lcdRow(8, s, bad ? RGB565_RED : RGB565_WHITE);
-    }
-
-    // Bottom row, most urgent first: a refusal, then a depth number nobody is
-    // measuring, then a radio being held down, then the plain note.
-    if (view.lastErr[0]) {
-        snprintf(s, sizeof(s), "ERR %s", view.lastErr);
-        lcdRow(9, s, RGB565_RED);
-    } else {
-        bool shown = false;
-        char txt[96];
-        if (view.haveDs && !view.ds.used && hs::depthSourceText(view.ds, txt, sizeof(txt))) {
-            snprintf(s, sizeof(s), "%s", txt);
-            lcdRow(9, s, RGB565_RED);
-            shown = true;
-        } else if (view.haveWifi && !view.wifi.on && hs::wifiStateText(view.wifi, txt, sizeof(txt))) {
-            snprintf(s, sizeof(s), "%s", txt);
-            lcdRow(9, s, RGB565_YELLOW);
-            shown = true;
-        }
-        if (!shown) {
-            if (view.lastNote[0]) snprintf(s, sizeof(s), "%s", view.lastNote);
-            else snprintf(s, sizeof(s), "%lu ev  depth src %s",
-                          static_cast<unsigned long>(view.events),
-                          view.haveDs ? (view.ds.used ? "live" : "off") : "?");
-            lcdRow(9, s);
-        }
-    }
-}
+// The screen IS design/handset-screen/ — band grid, token colours and the
+// honesty rules, drawn for this panel at 320x172. It lives in its own
+// header: the Arduino prototype injector scans the .ino for function
+// signatures without honouring #if guards, so guarded display functions
+// would get prototypes in the classic/S3 builds where they are never
+// defined, and -Wall rightly complains (seen 2026-11-29).
+#include "handset_hud.h"
 #endif
 
 // ---- drawing ----------------------------------------------------------------
@@ -824,7 +724,7 @@ static void draw() {
 // ---- Arduino ----------------------------------------------------------------
 void setup() {
     Serial.begin(115200);                 // handset's own console/readout
-    HS_UART.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
+    hsUart.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
 
     for (Button& b : buttons) pinMode(b.pin, INPUT_PULLUP);
     pinMode(PIN_BUZZER, OUTPUT);
@@ -880,10 +780,11 @@ void setup() {
 void loop() {
     const uint32_t now = millis();
 
-    while (HS_UART.available() > 0) {
-        const int c = HS_UART.read();
+    while (hsUart.available() > 0) {
+        const int c = hsUart.read();
         if (c < 0) break;
         ++linkRxBytes;
+        view.lastByteMs = now;      // the screen's "NO LINE n s" counts silence
         hsLink.feedByte(c);
     }
     hsLink.tick(now);                       // link-health watchdog

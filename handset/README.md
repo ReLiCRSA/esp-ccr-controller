@@ -410,8 +410,24 @@ C6 rules the other two do not have, each from the datasheet or from the metal:
   is fine and driving anything on them **during** reset is not.
 * The `handset_c6` env also builds the on-board 1.47" ST7789 (`-DHS_HAS_DISPLAY=1`,
   Arduino_GFX, the library's own 172×320 recipe with 34-column offsets). Verified
-  on the metal 2026-11-29: `display: ST7789 172x320 up` at boot, and the panel
-  shows the same `view` the console line prints.
+  on the metal 2026-11-29: `display: ST7789 172x320 up` at boot. The screen is
+  `design/handset-screen/` on the panel — `handset_hud.h` draws the §4 band grid
+  (status / condition / heroes / deco / stops / reply) with the §2 token colours
+  and the honesty rules that need no buttons: `--.--` not `0.00` before the first
+  `T,`, `--` for NDL -1, `>480` never `480min`, heroes to `held` grey-blue on
+  FLAGS bit 3 or `DS,used=0` (with the age), `NO CLOCK` never a 1970 date, SAFE's
+  `NO DECO PICTURE · CONTROL OFF`, filled red band (not a blink) for critical and
+  for link loss — which counts the seconds: `HANDSET · NO LINE 4 s` — and the
+  reply band keeps the `CTRL ·` answer verbatim, separable from `HANDSET ·`
+  sentences. Two honest deviations, both in the header's comment: the face is an
+  8x16 bitmap at integer scale (the 44 px hero draws at scale 3, and every string
+  is capped to the §9 widths), and only the HUD home panel draws — the sheet's
+  other 33 states need the UP/DOWN/ENTER buttons, which are pinned (0/1/2/3, 16)
+  but not wired. One trap for anyone who moves this code: the Arduino prototype
+  injector scans the .ino for function signatures **without honouring #if
+  guards**, so guarded display functions inline in the .ino get prototypes in the
+  classic/S3 builds where they are never defined — -Wunused-function. It lives in
+  a header for exactly that reason.
 
 Left free on the S3 on purpose: 8/9 are the core's I2C defaults, which is where a
 display goes, and 10/11/12 are the rest of its default SPI bus. Note that GPIO13

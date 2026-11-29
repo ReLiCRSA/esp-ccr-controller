@@ -512,10 +512,18 @@ These need hands and parts, not code. They are listed here so they cannot be los
   firmware: first the controller's TX was in the buzzer hole (16), then the data pair was
   straight through instead of crossed. `handset/README.md` carries that with the readings.
   Still un-witnessed on metal, which is what keeps this item open: the **buttons, buzzer
-  and link LED — nothing is attached to 4/5/6/7/15, to 16 or to 21 yet** — and, on the
-  screen, the design sheet's UI (the 2026-11-29 leg below: a screen now exists and shows
-  the same `view` the console prints, but not `design/handset-screen/`'s layout). With no
-  buttons on the board, the C2 refusal matrix
+  and link LED — nothing is attached to 4/5/6/7/15, to 16 or to 21 yet** — and the
+  design sheet's navigation screens (the pre-dive / cal / settings / log screens of
+  `design/handset-screen/` need the UP/DOWN/ENTER buttons this board has holes for
+  but nothing attached to). The HUD home panel itself IS drawn from the sheet now
+  (same-day update 2026-11-29): `handset_hud.h` renders the §4 band grid, §2 token
+  colours and the honesty rules that need no buttons — `--` never 0 for NDL -1,
+  `>480`, HELD heroes on FLAGS bit 3 or `DS,used=0`, `NO CLOCK` never 1970, SAFE's
+  `NO DECO PICTURE · CONTROL OFF`, the `CTRL ·`/`HANDSET ·` reply split, and
+  link-loss as a filled band with the seconds of silence. Flashed to the C6 the
+  same day. What still keeps this leg open: the sheet's other 33 states and the
+  press budget, which need the buttons. With no buttons on the board, the C2
+  refusal matrix
   runs over the bench bridge — since 2026-11-28 that is *this same S3*, flashed with
   `handset/bridge_esp32`'s `bridge_s3` env and answering `/dev/ttyACM1` (the wire did not
   move: the bridge uses the handset's own 13/14 holes); still a different role from the

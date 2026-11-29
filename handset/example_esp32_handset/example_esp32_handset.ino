@@ -5,12 +5,15 @@
 //
 // Transport: handset UART ↔ controller UART2. The controller's half of that is
 // fixed (GPIO17 TX / GPIO16 RX, spec §1); the handset's half is chosen per
-// board, and the two boards this file builds for do not share numbers. The pin
-// block below carries both maps and says why each number moved.
+// board, and the three boards this file builds for do not all share numbers.
+// The pin block below carries every map and says why each number moved. The
+// ESP32-C6 had to move the link pair itself: its GPIO13/14 are this board's
+// USB data lines and LCD chip-select.
 //
 //   handset GPIO13 (Serial2 RX) ──▶ controller GPIO17 (controller TX)
 //   handset GPIO14 (Serial2 TX) ──▶ controller GPIO16 (controller RX)
 //   handset GND ─────────────────── controller GND     (mandatory)
+//   (ESP32-C6: the same two roles sit on GPIO10/GPIO11.)
 //
 // 3.3 V logic both sides, 115200 8N1. The handset may be powered from the
 // controller's 3V3 rail or its own cell; if it has its own cell, add a low
@@ -42,13 +45,21 @@
 // The readout here is text on the handset's own USB serial, because a display
 // driver is the builder's choice and must not be a dependency of the protocol
 // example. Swap the `draw()` body for your display; everything else stands.
+// The handset_c6 env takes that swap up: it builds the same program behind
+// -DHS_HAS_DISPLAY=1 and also drives that board's on-board 1.47" ST7789. The
+// text console stays either way — the link self-test, pin probe and pin sweep
+// below answer questions no diver-facing screen is for.
 // ============================================================================
 #include <Arduino.h>
 
 #include "../handset_link.h"
 
+#if defined(HS_HAS_DISPLAY) && HS_HAS_DISPLAY
+#include <Arduino_GFX_Library.h>
+#endif
+
 // ---- pins -------------------------------------------------------------------
-// Two boards, one protocol, and the numbers are NOT interchangeable. The
+// Three boards, one protocol, and the numbers are NOT interchangeable. The
 // ESP32-S3 is not a superset of the ESP32: it has no GPIO22-25 at all, GPIO26-32
 // carry the SPI flash bus, GPIO19/20 are the native USB port, and GPIO0/3/45/46
 // are strapping pins. The module this handset is built on measured itself over
@@ -58,27 +69,41 @@
 // 25/26/27/32/33 and buzzer 19 would wire into flash, into USB, or into a pin
 // that does not exist.
 //
-// The link keeps its numbers on both boards, because the fixed half of the link
+// The ESP32-C6 (Waveshare ESP32-C6-LCD-1.47, fitted 2026-11-29) moves even the
+// link pair. Its datasheet strapping pins are GPIO8/GPIO9 plus MTMS/MTDI —
+// which on this chip are GPIO4/GPIO5, and this board uses those two for the
+// TF card — plus GPIO15, which selects the JTAG signal source and is this
+// board's LCD DC. All strapping pins are latched at reset, so anything hung on
+// them is fine as long as nothing external drives it during reset. GPIO12/13
+// are the native USB the board's USB-C socket is wired to, and 24-26 are the
+// embedded flash; the board itself claims 4-7 and 14/15/21/22 for the LCD and
+// TF SPI buses and 8 for its RGB bead.
+//
+// The link keeps its numbers on the classic boards, because the fixed half of the link
 // is the controller's (GPIO17 TX / GPIO16 RX, spec §1) and the bench wiring
 // notes in BENCH.md are written around it. Only what hangs off the handset
 // moves:
 //
-//   function        ESP32     ESP32-S3
-//   link RX/TX      13 / 14   13 / 14        unchanged
-//   ACK             25        4              25 does not exist on the S3
-//   AUTO            26        5              26-32 = SPI flash
-//   MANUAL          27        6
-//   CHECK           32        7
-//   DIVE            33        15             33-37 = this module's octal PSRAM
-//   buzzer          19        16             19/20 = native USB, both USB
-//                                            connectors on this board are cabled
-//   link LED        21        21             valid on both
+//   function        ESP32     ESP32-S3   ESP32-C6
+//   link RX/TX      13 / 14   13 / 14    10 / 11      C6: 13 = USB D-, 14 = LCD CS
+//   ACK             25        4          0
+//   AUTO            26        5          1            S3: 26-32 = SPI flash
+//   MANUAL          27        6          2
+//   CHECK           32        7          3
+//   DIVE            33        15         16           S3: 33-37 = octal PSRAM
+//   buzzer          19        16         17           classic 19/20 = native USB
+//   link LED        21        21         8            C6: 8 = the on-board RGB
+//                                                       bead, touched only after
+//                                                       the boot strap is latched
 //
 // Left free on the S3 on purpose: GPIO8/9 are the core's I2C defaults, which is
 // where a display goes (see the screen item in docs/REVIEW.md §1 P7), and
 // GPIO10/11/12 are the rest of the core's default SPI bus. Note that GPIO13 is
 // that bus's default MISO: the link claims it, so an SPI display must be given
-// explicit pins rather than taking the core's defaults.
+// explicit pins rather than taking the core's defaults. On the C6 there is no
+// such choice to make: the display is soldered on with its pins decided by the
+// board, and the link goes wherever copper is left — 10/11, the only pair
+// nearby that is neither USB, flash, LCD, nor a strap.
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
 static const char HS_BOARD[] = "ESP32-S3";
 static const int H_RX_PIN = 13;      // ← controller GPIO17
@@ -92,6 +117,38 @@ static const int BTN_DIVE = 15;      // START/END toggle, two presses to confirm
 
 static const int PIN_BUZZER = 16;    // active-high piezo (or transistor drive)
 static const int PIN_LINK_LED = 21;  // steady = link up
+#elif defined(CONFIG_IDF_TARGET_ESP32C6)
+// Waveshare ESP32-C6-LCD-1.47. The module measured itself before anything was
+// chosen, like the S3 did: `ESP32-C6FH4 (QFN32) rev v0.2, crystal 40 MHz`,
+// 4 MB flash, no PSRAM (esptool chip_id, 2026-11-29). The LCD pins below are
+// Waveshare's own interface table, not a design decision; the ones after it are
+// this map's, chosen from what the board leaves over.
+static const char HS_BOARD[] = "ESP32-C6";
+static const int H_RX_PIN = 10;      // ← controller GPIO17
+static const int H_TX_PIN = 11;      // → controller GPIO16
+
+static const int BTN_ACK = 0;
+static const int BTN_AUTO = 1;
+static const int BTN_MANUAL = 2;
+static const int BTN_CHECK = 3;
+static const int BTN_DIVE = 16;      // START/END toggle, two presses to confirm
+
+static const int PIN_BUZZER = 17;    // active-high piezo (or transistor drive)
+static const int PIN_LINK_LED = 8;   // the board's WS2812 bead. This example
+                                     // drives it as a plain HIGH/LOW status
+                                     // pin, which the bead reads as one long
+                                     // bit — a real colour status needs a
+                                     // WS2812 driver, and 8 must stay quiet
+                                     // while the boot strap is sampled.
+
+// The panel this board was sold with, from Waveshare's interface table — not
+// this file's choice. The TF card shares the same SPI bus at CS 4 / MISO 5 and
+// this firmware does not use it; note those two holes are the chip's MTMS/MTDI
+// strapping pins, so a card must not be hot-plugged across a reset.
+#if defined(HS_HAS_DISPLAY) && HS_HAS_DISPLAY
+static const int LCD_MOSI = 6, LCD_SCLK = 7, LCD_CS = 14, LCD_DC = 15;
+static const int LCD_RST = 21, LCD_BL = 22;
+#endif
 #else
 static const char HS_BOARD[] = "ESP32";
 static const int H_RX_PIN = 13;      // ← controller GPIO17
@@ -105,6 +162,17 @@ static const int BTN_DIVE = 33;      // START/END toggle, two presses to confirm
 
 static const int PIN_BUZZER = 19;    // active-high piezo (or transistor drive)
 static const int PIN_LINK_LED = 21;  // steady = link up
+#endif
+
+// Which HardwareSerial carries the link, per chip. On the C6 it must be
+// UART1: its third UART — the one named `Serial2` — is the LP UART, whose
+// pads are only the LP GPIOs 4/5, and this board sold those two to the TF
+// card. The link on 10/11 therefore rides UART1 there, while the classic and
+// S3 builds keep the Serial2 the bench notes and BENCH.md are written around.
+#if defined(CONFIG_IDF_TARGET_ESP32C6)
+#define HS_UART Serial1
+#else
+#define HS_UART Serial2
 #endif
 
 // ---- link -------------------------------------------------------------------
@@ -135,7 +203,7 @@ struct View {
 } view;
 
 // A callback writer: hs::Link calls this for every command it sends.
-static void putLine(const char* line, void*) { Serial2.println(line); }
+static void putLine(const char* line, void*) { HS_UART.println(line); }
 
 // ---- callbacks (ctx = &view, so no globals are required) --------------------
 static void onT(const hs::Telemetry& t, void* ctx) {
@@ -232,9 +300,10 @@ static size_t epochLen = 0;
 // controller whose own console is beating is therefore proof of a broken path,
 // not of a protocol mystery, and these two jumper tests say which half:
 //
-//   1. Jumper the handset's own link RX to its own link TX (13 to 14) and press
-//      t. The marker must come back. If it does not, look at the handset: wrong
-//      pins in this file, or a module whose 13/14 are not where you think.
+//   1. Jumper the handset's own link RX to its own link TX (13 to 14 on the
+//      classic boards, 10 to 11 on the C6) and press t. The marker must come
+//      back. If it does not, look at the handset: wrong pins in this file, or
+//      a module whose link pins are not where you think.
 //   2. Remove the jumper, wire to the controller, press t again. A `T,` line in
 //      the reply proves BOTH directions, because that line only exists if the
 //      request arrived and the answer found its way home.
@@ -253,8 +322,8 @@ static void linkSelfTest() {
     uint32_t got = 0;
     const uint32_t stop = millis() + 1500;
     while (millis() < stop) {
-        while (Serial2.available() > 0) {
-            const int c = Serial2.read();
+        while (HS_UART.available() > 0) {
+            const int c = HS_UART.read();
             if (c < 0) break;
             ++got;
             ++linkRxBytes;
@@ -267,15 +336,17 @@ static void linkSelfTest() {
         }
         delay(5);
     }
-    if (!got)
-        Serial.println("   nothing at all came back. With the 13->14 jumper in: the handset "
-                       "is wrong. With the controller wired: check GND first, then that "
-                       "handset GPIO14 goes to controller GPIO16 and 13 to GPIO17 (crossed, "
-                       "not straight).");
-    else
+    if (!got) {
+        Serial.printf("   nothing at all came back. With the rx->tx jumper in: the handset "
+                      "is wrong. With the controller wired: check GND first, then that "
+                      "handset GPIO%d goes to controller GPIO16 and GPIO%d to GPIO17 "
+                      "(crossed, not straight).\n",
+                      H_TX_PIN, H_RX_PIN);
+    } else {
         Serial.printf("   %lu bytes back. Both directions carry if the controller is "
                       "running; a self-echo means the jumper test passed and the fault is "
                       "in the wiring to the controller.\n", (unsigned long)got);
+    }
 }
 
 // ---- link pin probe: press `u` on the handset console -----------------------
@@ -300,7 +371,7 @@ static void linkSelfTest() {
 static void linkPinProbe() {
     Serial.printf("link pin probe: detaching the UART for ~90 ms, then re-opening it "
                   "on rx%d tx%d\n", H_RX_PIN, H_TX_PIN);
-    Serial2.end();
+    HS_UART.end();
     const int pins[2] = { H_RX_PIN, H_TX_PIN };
     const char* names[2] = { "rx", "tx" };
     for (int i = 0; i < 2; ++i) {
@@ -317,7 +388,7 @@ static void linkPinProbe() {
         else if (hiUp < totDn / 4) Serial.println("held LOW (shorted to GND?)");
         else Serial.println("indeterminate: watch it change, or check ground");
     }
-    Serial2.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
+    HS_UART.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
     Serial.println("   UART re-opened. A link that was up may drop for a moment: the "
                    "probe had to let go of the pins to read them.");
 }
@@ -365,6 +436,12 @@ static void pinSweep() {
     // not poke them), 19/20 are the native USB port that is cabled.
     static const int cand[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                 16, 17, 18, 21, 38, 39, 40, 41, 42, 45, 46, 48 };
+#elif defined(CONFIG_IDF_TARGET_ESP32C6)
+    // C6: 12/13 are the cabled native USB, 24-26 the embedded flash, and
+    // 6/7/14/15/21/22 the on-board LCD bus — poking those just confuses the
+    // panel mid-sweep. 4/5 stay in: they are the TF CS/MISO holes, and a stray
+    // wire is exactly as possible there as anywhere else.
+    static const int cand[] = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 16, 17, 18, 19, 20, 23 };
 #else
     // Classic ESP32: 6-11 are the SPI flash, 34/35/36/39 have NO internal pull
     // resistors so the pull-up/pull-down trick cannot read them at all, and the
@@ -374,7 +451,7 @@ static void pinSweep() {
 #endif
     Serial.printf("pin sweep: UART detached, %d pins, ~1.2 s. Looking for anything an "
                   "external wire drives.\n", int(sizeof(cand) / sizeof(cand[0])));
-    Serial2.end();
+    HS_UART.end();
     int driven = 0;
     for (int p : cand) {
         int hiUp = 0, hiDn = 0, totUp = 0, totDn = 0;
@@ -389,11 +466,13 @@ static void pinSweep() {
         Serial.printf("   gpio %-2d up %5d/%5d  dn %5d/%5d  %-28s %s\n",
                       p, hiUp, totUp, hiDn, totDn, role, verdict);
         if (verdict[0] == 'D' && p == H_TX_PIN)
-            Serial.println("        ^ COLLISION: the controller's TX is landing in the "
-                           "handset's link TX hole. The two data wires are straight "
-                           "through, not crossed: controller GPIO17 belongs on handset 13, "
-                           "and handset 14 belongs on controller GPIO16. Both ends are "
-                           "outputs on one wire until they are swapped.");
+            Serial.printf(
+                "        ^ COLLISION: the controller's TX is landing in the "
+                "handset's link TX hole. The two data wires are straight "
+                "through, not crossed: controller GPIO17 belongs on handset %d, "
+                "and handset %d belongs on controller GPIO16. Both ends are "
+                "outputs on one wire until they are swapped.\n",
+                H_RX_PIN, H_TX_PIN);
         if (verdict[0] == 'D' && p == PIN_BUZZER)
             Serial.println("        ^ COLLISION: that pin is this handset's buzzer output, "
                            "and something outside is driving it too. Two outputs on one "
@@ -406,7 +485,7 @@ static void pinSweep() {
             Serial.println("        ^ that is the controller's TX arriving in the link RX "
                            "hole. Correct: that wire is where it belongs.");
     }
-    Serial2.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
+    HS_UART.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
     restoreOwnPins();
     Serial.printf("sweep done: %d pin(s) driven from outside. Re-opened the link on "
                   "rx%d tx%d.\n", driven, H_RX_PIN, H_TX_PIN);
@@ -528,8 +607,152 @@ static void runBuzzer(uint32_t now) {
     else digitalWrite(PIN_BUZZER, LOW);
 }
 
+// ---- display (handset_c6 only, built with -DHS_HAS_DISPLAY=1) ----------------
+// The 1.47" panel is an ST7789 showing a 172x320 window of a 240-column
+// driver: the two 34-column offsets below are that panel's own geometry —
+// Arduino_GFX's published recipe for 1.47" modules — not a knob this file
+// tunes. The pins are Waveshare's interface table, one block above.
+//
+// Rotation 1 puts it landscape, 320x172: the shape a handset lies flat in.
+// At the 8x16 font that is 40 columns x 10 rows. The console readout is one
+// long line and wider than 40 on purpose; the screen instead takes the
+// diver-facing facts in priority order, one row each, and leaves the rest to
+// the console. It draws from `view` and nothing else, so it cannot disagree
+// with the console about what the link said.
+#if defined(HS_HAS_DISPLAY) && HS_HAS_DISPLAY
+static Arduino_ESP32SPI lcdBus(LCD_DC, LCD_CS, LCD_SCLK, LCD_MOSI, GFX_NOT_DEFINED);
+static Arduino_ST7789 lcd(&lcdBus, LCD_RST, 0 /*rotation*/, true /*IPS*/,
+                          172 /*width*/, 320 /*height*/,
+                          34 /*col offset 1*/, 0, 34 /*col offset 2*/, 0);
+static bool displayUp = false;
+
+static void lcdInit() {
+    if (!lcd.begin(40000000)) return;   // no init ack: dead panel or wrong pins
+    lcd.setRotation(1);
+    lcd.fillScreen(RGB565_BLACK);
+    displayUp = true;
+    pinMode(LCD_BL, OUTPUT);
+    analogWrite(LCD_BL, 220);           // the panel does not need full backlight
+}
+
+// Write a row and blank its tail, so a shorter line cannot leave last frame's
+// letters behind it.
+static void lcdRow(int row, const char* s, uint16_t color = RGB565_WHITE) {
+    char line[41];
+    snprintf(line, sizeof(line), "%-40.40s", s);
+    lcd.setTextColor(color);
+    lcd.setCursor(0, row * 16);
+    lcd.print(line);
+}
+
+static void drawLcd() {
+    if (!displayUp) return;
+    const hs::Telemetry& t = view.t;
+    const hs::Deco& d = view.d;
+    char s[64];
+
+    snprintf(s, sizeof(s), "ESP-CCR HS (%s)", HS_BOARD);
+    lcdRow(0, s);
+    lcdRow(1, view.linkUp ? "LINK UP" : "LINK DOWN",
+           view.linkUp ? RGB565_GREEN : RGB565_RED);
+
+    snprintf(s, sizeof(s), "%6.2f m  %s", t.depthM,
+             t.mode == 1 ? "AUTO" : t.mode == 2 ? "MANUAL" : t.mode == 3 ? "SAFE!" : "standby");
+    lcdRow(2, s);
+    snprintf(s, sizeof(s), "ppO2 %6.3f  sp %5.3f  batt %5.2fV",
+             t.votedBar, t.setpointBar, t.battV);
+    lcdRow(3, s);
+    snprintf(s, sizeof(s), "cells %5.3f/%5.3f/%5.3f", t.cells[0], t.cells[1], t.cells[2]);
+    lcdRow(4, s);
+
+    if (view.haveD) {
+        char ndl[12];
+        if (d.ndlMin < 0) snprintf(ndl, sizeof(ndl), "---");           // no valid vote
+        else if (d.ndlMin >= 480) snprintf(ndl, sizeof(ndl), "inf");
+        else snprintf(ndl, sizeof(ndl), "%dmin", d.ndlMin);
+        snprintf(s, sizeof(s), "NDL %-5s ceil %4.1fm CNS %3.0f%%", ndl, d.ceilingM, d.cnsPct);
+        lcdRow(5, s);
+        if (d.stopCount) {
+            char stops[41] = "";
+            size_t used = 0;
+            for (int i = 0; i < d.stopCount && used < sizeof(stops) - 9; ++i)
+                used += static_cast<size_t>(
+                    snprintf(stops + used, sizeof(stops) - used, "%s%.0f@%.1fm",
+                             used ? " " : "", d.stops[i].minutes, d.stops[i].depthM));
+            lcdRow(6, stops, RGB565_YELLOW);
+        } else {
+            lcdRow(6, "");
+        }
+    } else {
+        lcdRow(5, "no deco data yet");
+        lcdRow(6, "");
+    }
+
+    if (t.flags) {
+        static const char* flagNames[7] = { "LOW-O2", "HIGH-O2", "DRIFT", "MAJOR",
+                                            "BATT", "CLAMP", "PROOF-FAIL" };
+        char fl[41] = "FLAGS";
+        size_t n = 5;
+        for (int b = 0; b < 7 && n < sizeof(fl) - 12; ++b)
+            if (t.flags & (1u << b))
+                n += static_cast<size_t>(
+                    snprintf(fl + n, sizeof(fl) - n, "%s%s", n > 5 ? " " : "", flagNames[b]));
+        // Red for the two the diver must act on now; yellow for the rest.
+        lcdRow(7, fl, (t.flags & ((1u << 0) | (1u << 3))) ? RGB565_RED : RGB565_YELLOW);
+    } else {
+        lcdRow(7, "");
+    }
+
+    // The two facts a diver cannot infer from any reading: an undated dive, and
+    // cells that read nominal because nobody ever calibrated them.
+    {
+        const char* clkTxt = !view.haveClock ? "clock ?" : view.clk.epoch ? "clock ok" : "** NO CLOCK **";
+        const char* calTxt = !view.haveCal ? "cal ?"
+                             : view.cal.code == hs::CalAir::OK ? "cal ok"
+                             : view.cal.code == hs::CalAir::RUNNING ? "cal sampling"
+                             : "** NOT CALIBRATED **";
+        snprintf(s, sizeof(s), "%s  %s", clkTxt, calTxt);
+        const bool bad = (!view.haveClock || !view.clk.epoch) ||
+                         (view.haveCal && view.cal.code != hs::CalAir::OK &&
+                          view.cal.code != hs::CalAir::RUNNING);
+        lcdRow(8, s, bad ? RGB565_RED : RGB565_WHITE);
+    }
+
+    // Bottom row, most urgent first: a refusal, then a depth number nobody is
+    // measuring, then a radio being held down, then the plain note.
+    if (view.lastErr[0]) {
+        snprintf(s, sizeof(s), "ERR %s", view.lastErr);
+        lcdRow(9, s, RGB565_RED);
+    } else {
+        bool shown = false;
+        char txt[96];
+        if (view.haveDs && !view.ds.used && hs::depthSourceText(view.ds, txt, sizeof(txt))) {
+            snprintf(s, sizeof(s), "%s", txt);
+            lcdRow(9, s, RGB565_RED);
+            shown = true;
+        } else if (view.haveWifi && !view.wifi.on && hs::wifiStateText(view.wifi, txt, sizeof(txt))) {
+            snprintf(s, sizeof(s), "%s", txt);
+            lcdRow(9, s, RGB565_YELLOW);
+            shown = true;
+        }
+        if (!shown) {
+            if (view.lastNote[0]) snprintf(s, sizeof(s), "%s", view.lastNote);
+            else snprintf(s, sizeof(s), "%lu ev  depth src %s",
+                          static_cast<unsigned long>(view.events),
+                          view.haveDs ? (view.ds.used ? "live" : "off") : "?");
+            lcdRow(9, s);
+        }
+    }
+}
+#endif
+
 // ---- drawing ----------------------------------------------------------------
 static void draw() {
+#if defined(HS_HAS_DISPLAY) && HS_HAS_DISPLAY
+    // The screen first: the console pass below consumes lastErr/lastNote, and
+    // both readouts have to get their chance at a refusal before it clears.
+    drawLcd();
+#endif
     const hs::Telemetry& t = view.t;
     const hs::Deco& d = view.d;
     Serial.printf("\r depth %6.2f m  ppO2 %.3f  sp %.3f  cell %6.3f/%6.3f/%6.3f  batt %5.2f V  %s   ",
@@ -601,12 +824,18 @@ static void draw() {
 // ---- Arduino ----------------------------------------------------------------
 void setup() {
     Serial.begin(115200);                 // handset's own console/readout
-    Serial2.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
+    HS_UART.begin(115200, SERIAL_8N1, H_RX_PIN, H_TX_PIN);
 
     for (Button& b : buttons) pinMode(b.pin, INPUT_PULLUP);
     pinMode(PIN_BUZZER, OUTPUT);
     pinMode(PIN_LINK_LED, OUTPUT);
     digitalWrite(PIN_BUZZER, LOW);
+
+#if defined(HS_HAS_DISPLAY) && HS_HAS_DISPLAY
+    lcdInit();
+    Serial.println(displayUp ? "display: ST7789 172x320 up"
+                             : "display: ST7789 said nothing (dead panel, or 6/7/14/15/21 wrong)");
+#endif
 
     hs::Handlers h;
     h.ctx = &view;
@@ -651,8 +880,8 @@ void setup() {
 void loop() {
     const uint32_t now = millis();
 
-    while (Serial2.available() > 0) {
-        const int c = Serial2.read();
+    while (HS_UART.available() > 0) {
+        const int c = HS_UART.read();
         if (c < 0) break;
         ++linkRxBytes;
         hsLink.feedByte(c);

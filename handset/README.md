@@ -7,7 +7,7 @@ ESP-CCR controller and stays compatible as the controller evolves.
 |---|---|
 | `../docs/HANDSET_PROTOCOL.md` | the contract: framing, every command, every downlink line, refusal strings, compatibility rules, known limits. **Read this first.** |
 | `handset_link.h` | header-only C++17 client library: line assembly, parsers for every record, builders for every command, link-health watchdog. No OS dependency, no allocation on the protocol path. |
-| `example_esp32_handset/` | complete working handset firmware (ESP32 **and** ESP32-S3 + Arduino, one source, two pin maps): wiring, buttons, buzzer alarm, link-loss alarm. Use it as a starting point or as a reference reading. |
+| `example_esp32_handset/` | complete working handset firmware (ESP32, ESP32-S3 **and** ESP32-C6 + Arduino, one source, three pin maps): wiring, buttons, buzzer alarm, link-loss alarm; the C6 env also drives that board's on-board ST7789. Use it as a starting point or as a reference reading. |
 | `../test/test_handset/test_handset.cpp` | conformance suite: the library's parsers fed the *firmware's* exact wire literals. Run it (`pio test -e native`) to prove the library still matches the controller. |
 
 ## 60-second orientation
@@ -366,34 +366,59 @@ everything, and a `GET SCHEMA` at boot so the settings picture comes from the
 controller. It is deliberately boring code: no RTOS tricks, no dynamic memory,
 and everything you must not get wrong is in comments.
 
-## The board: ESP32 or ESP32-S3
+## The board: ESP32, ESP32-S3, or ESP32-C6
 
-Both boards build from the same source — `pio run -d handset/example_esp32_handset
--e handset` and `-e handset_s3` — and the pin map is one `#if` inside the .ino
-rather than two files, because the protocol half is identical and only the metal
-moves. The numbers do **not** port: the S3 has no GPIO22-25 at all, GPIO26-32 are
-its SPI flash bus, GPIO19/20 are its native USB port, and GPIO0/3/45/46 are
-strapping pins. The module the handset is built on now also reported
+All three boards build from the same source — `pio run -d handset/example_esp32_handset
+-e handset`, `-e handset_s3`, `-e handset_c6` — and the pin map is one `#if` inside
+the .ino rather than three files, because the protocol half is identical and only
+the metal moves. The numbers do **not** port: the S3 has no GPIO22-25 at all,
+GPIO26-32 are its SPI flash bus, GPIO19/20 are its native USB port, and GPIO0/3/45/46
+are strapping pins. The module the S3 handset is built on now also reported
 `Embedded PSRAM 16MB (AP_1v8)` and 32 MB flash (esptool, 2026-11-27), and 16 MB
-of embedded PSRAM is octal — which spends GPIO33-37 too.
+of embedded PSRAM is octal — which spends GPIO33-37 too. The C6 (a Waveshare
+ESP32-C6-LCD-1.47, fitted 2026-11-29, measured as `ESP32-C6FH4 (QFN32) rev v0.2,
+crystal 40 MHz`) moves even the link pair, because its GPIO12/13 are the native
+USB its only connector runs on and its GPIO14 is the on-board LCD's chip-select.
 
-| what | ESP32 | ESP32-S3 | why the S3 number moved |
-|---|---|---|---|
-| link RX, from controller GPIO17 | 13 | 13 | free on both, so the link keeps its numbers |
-| link TX, to controller GPIO16 | 14 | 14 | free on both |
-| ACK / AUTO / MANUAL / CHECK | 25 / 26 / 27 / 32 | 4 / 5 / 6 / 7 | 25 does not exist on the S3; 26-32 are SPI flash |
-| DIVE (two-press START↔END) | 33 | 15 | 33-37 are this module's octal PSRAM |
-| buzzer | 19 | 16 | 19/20 are native USB, and this board has both USB connectors cabled |
-| link LED | 21 | 21 | valid on both |
+| what | ESP32 | ESP32-S3 | ESP32-C6 | why the number moved |
+|---|---|---|---|---|
+| link RX, from controller GPIO17 | 13 | 13 | 10 | C6: 13 is USB D-, 14 is the LCD CS — the link pair itself moved |
+| link TX, to controller GPIO16 | 14 | 14 | 11 | (same reason) |
+| ACK / AUTO / MANUAL / CHECK | 25 / 26 / 27 / 32 | 4 / 5 / 6 / 7 | 0 / 1 / 2 / 3 | S3: 25 missing, 26-32 are SPI flash |
+| DIVE (two-press START↔END) | 33 | 15 | 16 | S3: 33-37 are octal PSRAM |
+| buzzer | 19 | 16 | 17 | classic: 19/20 are native USB |
+| link LED | 21 | 21 | 8 | C6: 8 is the board's WS2812 bead — a plain HIGH/LOW drives it as one long bit, colour needs a WS2812 driver, and it is a boot-strap pin (quiet during reset) |
 
 Buttons are `INPUT_PULLUP` to GND; the buzzer is active-high. 3.3 V logic on the
 link and **common GND is not optional** — the two boards have no other reference
 between them. Nothing on a handset GPIO may see 5 V.
 
+C6 rules the other two do not have, each from the datasheet or from the metal:
+
+* **The C6 needs Arduino core 3.x**, and core 2.0.17 — what every other env in
+  this repo pins — has no C6 target. Only the handset_c6 env moves
+  (`espressif32@8.0.0`, Arduino core 3.3.12); controller and S3 envs stay on
+  6.12.0 with their measured gates.
+* **Board id: `waveshare_esp32_c6_zero`**, the vendor's other C6FH4 board: 4 MB
+  qio and the native-USB flags. `esp32-c6-devkitc-1` is wrong here — it reserves
+  8 MB. (Same lesson as the S3 octal note below: read the module, not the id.)
+* **`Serial2` on the C6 is the LP UART** and its pads are only LP GPIO4/5, which
+  this board sold to the TF card. The link rides UART1 there — the .ino names it
+  through one `HS_UART` define rather than editing the link code per board.
+* Strapping pins are GPIO8/9 plus MTMS/MTDI (which on this chip are GPIO4/5) and
+  GPIO15 (JTAG source); they are latched at reset, so using them **after** boot
+  is fine and driving anything on them **during** reset is not.
+* The `handset_c6` env also builds the on-board 1.47" ST7789 (`-DHS_HAS_DISPLAY=1`,
+  Arduino_GFX, the library's own 172×320 recipe with 34-column offsets). Verified
+  on the metal 2026-11-29: `display: ST7789 172x320 up` at boot, and the panel
+  shows the same `view` the console line prints.
+
 Left free on the S3 on purpose: 8/9 are the core's I2C defaults, which is where a
 display goes, and 10/11/12 are the rest of its default SPI bus. Note that GPIO13
 is that bus's default MISO and the link claims it: an SPI display has to be given
-explicit pins rather than taking the core's defaults.
+explicit pins rather than taking the core's defaults. On the C6 the question is
+moot — the display is soldered on at 6/7/14/15/21/22 and the link took what was
+left over.
 
 **An octal module needs `board_build.arduino.memory_type = opi_opi`, and the
 `esp32-s3-devkitc-1` board id does not carry that.** The first image flashed
@@ -411,6 +436,15 @@ ESP-CCR handset up
 pins (ESP32-S3): link rx13 tx14 (controller is tx17 rx16) | btns ack4 auto5 man6 chk7 dive15 | buzzer 16 | led 21
 ```
 
+The C6 build reports its display verdict too, before either line (measured
+2026-11-29, the first flash onto the Waveshare board):
+
+```
+display: ST7789 172x320 up
+ESP-CCR handset up
+pins (ESP32-C6): link rx10 tx11 (controller is tx17 rx16) | btns ack0 auto1 man2 chk3 dive16 | buzzer 17 | led 8
+```
+
 ### Three console keys that find a dead link without a scope
 
 The controller pushes `T,` on its handset port immediately and forever, with **no
@@ -422,7 +456,7 @@ statement about copper, and three keys on the handset's own console localise it:
 |---|---|---|
 | `t` | sends `GET T` on the link and prints every byte that comes back for 1.5 s, plus a running count of bytes ever seen on the link RX pin | bytes back = both directions work. Nonzero count with the link down = data arrives, protocol problem. **Zero bytes while the controller pushes = an open circuit**, not noise: bad baud or a missing ground gives garbled *bytes*, silence gives nothing |
 | `u` | detaches the UART and holds each link pin through a 45 kΩ pull-up then a pull-down for 20 ms, counting highs | follows whichever pull = **floating**: open wire or wrong hole. High against both = a real idle-high driver. Zero against both = shorted low |
-| `a` | the same test on every pin the S3 may legally use (26-37 skipped: flash and PSRAM), and prints what the firmware uses each hole for | finds the wire that is in the wrong hole. A driven pin the table also drives is a **collision** — two outputs on one wire — and the sweep says so |
+| `a` | the same test on every pin that board may legally use (S3 skips 26-37: flash and PSRAM; C6 skips the LCD bus, USB and flash), and prints what the firmware uses each hole for | finds the wire that is in the wrong hole. A driven pin the table also drives is a **collision** — two outputs on one wire — and the sweep says so |
 
 The sweep found two real instances of that on 2026-11-27, both copper and not
 firmware, and each reading moved when the wiring did — which is why the sweep is

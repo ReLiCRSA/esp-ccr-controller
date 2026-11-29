@@ -485,8 +485,10 @@ These need hands and parts, not code. They are listed here so they cannot be los
 * Mechanical O₂ inhibit, with the board actually injecting.
 * Solenoid driver fails-closed rig.
 * The handset's screen. `handset/example_esp32_handset/` is complete working firmware —
-  buttons, buzzer, link-loss alarm — and deliberately has **no display**: it prints its
-  readout to its own USB serial and tells the integrator to swap `draw()` for a real one.
+  buttons, buzzer, link-loss alarm — and deliberately has **no display** in its classic
+  and S3 builds: it prints its readout to its own USB serial and tells the integrator to
+  swap `draw()` for a real one. (A display exists as of 2026-11-29 — in the C6 build, on
+  the third board below.)
   The 320 × 172 OLED UI in `design/handset-screen/` therefore has no implementation, and
   the design sheet is a handoff.
   **The board is no longer unflashed (2026-11-27), because the handset board is now an
@@ -510,12 +512,29 @@ These need hands and parts, not code. They are listed here so they cannot be los
   firmware: first the controller's TX was in the buzzer hole (16), then the data pair was
   straight through instead of crossed. `handset/README.md` carries that with the readings.
   Still un-witnessed on metal, which is what keeps this item open: the **buttons, buzzer
-  and link LED — nothing is attached to 4/5/6/7/15, to 16 or to 21 yet** — and the screen,
-  which still has no implementation. With no buttons on the board, the C2 refusal matrix
+  and link LED — nothing is attached to 4/5/6/7/15, to 16 or to 21 yet** — and, on the
+  screen, the design sheet's UI (the 2026-11-29 leg below: a screen now exists and shows
+  the same `view` the console prints, but not `design/handset-screen/`'s layout). With no
+  buttons on the board, the C2 refusal matrix
   runs over the bench bridge — since 2026-11-28 that is *this same S3*, flashed with
   `handset/bridge_esp32`'s `bridge_s3` env and answering `/dev/ttyACM1` (the wire did not
   move: the bridge uses the handset's own 13/14 holes); still a different role from the
   handset image, which is what the C3 legs need back on this board.
+  **The screen now has metal, from a third board (2026-11-29).** A Waveshare
+  ESP32-C6-LCD-1.47 joined the bench — measured first, like the others: `ESP32-C6FH4
+  (QFN32) rev v0.2, crystal 40 MHz`, 4 MB flash, no PSRAM, and a 1.47" ST7789 welded on
+  at 6/7/14/15/21/22 with USB-C on the chip's NATIVE USB. It is not a drop-in: core
+  2.0.17 has no C6 target, so only the new `handset_c6` env moves to `espressif32@8.0.0`
+  (Arduino core 3.3.12) while controller/S3/bridge envs keep their pinned 6.12.0; the
+  right board id is `waveshare_esp32_c6_zero` (`esp32-c6-devkitc-1` reserves 8 MB the
+  module does not have); the link could not keep 13/14 (USB D-, LCD CS) and sits at
+  rx10 tx11; and the C6's `Serial2` is the LP UART whose only pads are LP GPIO4/5 —
+  this board's TF holes — so the link rides UART1 behind one `HS_UART` define. Built,
+  flashed over `/dev/ttyACM2`, and it boots clean on its own console: `display: ST7789
+  172x320 up` then `pins (ESP32-C6): link rx10 tx11 …`. What this leg does NOT close:
+  the C6's link to the controller has never been wired, its buttons/buzzer/LED holes
+  (0/1/2/3, 16, 17, 8) have nothing on them, and the on-screen layout is plain text
+  rows, not the design sheet's UI.
 * One C3-b leg was stale rather than unfinished: it cross-checked depth "vs BMP085 on the
   same standpipe", and that chip left the rig on 2026-11-23 for never ACKing. **Closed
   2026-11-28**: the leg is re-pointed at what this bench can actually compare against —

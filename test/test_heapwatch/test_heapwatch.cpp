@@ -18,9 +18,14 @@
 //     form loses exactly the sample this finding cares about);
 //   * the wire line, byte for byte, and that a buffer too small for a whole line
 //     is REFUSED: half a `HEAP,` line parses as a shorter answer, not a broken one;
-//   * `kExportBlock` is one constant, malloc'd by both routes, and neither route
-//     re-types 64 * 1024 — the bench grade reads the firmware's number out of the
-//     header, so a literal in a caller is a second number to drift;
+//   * `kExportBlock` is one constant and the bench grade reads the firmware's
+//     number out of the header. Since 2026-11-29 (§1 P15) it is a ruler and not
+//     an allocation: no route mallocs it, no route mallocs at all, and the test
+//     says so — a constant that measures while a route quietly allocates is the
+//     drift this suite exists to catch;
+//   * the streams a route cuts short are counted (the `expab=` field and the
+//     `HEAP,` line's sixth field), because a truncated download the board says
+//     nothing about is the same failure wearing a different status code;
 //   * ordering at a refusal: the sample must be taken BEFORE the count, or the
 //     number on the wire is what the board held at the last beat, not when it said
 //     no;
@@ -179,18 +184,25 @@ void test_a_concurrent_sampler_cannot_lose_the_lowest_sample() {
 // (docs/HANDSET_PROTOCOL.md): the field ORDER is the contract.
 void test_the_wire_line_is_the_published_shape() {
     char buf[64];
-    const Snapshot s{181234u, 96000u, 70000u, 3u};
+    const Snapshot s{181234u, 96000u, 70000u, 3u, 2u};
     const size_t n = hw::format(s, buf, sizeof(buf));
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("HEAP,181234,96000,70000,3\n", buf,
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("HEAP,181234,96000,70000,3,2\n", buf,
                                      "the HEAP, line changed shape: field order is "
                                      "append-only vocabulary, and a handset parses it "
                                      "positionally");
     TEST_ASSERT_EQUAL_UINT(n, std::strlen(buf));
-    TEST_ASSERT_EQUAL_STRING("HEAP,0,0,0,0\n", [&] {
+    TEST_ASSERT_EQUAL_STRING("HEAP,0,0,0,0,0\n", [&] {
         hw::reset();
         hw::format(buf, sizeof(buf));
         return buf;
     }());
+    // The sixth field is the one appended on 2026-11-29 (§1 P15): a client built
+    // against five reads the first five and stops, which is only true if the new
+    // field goes on the RIGHT. A field inserted in the middle is a silent
+    // renumbering of everything after it.
+    const Snapshot moved{1u, 2u, 3u, 4u, 5u};
+    hw::format(moved, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("HEAP,1,2,3,4,5\n", buf);
 }
 
 // A formatter that ran out of room returns 0, and the router turns that into
@@ -205,10 +217,11 @@ void test_a_small_buffer_is_refused_not_truncated() {
                                    "format() wrote into a buffer too small for the "
                                    "whole line: the router's reply invariant exists "
                                    "because a partial protocol line parses as a real one");
-    const Snapshot big{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-    char exact[32];
+    const Snapshot big{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    // "HEAP," + five 10-digit fields + four commas + newline = 60 characters.
+    char exact[60];
     TEST_ASSERT_EQUAL_UINT(0u, hw::format(big, exact, sizeof(exact)));
-    char roomy[56];
+    char roomy[64];
     TEST_ASSERT_TRUE(hw::format(big, roomy, sizeof(roomy)) > 0);
 }
 
@@ -224,23 +237,85 @@ void test_refusals_count_and_a_reset_is_a_boot() {
     TEST_ASSERT_EQUAL_UINT32(0u, hw::exportRefusals());
 }
 
-// The block is one constant. The web routes malloc it, and the bench grade reads
-// it out of this header — a second `64 * 1024` in a caller is a number the tools
-// are not grading.
-void test_the_export_block_is_one_constant_both_routes_malloc() {
+// A stream the client cannot see being cut still leaves a number on the wire.
+// This is the counter that makes §1 P15's honesty claim checkable: the browser's
+// only evidence is a file shorter than its own identity row.
+void test_a_cut_stream_is_counted_and_resets_with_the_boot() {
+    TEST_ASSERT_EQUAL_UINT32(0u, hw::exportAborts());
+    hw::noteExportAborted();
+    hw::noteExportAborted();
+    hw::noteExportAborted();
+    TEST_ASSERT_EQUAL_UINT32(3u, hw::exportAborts());
+    TEST_ASSERT_EQUAL_UINT32(3u, hw::snapshot().exportAborts);
+    char buf[64];
+    hw::format(buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("HEAP,0,0,0,0,3\n", buf);
+    // The two counters stay two facts: a download that never started and one
+    // that died in flight are not one number.
+    hw::noteExportRefusal();
+    hw::format(buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("HEAP,0,0,0,1,3\n", buf);
+    hw::reset();
+    TEST_ASSERT_EQUAL_UINT32(0u, hw::exportAborts());
+}
+
+// Both routes count their own cut streams, and neither one decides on its own
+// that a cut is fine: the call lives in the abort helper each route uses.
+void test_both_routes_count_the_streams_they_cut() {
+    const std::string web = readFile("src/comms/web_server.cpp");
+    TEST_ASSERT_MESSAGE(!web.empty(), "cannot read src/comms/web_server.cpp");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(2, count(web, "heapwatch::noteExportAborted()"),
+                                  "a streamed export route stopped counting the streams it "
+                                  "cuts short: a truncated download would go back to being "
+                                  "invisible from the console and from GET HEAP");
+    for (const char* helper : {"void abortDive", "void abortSurface"})
+        TEST_ASSERT_MESSAGE(body(web, helper).find("heapwatch::noteExportAborted()")
+                                != std::string::npos,
+                            (std::string(helper) + " in src/comms/web_server.cpp no longer "
+                                                  "counts: the route has an uncounted way to "
+                                                  "stop a download").c_str());
+}
+
+// The ruler is one constant, and — since 2026-11-29 — nothing in the firmware
+// allocates it. It survives because every heap artifact in logs/ is graded
+// against it; a route that started malloc'ing it again would be §1 P15 undone
+// while still looking like a measuring stick to the tools.
+void test_the_export_block_is_a_ruler_that_no_route_allocates() {
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(65536u, hw::kExportBlock,
-                                     "kExportBlock moved: tools/web_storm.py grades a "
-                                     "flood's biggest block against this number");
+                                     "kExportBlock moved: tools/web_storm.py and "
+                                     "tools/heap_fragment.py grade a flood's biggest block "
+                                     "against this number, and §1 P13's nine legs quote it");
 
     const std::string web = readFile("src/comms/web_server.cpp");
     TEST_ASSERT_MESSAGE(!web.empty(), "cannot read src/comms/web_server.cpp");
-    TEST_ASSERT_EQUAL_INT_MESSAGE(2, count(web, "heapwatch::kExportBlock"),
-                                  "a web export route stopped asking heapwatch for its "
-                                  "block: the two exports no longer want the same size, "
-                                  "and the storm grade is an unanchored number");
+    // Body-scoped, not file-scoped: the comment above the routes names the block
+    // to say what it used to be, and that prose should not fail a code check.
+    for (const char* fn : {"void serveDiveCsv", "void serveSurfaceCsv",
+                           "size_t fillDive(", "size_t fillSurface("}) {
+        const std::string f = body(web, fn);
+        TEST_ASSERT_MESSAGE(!f.empty(),
+                            (std::string("cannot find ") + fn +
+                             " in src/comms/web_server.cpp — the streamed export is the "
+                             "thing this test is grading").c_str());
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, count(f, "heapwatch::kExportBlock"),
+                                      (std::string(fn) + " asks heapwatch for its block "
+                                       "again: the routes stream (docs/REVIEW.md §1 P15) "
+                                       "and must not go back to one contiguous 64 KB ask")
+                                          .c_str());
+        TEST_ASSERT_EQUAL_INT_MESSAGE(0, count(f, "std::malloc"),
+                                      (std::string(fn) + " allocates again: this module's "
+                                       "whole memory story is that a download holds a "
+                                       "window and a row, not a block").c_str());
+    }
     TEST_ASSERT_MESSAGE(web.find("64 * 1024") == std::string::npos,
                         "src/comms/web_server.cpp re-types the block size as a literal: "
-                        "the constant belongs to heapwatch.h");
+                        "the number belongs to heapwatch.h even unused");
+    // And the streamed row pump is the one owner of the read: no route may read
+    // the dive file with its own file walk.
+    TEST_ASSERT_MESSAGE(web.find("LittleFS.open") == std::string::npos,
+                        "src/comms/web_server.cpp opens a log file itself: the file "
+                        "handling belongs to the stores and the session seams, and a second "
+                        "opener is a second set of stop rules");
 }
 
 // Ordering AT the refusal. Sampling after counting reports what the board held at
@@ -285,7 +360,7 @@ void test_a_refused_export_samples_before_it_counts() {
 // The console beat: the four fields are APPENDED, after railstate=. soak_logger.py
 // and hw_accept.py parse the leading fields, and the append-only rule is what
 // keeps a 24 h soak readable across a reflash.
-void test_the_console_beat_appends_the_four_fields() {
+void test_the_console_beat_appends_the_heap_fields() {
     const std::string main = readFile("src/main.cpp");
     TEST_ASSERT_MESSAGE(!main.empty(), "cannot read src/main.cpp");
     TEST_ASSERT_MESSAGE(main.find("\" cfggen=%u/%u\"") != std::string::npos,
@@ -294,7 +369,8 @@ void test_the_console_beat_appends_the_four_fields() {
     const size_t rail = main.find("vrail=%s railstate=%d");
     TEST_ASSERT_TRUE(rail != std::string::npos);
     const std::string tail = main.substr(rail, 400);
-    for (const char* f : {"heap=%lu", "heapmin=%lu", "heapbig=%lu", "expref=%lu"})
+    for (const char* f : {"heap=%lu", "heapmin=%lu", "heapbig=%lu", "expref=%lu",
+                          "expab=%lu"})
         TEST_ASSERT_MESSAGE(tail.find(f) != std::string::npos,
                             (std::string("HB no longer carries ") + f +
                              ": the memory trace a soak reads is gone").c_str());
@@ -302,8 +378,10 @@ void test_the_console_beat_appends_the_four_fields() {
     // the newline that ends the line.
     TEST_ASSERT_TRUE(tail.find("heap=%lu") < tail.find("heapmin=%lu"));
     TEST_ASSERT_TRUE(tail.find("heapbig=%lu") < tail.find("expref=%lu"));
-    // The beat must take a sample, and the device read must be the block malloc
-    // actually allocates from — MALLOC_CAP_DEFAULT is what std::malloc uses.
+    TEST_ASSERT_TRUE(tail.find("expref=%lu") < tail.find("expab=%lu"));
+    // The beat must take a sample, and the device read must be the block a
+    // big malloc would have come from — MALLOC_CAP_DEFAULT is what std::malloc
+    // uses, which is what §1 P13's legs measured against the export block.
     TEST_ASSERT_MESSAGE(main.find("comms::heapwatch::sampleDevice()") != std::string::npos,
                         "the beat no longer samples: heapmin= would go stale and GET HEAP "
                         "would answer only what the web layer happened to see");
@@ -348,6 +426,11 @@ void test_the_bench_parsers_know_the_new_fields() {
                                                 "the field, the bench does not read it, "
                                                 "and §1 P12 is unfixed on the reading "
                                                 "side").c_str());
+        TEST_ASSERT_MESSAGE(t.find("expab") != std::string::npos,
+                            (std::string(tool) + " does not know the expab field the beat "
+                                                "appends on 2026-11-29: a download the "
+                                                "board cut short would be a number the "
+                                                "bench cannot see").c_str());
     }
     // The two tools that read the beat WITHOUT owning a regex must import the one
     // owner AND apply it. A fourth regex for the same tail is how a flood's memory
@@ -397,7 +480,8 @@ void test_the_protocol_document_publishes_the_line() {
     const std::string doc = readFile("docs/HANDSET_PROTOCOL.md");
     TEST_ASSERT_MESSAGE(!doc.empty(),
                         "cannot read docs/HANDSET_PROTOCOL.md — run from the project root");
-    TEST_ASSERT_MESSAGE(doc.find("HEAP,<free>,<min>,<big>,<refusals>") != std::string::npos,
+    TEST_ASSERT_MESSAGE(doc.find("HEAP,<free>,<min>,<big>,<refusals>,<aborts>")
+                            != std::string::npos,
                         "docs/HANDSET_PROTOCOL.md no longer publishes the HEAP, line: the "
                         "answer on the wire is not the answer a handset is built against");
 }
@@ -411,9 +495,11 @@ int main() {
     RUN_TEST(test_the_wire_line_is_the_published_shape);
     RUN_TEST(test_a_small_buffer_is_refused_not_truncated);
     RUN_TEST(test_refusals_count_and_a_reset_is_a_boot);
-    RUN_TEST(test_the_export_block_is_one_constant_both_routes_malloc);
+    RUN_TEST(test_a_cut_stream_is_counted_and_resets_with_the_boot);
+    RUN_TEST(test_both_routes_count_the_streams_they_cut);
+    RUN_TEST(test_the_export_block_is_a_ruler_that_no_route_allocates);
     RUN_TEST(test_a_refused_export_samples_before_it_counts);
-    RUN_TEST(test_the_console_beat_appends_the_four_fields);
+    RUN_TEST(test_the_console_beat_appends_the_heap_fields);
     RUN_TEST(test_the_web_layer_samples_and_does_not_own_a_minimum);
     RUN_TEST(test_the_bench_parsers_know_the_new_fields);
     RUN_TEST(test_the_protocol_document_publishes_the_line);

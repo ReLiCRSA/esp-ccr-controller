@@ -422,18 +422,10 @@ UartLink::Hardware makeHardware() {
 }
 
 // ---- locked dive-file reads ----------------------------------------------
-
-struct CsvSinkCtx {
-    void (*sink)(const char*, void*);
-    void* ctx;
-    int slot;
-    int rc;
-};
-
-void exportUnderLock(void* vctx) {
-    CsvSinkCtx& o = *static_cast<CsvSinkCtx*>(vctx);
-    o.rc = g_diveStore.exportCsv(o.slot, o.sink, o.ctx);
-}
+// The buffered export wrappers that used to live here (`diveLogExportCsv`,
+// `surfaceLogExportCsv`) are gone: the web streams from the seams below instead,
+// and the handset's `LOG EXPORT n` reaches the store through the link's own
+// export hook, already inside the session lock.
 
 struct ListCtx {
     int* slots;
@@ -604,12 +596,6 @@ void diveLogAppendGrid(const logfmt::Snapshot& s) {
 // ---- control-task grid rows: bounded, deferred, counted (review H2) --------
 
 
-int diveLogExportCsv(int slot, void (*sink)(const char*, void*), void* ctx) {
-    CsvSinkCtx o{sink, ctx, slot, -1};
-    session().withLock(exportUnderLock, &o);
-    return o.rc;
-}
-
 int diveLogBoot(char* note, size_t cap) {
     if (note && cap) note[0] = '\0';
     if (g_logMtx) xSemaphoreTake(g_logMtx, portMAX_DELAY);
@@ -681,13 +667,81 @@ int surfaceLogBoot(uint32_t& seqLo, uint32_t& seqHi) {
     return n;
 }
 
-int surfaceLogExportCsv(void (*sink)(const char*, void*), void* ctx) {
-    if (!g_logMtx) return -1;
-    xSemaphoreTake(g_logMtx, portMAX_DELAY);
-    const int n = g_surfaceStore.exportCsv(sink, ctx);
-    xSemaphoreGive(g_logMtx);
-    return n;
+// ---- streamed export handles (docs/REVIEW.md §1 P15) ----------------------
+// The web's CSV downloads are answered chunk by chunk, so an open file has to
+// outlive the request that opened it. The table below is the only owner of
+// those handles: fixed size, no allocation per request, and opening a handle
+// that is already open closes the old file first, so a bug in a caller cannot
+// leak one. Every callback that touches these runs on the async network task —
+// the filler, the disconnect handler and the request itself — so no lock is
+// taken here; the log mutex is held only across the short open/count pass.
+namespace {
+struct StreamSlot {
+    File f;
+    bool open = false;
+};
+StreamSlot g_stream[kExportStreamHandles];
+
+size_t slotRead(void* ctx, uint8_t* dst, size_t want) {
+    StreamSlot& sl = *static_cast<StreamSlot*>(ctx);
+    if (!sl.open) return logfmt::kReadError;   // closed under the reader
+    const int n = sl.f.read(dst, want);
+    if (n < 0) return logfmt::kReadError;      // a failed read is not EOF
+    return static_cast<size_t>(n);
 }
+} // namespace
+
+bool diveLogStreamOpen(int diveSlot, int handle, logfmt::ByteReader* rd, size_t* fileLen) {
+    if (!rd || !fileLen || handle < 0 || handle >= kExportStreamHandles) return false;
+    StreamSlot& sl = g_stream[static_cast<size_t>(handle)];
+    if (sl.open) { sl.f.close(); sl.open = false; }
+    size_t len = 0;
+    if (!g_diveStore.openRead(diveSlot, sl.f, len)) return false;
+    sl.open = true;
+    rd->read = slotRead;
+    rd->ctx = &sl;
+    *fileLen = len;
+    return true;
+}
+
+bool surfaceLogStreamOpen(int handle, logfmt::ByteReader* rd, size_t* fileLen,
+                          int* records, uint32_t* seqLo, uint32_t* seqHi,
+                          uint32_t* compactions) {
+    if (!rd || !fileLen || handle < 0 || handle >= kExportStreamHandles || !g_logMtx) return false;
+    StreamSlot& sl = g_stream[static_cast<size_t>(handle)];
+    if (sl.open) { sl.f.close(); sl.open = false; }
+    size_t len = 0;
+    int n = -1;
+    uint32_t lo = 0, hi = 0, comp = 0;
+    xSemaphoreTake(g_logMtx, portMAX_DELAY);
+    const bool opened = g_surfaceStore.openRead(sl.f, len);
+    if (opened) {
+        n = g_surfaceStore.records(&lo, &hi);
+        comp = g_surfaceStore.compactions();
+    }
+    xSemaphoreGive(g_logMtx);
+    if (!opened || n < 0) {
+        if (opened) sl.f.close();
+        return false;
+    }
+    sl.open = true;
+    rd->read = slotRead;
+    rd->ctx = &sl;
+    *fileLen = len;
+    if (records) *records = n;
+    if (seqLo) *seqLo = lo;
+    if (seqHi) *seqHi = hi;
+    if (compactions) *compactions = comp;
+    return true;
+}
+
+void exportStreamClose(int handle) {
+    if (handle < 0 || handle >= kExportStreamHandles) return;
+    StreamSlot& sl = g_stream[static_cast<size_t>(handle)];
+    if (sl.open) { sl.f.close(); sl.open = false; }
+}
+
+uint32_t surfaceLogCompactions() { return g_surfaceStore.compactions(); }
 
 // ---- dive continuity (H1): the wiring, and nothing else --------------------
 // The record format, the two-slot store logic, the surface-interval rule and the

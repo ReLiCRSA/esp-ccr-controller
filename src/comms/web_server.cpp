@@ -256,27 +256,214 @@ void serveAsset(AsyncWebServerRequest* req, const char* path, const char* type) 
 
 void serveFavicon(AsyncWebServerRequest* req) { req->send(204); }
 
-// ---- dive CSV download -----------------------------------------------------
-// The browser wants a file, not a frame stream, so this reads the same dive
-// file through the same session lock as `LOG EXPORT <n>` and answers once.
+// ---- dive CSV and surface CSV downloads: streamed --------------------------
+// Both downloads answer a whole file, and until 2026-11-29 both built that file
+// in memory first: one `std::malloc(heapwatch::kExportBlock)` — 65 536 bytes of
+// contiguous heap — then one 200 response with the whole body. Under a flood
+// that ask lost often and said almost nothing: docs/REVIEW.md §1 P12 counted the
+// 503s (6 of 62 dive answers at 8 clients, and the surface route refusing at 12
+// and 24), and §1 P13's nine legs measured the biggest contiguous block at
+// 12 276…65 524 bytes across a graded leg while the board served every other
+// route fine. Behind the web layer's block, DiveStore::exportCsv malloc'd the
+// whole dive file again — a second ask, and a cap: a dive file over 48 KB was
+// refused with `no such dive` for a file that sat there readable.
+//
+// The handset has never had that failure, because `LOG EXPORT n` streams one row
+// at a time through a sink callback, and the bench's own legs say the streamed
+// transport never refused in a window where the buffered one did. So the web
+// routes now stream from the same row pump (logfmt::csvRowNext /
+// logfmt::surfaceCsvRowNext) through AsyncWebServer's chunked response: the
+// library calls the filler when the socket can take more, one row per call, at
+// most logfmt::CSV_WINDOW_BYTES of file bytes and one 192 B row held at a time.
+// What that buys, in order of how much it matters:
+//
+//   * no export asks for a big contiguous block at all, so the 503 class the
+//     diver actually hits — tapping "download dive" on a busy board and reading
+//     "no memory for export" — is gone rather than measured;
+//   * a dive longer than the old 48 KB file cap downloads instead of vanishing;
+//   * neither route holds the log mutex while the browser is reading, which is
+//     the same H2 stall shape the control task's grid rows were moved behind
+//     (rowgate.h). The dive file is closed — the export lock says so — and the
+//     surface log's identity row is read under the mutex at open, after which
+//     appends only ever land past the count the download describes.
+//
+// What streaming costs, stated rather than hidden. A download is no longer
+// atomic: the flash read is spread over seconds, and the export lock's decision
+// — taken once at the request — cannot cover a dive edge that lands mid-file.
+// So every chunk asks the same rule again (exportlock::csvStreamMayContinue),
+// and a dive edge ends the response where it stands. The status code is already
+// 200 by then, so no new sentence goes on the wire: the file's own identity row
+// carries the record count, and the page already compares it with the rows that
+// arrived ("header says 256 records, 200 arrived: file truncated"), for the dive
+// list and the surface log alike. On the board's side each cut is counted and
+// printed — heapwatch's `expab=` — because a short file is only honest if
+// something says it was cut.
+//
+// One bounded answer stays: at most two dive downloads and two surface
+// downloads are in flight at a time, because that is how many stream slots this
+// module has. A third request answers `503 export already streaming`, which is
+// a capacity answer with its own sentence and deliberately does NOT add to
+// `expref=`, the memory-refusal count §1 P12 published.
 
-struct CsvCollect {
-    char* buf;
-    size_t cap;
-    size_t len;
+// One download in flight. Static, in a fixed pool: the whole point of the
+// change is that a download costs a window of the file and a row buffer, not a
+// block, so nothing here is allocated per request.
+struct DiveStream {
+    bool live = false;
+    int handle = 0;        // the wiring layer's file slot (see session.h)
+    int diveSlot = 0;
+    size_t fileLen = 0;
+    uint32_t rows = 0;     // rows handed to the transport, for the cut-short line
+    size_t holdLen = 0;    // a row produced but too big for the last chunk
+    logfmt::ByteReader rd;
+    logfmt::DiveCsvState st;
+    char line[192];        // the widest row the codec produces
 };
 
-void collectLine(const char* line, void* vctx) {
-    CsvCollect& c = *static_cast<CsvCollect*>(vctx);
-    const size_t n = std::strlen(line);
-    if (c.len + n < c.cap) {
-        std::memcpy(c.buf + c.len, line, n);
-        c.len += n;
-        c.buf[c.len] = '\0';
-    }
-    // Overflow is deliberately silent-but-stopping: the CSV is already
-    // truncated and a half-written row would be worse than a short file.
+struct SurfaceStream {
+    bool live = false;
+    int handle = 0;
+    uint32_t rows = 0;
+    size_t holdLen = 0;
+    uint32_t compactions = 0;   // the store's counter at open
+    logfmt::ByteReader rd;
+    logfmt::SurfaceCsvState st;
+    char line[192];
+};
+
+// Handles are partitioned, not shared: a dive stream owns 0 or 1 and a surface
+// stream owns 2 or 3, and a live handle is never re-taken. Re-taking one would
+// leave the earlier response's filler reading the new file and sending its rows
+// down the old socket — wrong bytes on the wrong connection, which is the one
+// failure mode a shared slot would buy for the sake of two bytes.
+constexpr int kDiveStreams = 2;
+constexpr int kSurfaceStreams = 2;
+constexpr int kSurfaceHandleBase = kDiveStreams;
+DiveStream g_dive[kDiveStreams];
+SurfaceStream g_surf[kSurfaceStreams];
+
+// Lets go of the file and makes the slot free again. Idempotent: a stream ends
+// from its own last chunk, from an abort, and from the socket closing, in
+// whichever of those orders happens.
+void releaseDive(DiveStream& s) {
+    if (!s.live) return;
+    exportStreamClose(s.handle);
+    s = DiveStream{};
 }
+
+void releaseSurface(SurfaceStream& s) {
+    if (!s.live) return;
+    exportStreamClose(s.handle);
+    s = SurfaceStream{};
+}
+
+// A stream that ended before the file did. `why` is for the console only: the
+// browser's evidence is its own row-count check, and inventing a second
+// sentence for the wire is how two transports drift.
+void abortDive(DiveStream& s, const char* why) {
+    if (!s.live) return;
+    heapwatch::noteExportAborted();
+    Serial.printf("** /dive/%d.csv cut short (%s) after %lu rows\n",
+                  s.diveSlot, why, static_cast<unsigned long>(s.rows));
+    releaseDive(s);
+}
+
+void abortSurface(SurfaceStream& s, const char* why) {
+    if (!s.live) return;
+    heapwatch::noteExportAborted();
+    Serial.printf("** /surface.csv cut short (%s) after %lu rows\n",
+                  why, static_cast<unsigned long>(s.rows));
+    releaseSurface(s);
+}
+
+// One chunk of the dive file. Returning 0 ends the chunked response, so 0 means
+// something specific every time: the file ended, or the stream was cut on
+// purpose. A socket with no room is not one of those — AsyncWebServer does not
+// call this filler until the socket can take a chunk, and the row held in
+// `holdLen` comes back first on the next call.
+size_t fillDive(DiveStream& s, uint8_t* data, size_t len) {
+    if (!s.live) return 0;
+    // The route decided at the request; a dive edge may have landed since, and
+    // the rule is the same rule, asked again (export_lock.h). Unknown is diving.
+    CommandRouter* rt = session().router();
+    if (!exportlock::csvStreamMayContinue(rt ? rt->diving() : true)) {
+        abortDive(s, "a dive opened over the download");
+        return 0;
+    }
+    size_t out = 0;
+    while (out < len) {
+        size_t n = s.holdLen;
+        if (n == 0) {
+            if (!logfmt::csvRowNext(s.st, s.fileLen, s.rd, s.line, sizeof(s.line))) {
+                if (s.st.readError) abortDive(s, "the flash read failed");
+                else if (s.st.truncated) abortDive(s, "a record would not decode");
+                else releaseDive(s);   // the file ended: this download is complete
+                return out;
+            }
+            s.rows++;
+            n = std::strlen(s.line);
+        }
+        if (n > len - out) {
+            if (out == 0) {
+                // A whole row larger than the transport asked for: the response
+                // would stop here and read as a truncated file, which is the
+                // same outcome as an abort and must be counted as one.
+                abortDive(s, "a row did not fit the chunk");
+                return 0;
+            }
+            s.holdLen = n;   // hand this row to the next chunk, byte-identical
+            return out;
+        }
+        std::memcpy(data + out, s.line, n);
+        out += n;
+        s.holdLen = 0;
+    }
+    return out;
+}
+
+size_t fillSurface(SurfaceStream& s, uint8_t* data, size_t len) {
+    if (!s.live) return 0;
+    // The surface log has no dive lock — a calibration verdict is about the
+    // machine, not about an open dive — but it does get rewritten when it fills
+    // up, and a rewrite moves records the download has already described. Stop
+    // rather than mix two generations of one file.
+    if (surfaceLogCompactions() != s.compactions) {
+        abortSurface(s, "the log was compacted under the download");
+        return 0;
+    }
+    size_t out = 0;
+    while (out < len) {
+        size_t n = s.holdLen;
+        if (n == 0) {
+            if (!logfmt::surfaceCsvRowNext(s.st, s.rd, s.line, sizeof(s.line))) {
+                if (s.st.readError) abortSurface(s, "the flash read failed");
+                else releaseSurface(s);   // every record the count promised
+                return out;
+            }
+            s.rows++;
+            n = std::strlen(s.line);
+        }
+        if (n > len - out) {
+            if (out == 0) {
+                abortSurface(s, "a row did not fit the chunk");
+                return 0;
+            }
+            s.holdLen = n;
+            return out;
+        }
+        std::memcpy(data + out, s.line, n);
+        out += n;
+        s.holdLen = 0;
+    }
+    return out;
+}
+
+// AsyncWebServer's filler is a bare function pointer: it carries no context, so
+// the slot is chosen by which trampolines exist. Two per route is the pool.
+size_t fillDive0(uint8_t* d, size_t l, size_t) { return fillDive(g_dive[0], d, l); }
+size_t fillDive1(uint8_t* d, size_t l, size_t) { return fillDive(g_dive[1], d, l); }
+size_t fillSurface0(uint8_t* d, size_t l, size_t) { return fillSurface(g_surf[0], d, l); }
+size_t fillSurface1(uint8_t* d, size_t l, size_t) { return fillSurface(g_surf[1], d, l); }
 
 void serveDiveCsv(AsyncWebServerRequest* req, int slot) {
     if (slot < 1 || slot > 10) {
@@ -284,9 +471,8 @@ void serveDiveCsv(AsyncWebServerRequest* req, int slot) {
         return;
     }
     // Dive-locked (decision 2026-11-28), same rule and same words as the
-    // handset's `LOG EXPORT n` (comms/export_lock.h). Before the allocation, not
-    // after it: a refused export must not cost 64 KB of heap or one byte of
-    // flash read.
+    // handset's `LOG EXPORT n` (comms/export_lock.h). Before any file is opened:
+    // a refused export must not cost a seek.
     // The state is asked from the router — the same object that took the radio
     // down at DIVE START — never inferred from the socket being alive. The radio
     // policy narrows this route's exposure to a few hundred milliseconds after the
@@ -301,71 +487,106 @@ void serveDiveCsv(AsyncWebServerRequest* req, int slot) {
         req->send(xdec.httpStatus, "text/plain", xdec.words);
         return;
     }
-    // ~15 KB per hour of dive by design (PLAN 10); the block is generous and this
-    // runs only when a human asks for a file at the surface. It is a named
-    // constant because the bench grade needs it: tools/web_storm.py reads
-    // kExportBlock out of comms/heapwatch.h and grades a flood's biggest free
-    // block against the block this route asks for (docs/REVIEW.md §1 P12).
-    constexpr size_t kCap = heapwatch::kExportBlock;
-    char* buf = static_cast<char*>(std::malloc(kCap));
-    if (!buf) {
-        // Sample FIRST, then count: the number that reaches the console beat and
-        // `GET HEAP` must say what the board had when it refused, not what it
-        // happened to hold at the last beat.
+    int idx = -1;
+    for (int i = 0; i < kDiveStreams; ++i) {
+        if (!g_dive[i].live) { idx = i; break; }
+    }
+    if (idx < 0) {
+        req->send(503, "text/plain", "export already streaming");
+        return;
+    }
+    DiveStream& s = g_dive[idx];
+    s = DiveStream{};
+    s.handle = idx;
+    s.diveSlot = slot;
+    if (!diveLogStreamOpen(slot, s.handle, &s.rd, &s.fileLen)) {
+        req->send(404, "text/plain", "no such dive");
+        return;
+    }
+    s.live = true;
+    // The file's header is read before the response starts, because the header
+    // is what says this dive exists: once the 200 is on the wire the answer
+    // cannot become a 404. A dive whose header will not decode is the same 404
+    // the buffered route gave, and is not counted as a cut stream — nothing was
+    // cut, there was nothing to read.
+    if (!logfmt::csvRowNext(s.st, s.fileLen, s.rd, s.line, sizeof(s.line))) {
+        releaseDive(s);
+        req->send(404, "text/plain", "no such dive");
+        return;
+    }
+    s.holdLen = std::strlen(s.line);
+    AsyncWebServerResponse* r =
+        req->beginChunkedResponse("text/csv", idx == 0 ? fillDive0 : fillDive1);
+    if (!r) {
+        // The only memory this route asks for now, and it is a response object,
+        // not a 64 KB block. Sample first, count second: the number that reaches
+        // the console beat and `GET HEAP` must say what the board had when it
+        // said no (§1 P12).
+        releaseDive(s);
         heapwatch::sampleDevice();
         heapwatch::noteExportRefusal();
         req->send(503, "text/plain", "no memory for export");
-        return;
-    }
-    CsvCollect c{buf, kCap, 0};
-    buf[0] = '\0';
-    const int records = diveLogExportCsv(slot, collectLine, &c);
-    if (records < 0) {
-        std::free(buf);
-        req->send(404, "text/plain", "no such dive");
         return;
     }
     char name[24];
     std::snprintf(name, sizeof(name), "dive%d.csv", slot);
-    AsyncWebServerResponse* r = req->beginResponse(200, "text/csv", buf);
     r->addHeader("Content-Disposition", String("attachment; filename=") + name);
+    // The client hanging up mid-download must not leave a file handle open or a
+    // slot marked live forever. Not counted: a browser that went away is not a
+    // stream the board cut.
+    req->onDisconnect([idx] { releaseDive(g_dive[idx]); });
     req->send(r);
-    std::free(buf);
     heapwatch::sampleDevice();
 }
 
-// ---- surface log CSV download ----------------------------------------------
-// /surface.csv: the calibration and pre-dive records, the same rows the log's own
-// formatter produces. This is the ONLY export path for that log — there are no
-// handset commands for it — so a wired handset cannot read its own machine's
-// history, which the spec states rather than leaves to be discovered.
 void serveSurfaceCsv(AsyncWebServerRequest* req) {
-    // 256 records at ~90 B is ~23 KB; the same block as the dive route also covers
-    // a log that grew past capacity because a compaction could not get a file
-    // handle, so the file a diver downloads is complete rather than quietly short.
-    constexpr size_t kCap = heapwatch::kExportBlock;
-    char* buf = static_cast<char*>(std::malloc(kCap));
-    if (!buf) {
-        // Sample first, count second — the dive route's comment carries why. This
-        // is the route the 2026-11-29 floods actually refused
-        // (logs/webprobe_p11_{flood,heavy}_20261129.log).
+    // /surface.csv: the calibration and pre-dive records, the same rows the
+    // log's own formatter produces. This is the ONLY export path for that log —
+    // there are no handset commands for it — so a wired handset cannot read its
+    // own machine's history, which the spec states rather than leaves to be
+    // discovered.
+    int idx = -1;
+    for (int i = 0; i < kSurfaceStreams; ++i) {
+        if (!g_surf[i].live) { idx = i; break; }
+    }
+    if (idx < 0) {
+        req->send(503, "text/plain", "export already streaming");
+        return;
+    }
+    SurfaceStream& s = g_surf[idx];
+    s = SurfaceStream{};
+    s.handle = kSurfaceHandleBase + idx;
+    int records = -1;
+    uint32_t lo = 0, hi = 0;
+    size_t len = 0;
+    if (!surfaceLogStreamOpen(s.handle, &s.rd, &len, &records, &lo, &hi, &s.compactions)) {
+        req->send(503, "text/plain", "surface log will not read");
+        return;
+    }
+    s.live = true;
+    s.st.total = records;
+    s.st.seqLo = lo;
+    s.st.seqHi = hi;
+    // Prime the identity row: it is the download's own claim about how many
+    // records the file held, and the reader compares it with what arrives.
+    if (!logfmt::surfaceCsvRowNext(s.st, s.rd, s.line, sizeof(s.line))) {
+        releaseSurface(s);
+        req->send(503, "text/plain", "surface log will not read");
+        return;
+    }
+    s.holdLen = std::strlen(s.line);
+    AsyncWebServerResponse* r =
+        req->beginChunkedResponse("text/csv", idx == 0 ? fillSurface0 : fillSurface1);
+    if (!r) {
+        releaseSurface(s);
         heapwatch::sampleDevice();
         heapwatch::noteExportRefusal();
         req->send(503, "text/plain", "no memory for export");
         return;
     }
-    CsvCollect c{buf, kCap, 0};
-    buf[0] = '\0';
-    const int records = surfaceLogExportCsv(collectLine, &c);
-    if (records < 0) {
-        std::free(buf);
-        req->send(503, "text/plain", "surface log will not read");
-        return;
-    }
-    AsyncWebServerResponse* r = req->beginResponse(200, "text/csv", buf);
     r->addHeader("Content-Disposition", "attachment; filename=surface.csv");
+    req->onDisconnect([idx] { releaseSurface(g_surf[idx]); });
     req->send(r);
-    std::free(buf);
     heapwatch::sampleDevice();
 }
 

@@ -78,6 +78,16 @@ public:
     /// Returns records emitted, or -1 if the slot does not exist.
     int exportCsv(int slot, void (*sink)(const char* line, void* ctx), void* ctx) const;
 
+    /// Opens one dive file for a CHUNKED read (logfmt::csvRowNext) and reports
+    /// how long it is. The caller owns the handle and must close it: this is the
+    /// seam the web's streamed download uses, where the file stays open across
+    /// callbacks instead of being slurped into one block
+    /// (`exportCsv`'s shape, which the flooded board lost — docs/REVIEW.md §1 P15).
+    /// False means no such dive or the file will not open; the path scheme stays
+    /// in this class either way, so a caller cannot grow its own idea of where a
+    /// dive lives.
+    bool openRead(int slot, File& out, size_t& len) const;
+
 private:
     /// 1..10, evicting the oldest dive when the FIFO is full. `seqOut` is the
     /// sequence the chosen dive must carry: max on the partition + 1, derived

@@ -636,19 +636,33 @@ static void hudTask(void*) {
             //   heapmin=  the lowest total this boot has been seen to hold, at the
             //             beat, at the web layer's connect/after-command points, or
             //             AT a refused export — whichever came first.
-            //   heapbig=  the biggest CONTIGUOUS free block. This is the number an
-            //             export decision turns on: both web routes malloc one
-            //             64 KB block (comms/heapwatch.h's kExportBlock), so a board
-            //             with 150 KB free in fragments refuses the download that
-            //             heap= says it can afford. Before this field existed the
-            //             503 count was the entire heap telemetry available here,
-            //             and it arrived only after the allocation had lost.
+            //   heapbig=  the biggest CONTIGUOUS free block. This was the number an
+            //             export decision turned on: until 2026-11-29 both web routes
+            //             malloc'd one 64 KB block (comms/heapwatch.h's kExportBlock),
+            //             so a board with 150 KB free in fragments refused the
+            //             download that heap= says it can afford — §1 P12's 503s and
+            //             §1 P13's nine flood legs are that sentence measured. Before
+            //             this field existed the 503 count was the entire heap
+            //             telemetry available here, and it arrived only after the
+            //             allocation had lost. The routes stream now (§1 P15), so
+            //             this field describes the flood rather than predicting a
+            //             refusal, and kExportBlock survives as the ruler the
+            //             artifacts are graded against, not as an allocation.
             //   expref=   web exports refused for want of memory since this boot —
             //             the §1 P12 failure, visible on a console capture from a
             //             soak that never opened a browser. The handset's
             //             `LOG EXPORT n` streams through a sink and cannot add to
             //             this count; that asymmetry is the finding, not a quirk.
-            // All four are comms/heapwatch.cpp's counters, read once per beat.
+            //             After §1 P15 the routes ask for no block, so a non-zero
+            //             value here means the response object itself would not
+            //             allocate — the count staying 0 under a flood is the claim.
+            //   expab=    exports CUT SHORT after they started — the streamed web
+            //             route stopped because a dive opened under it, or a flash
+            //             read failed partway (docs/REVIEW.md §1 P15). Appended
+            //             2026-11-29, after `expref=`, because a download that dies
+            //             in flight is a different fact from one that was never
+            //             started, and the diver's browser sees only a short file.
+            // All five are comms/heapwatch.cpp's counters, read once per beat.
             comms::heapwatch::sampleDevice();
             const comms::heapwatch::Snapshot mem = comms::heapwatch::snapshot();
             const uint32_t worstCycleMs = g_worstCycleMs;
@@ -661,7 +675,7 @@ static void hudTask(void*) {
                           " stk=%u u2stk=%u worst=%u logskip=%u surfskip=%u contskip=%u"
                           " cfggen=%u/%u"
                           " vrail=%s railstate=%d"
-                          " heap=%lu heapmin=%lu heapbig=%lu expref=%lu\n",
+                          " heap=%lu heapmin=%lu heapbig=%lu expref=%lu expab=%lu\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -687,7 +701,8 @@ static void hudTask(void*) {
                           !VRAIL_SENSE ? 3 : (g_rail.implausible() ? 2
                                               : (g_rail.low() ? 1 : (g_rail.sensed() ? 0 : 3))),
                           (unsigned long)mem.freeHeap, (unsigned long)mem.minFreeHeap,
-                          (unsigned long)mem.largestBlock, (unsigned long)mem.exportRefusals);
+                          (unsigned long)mem.largestBlock, (unsigned long)mem.exportRefusals,
+                          (unsigned long)mem.exportAborts);
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {

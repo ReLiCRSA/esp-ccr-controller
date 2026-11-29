@@ -65,5 +65,23 @@ inline Decision decide(bool diveActive) {
     return Decision{false, "", 200};
 }
 
+/// A STREAMED export does not get away with asking once. The web routes answer
+/// `/dive/<n>.csv` and `/surface.csv` chunk by chunk (web_server.cpp), which
+/// spreads the flash read over seconds instead of the milliseconds the buffered
+/// read took — and a dive edge can land in the middle of that. So the same rule
+/// is asked again at every chunk boundary, and the unknown is the same way
+/// still diving.
+///
+/// What happens when the answer changes mid-stream is a transport fact, not a
+/// second rule: the response has already said 200, so the honest move is to
+/// stop adding bytes. The file's own identity row carries the record count, and
+/// the page compares it with the rows that arrived — "header says 256 records,
+/// 200 delivered" — so a cut stream is visible to the diver without inventing a
+/// new sentence on the wire. On the board's side each cut is counted
+/// (`heapwatch::noteExportAborted()`, the `HEAP,` line's sixth field and the
+/// console's `expab=`), because a stream that stops is only honest if something
+/// says it stopped.
+inline bool csvStreamMayContinue(bool diveActive) { return !diveActive; }
+
 }  // namespace exportlock
 }  // namespace comms

@@ -310,6 +310,210 @@ ScanResult emitCsvRows(const uint8_t* img, size_t len,
     return scanRecords(img, len, rowCb, &rs);
 }
 
+// ---- chunked dive CSV rows (see the header note for why this exists) -------
+namespace {
+
+// Brings the window up to at least `want` bytes of file at the current position.
+// The bytes already in the window that nobody has read yet are MOVED to the
+// front, not thrown away: the window holds a whole record or a file header, and
+// a reader that hands back twelve bytes at a time must not lose the gap between
+// what was read and what was consumed. After this call the invariant
+// `anchor + pos == consumed` holds again.
+//
+// Returns false only when the reader failed. Running out of file is not an
+// error: it leaves a short window, and the caller reads that as a torn tail.
+bool windowMore(DiveCsvState& st, const ByteReader& rd, size_t want) {
+    if (st.pos > 0) {
+        std::memmove(st.win, st.win + st.pos, st.have - st.pos);
+        st.have -= st.pos;
+        st.pos = 0;
+        st.anchor = st.consumed;
+    }
+    while (st.have < want) {
+        const size_t got = rd.read(rd.ctx, st.win + st.have, want - st.have);
+        if (got == kReadError) {
+            st.done = true;
+            st.readError = true;
+            return false;
+        }
+        if (got == 0) return true;   // exhausted: a short window is the caller's call
+        st.have += got;
+    }
+    return true;
+}
+
+} // namespace
+
+bool csvRowNext(DiveCsvState& st, size_t fileLen, const ByteReader& rd,
+                char* line, size_t cap) {
+    if (st.done || fileLen == 0) {
+        st.done = true;
+        return false;
+    }
+    // 1. The file header, at offset 0. One read, and the window stays anchored
+    // there until the first record boundary.
+    if (!st.headerOk) {
+        if (!windowMore(st, rd, HEADER_SIZE)) return false;
+        uint32_t epoch = 0, seq = 0;
+        uint8_t slot = 0;
+        if (st.have < HEADER_SIZE || !unpackHeader(st.win, epoch, slot, seq)) {
+            st.done = true;
+            return false;
+        }
+        st.headerOk = true;
+        st.slot = slot;
+        st.startEpoch = epoch;
+        st.seq = seq;
+        st.consumed = HEADER_SIZE;
+        st.pos = HEADER_SIZE;
+    }
+    // 2. The identity line, exactly as emitCsvRows sends it, before any rows.
+    if (!st.identitySent) {
+        if (!diveCsvLine(line, cap, st.slot, st.startEpoch)) {
+            st.done = true;
+            return false;
+        }
+        st.identitySent = true;
+        return true;
+    }
+    // 3. One record. The window may be empty or hold only part of the record;
+    // both are answered by the same call, which keeps the unread bytes.
+    if (st.pos >= st.have) {
+        if (st.consumed >= fileLen) {
+            st.done = true;   // ended on a record boundary: a clean end
+            return false;
+        }
+        if (!windowMore(st, rd, CSV_WINDOW_BYTES)) return false;
+        if (st.have == 0) {
+            st.done = true;
+            st.truncated = st.consumed < fileLen;
+            return false;
+        }
+    }
+    const uint8_t tag = st.win[st.pos];
+    size_t sz = 0;
+    if (tag == REC_SNAPSHOT) sz = SNAPSHOT_SIZE;
+    else if (tag == REC_EVENT) sz = EVENT_SIZE;
+    else if (tag == REC_META) sz = 64;
+    else {
+        // Unknown tag: torn, or a foreign file. Same contract as scanRecords —
+        // stop, and report nothing that follows it.
+        st.done = true;
+        st.truncated = st.consumed < fileLen;
+        return false;
+    }
+    if (st.have - st.pos < 1 + sz) {
+        // The record straddles the window's end (or the file's). The window is
+        // sized so one record always fits, so a short window here means the file
+        // ended inside the record.
+        if (!windowMore(st, rd, 1 + sz)) return false;
+        if (st.have < 1 + sz) {
+            st.done = true;
+            st.truncated = true;
+            return false;
+        }
+    }
+    const uint8_t* rec = st.win + st.pos + 1;
+    size_t n = 0;
+    bool ok = false;
+    if (tag == REC_SNAPSHOT) {
+        Snapshot s;
+        ok = unpackSnapshot(rec, s);
+        if (ok) n = snapshotCsvLine(line, cap, s);
+        if (ok && n) st.snapshots++;
+    } else if (tag == REC_EVENT) {
+        Event e;
+        ok = unpackEvent(rec, e);
+        if (ok) n = eventCsvLine(line, cap, e);
+        if (ok && n) st.events++;
+    } else {
+        DiveMeta m;
+        ok = unpackMeta(rec, m);
+        if (ok) {
+            n = metaCsvLine(line, cap, m);
+            st.metaOk = true;
+        }
+    }
+    if (!ok || n == 0) {
+        // A CRC failure stops the walk, and a row that will not fit the caller's
+        // buffer ends the stream rather than handing over half a row: the same
+        // rule test_rows_refuse_rather_than_truncate holds the buffered writers
+        // to. Neither advances `consumed`, so the rows handed over are exactly
+        // the bytes counted in csvRowSummary.
+        st.done = true;
+        st.truncated = st.consumed < fileLen;
+        return false;
+    }
+    st.pos += 1 + sz;
+    st.consumed += 1 + sz;
+    return true;
+}
+
+ScanResult csvRowSummary(const DiveCsvState& st) {
+    ScanResult r;
+    r.headerOk = st.headerOk;
+    r.startEpoch = st.startEpoch;
+    r.seq = st.seq;
+    r.snapshots = st.snapshots;
+    r.events = st.events;
+    r.metaOk = st.metaOk;
+    r.bytesConsumed = st.consumed;
+    return r;
+}
+
+// ---- chunked surface CSV rows ----------------------------------------------
+bool surfaceCsvRowNext(SurfaceCsvState& st, const ByteReader& rd, char* line, size_t cap) {
+    if (st.done) return false;
+    if (!st.headerSent) {
+        // The identity row first, and it must fit: a surface file whose header
+        // row was skipped reads as a log with the wrong count, which is the one
+        // thing this export exists to make visible.
+        if (surfaceCsvHeader(line, cap, st.total, st.seqLo, st.seqHi) == 0) {
+            st.done = true;
+            return false;
+        }
+        st.headerSent = true;
+        return true;
+    }
+    if (st.index >= static_cast<size_t>(st.total)) {
+        st.done = true;
+        return false;
+    }
+    // One whole record, however the reader chops it up: LittleFS answers short
+    // reads, and a reader that hands back five bytes at a time is a legal reader
+    // (the chunked tests drive exactly that, and caught this).
+    size_t got = 0;
+    while (got < SURFACE_RECORD_SIZE) {
+        const size_t n = rd.read(rd.ctx, st.rec + got, SURFACE_RECORD_SIZE - got);
+        if (n == kReadError) {
+            st.done = true;
+            st.readError = true;
+            return false;
+        }
+        if (n == 0) break;   // exhausted: a partial record at the end
+        got += n;
+    }
+    if (got < SURFACE_RECORD_SIZE) {
+        // A partial record at the end: the file is shorter than the count said.
+        // Stop, and keep the count in the identity row as the file stated it —
+        // the reader compares the two and sees the shortfall.
+        st.done = true;
+        return false;
+    }
+    SurfaceRecord r{};
+    if (!unpackSurface(st.rec, r)) {
+        st.done = true;   // a CRC/version failure stops the walk, as in exportCsv
+        return false;
+    }
+    if (surfaceCsvLine(line, cap, r) == 0) {
+        st.done = true;   // no row is handed over half-written
+        return false;
+    }
+    st.index++;
+    st.emitted++;
+    return true;
+}
+
 size_t toCsvImage(const uint8_t* img, size_t len, char* out, size_t outCap) {
     if (outCap == 0) return 0;
     out[0] = '\0';

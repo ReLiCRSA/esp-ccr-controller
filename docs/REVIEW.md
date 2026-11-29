@@ -1037,7 +1037,94 @@ A second decision, separate and cheaper to reason about: what a route does when 
 cannot get its block — refuse, as now, or stream the way the handset path does, which
 never asks for one at all (`diveLogExportCsv`, `src/comms/session_wiring.cpp:607`).
 §1 P12's table is the evidence: the streamed handset export never once failed in a
-window in which the web route's did.
+window in which the web route's did. **Taken 2026-11-29: stream** — that is §1 P15
+below, and the wrapper named in this paragraph is gone together with the buffered
+path it wrapped; the sentence above records what existed when P13 was filed.
+
+---
+
+### P15 — the web's two CSV downloads stop asking for one contiguous 64 KiB block: they stream — **closed, 2026-11-29**
+
+This is §1 P13's second open decision, taken on the evidence §1 P12 and §1 P13
+already put in this document. Both web routes malloc'd one contiguous
+`heapwatch.h::kExportBlock` (65 536 B) before reading any flash; behind them
+`DiveStore::exportCsv` malloc'd the whole dive file, capped at 48 KB — a bigger
+file answered `no such dive` while sitting there readable. The flood legs refused
+`503 "no memory for export"` 17 / 29 / 33 times for the clients in legs d / f / i
+while the per-boot counter ended those legs at 58 / 98 / 175
+(`logs/p13_fragment_20261129_{d,f,i}{,_stdout}.log`), and the handset's
+`LOG EXPORT n` — which always streamed through a sink callback and never asked for
+a block — never once failed in a window in which the web routes did.
+
+**What shipped.** The chunked row walk lives in `logfmt` (host-built, host-tested):
+`csvRowNext` / `csvRowSummary` for dive files and `surfaceCsvRowNext` for the
+surface log, driven by a caller-supplied `ByteReader`, so the web and the handset
+now walk the same bytes with one set of stop rules — the whole-file slurp and its
+48 KB cap are deleted, and `test_uartlink` keeps the handset path honest against
+the same walker. The web serves them through `AsyncWebServer::beginChunkedResponse`
+(the library defers the filler when the socket has no room, and returning 0 from
+the filler ENDS the response, so 0 means only "the file ended" or "cut on
+purpose"). Slots are bounded statics — two dive streams and two surface streams,
+handles partitioned so a live handle is never re-taken — and a request past the
+pool answers `503 "export already streaming"`, deliberately NOT counted in
+`expref=`: the board is out of slots, not out of memory, and the two 503s are two
+facts. The routes prime the first row before sending so a 404 stays honest after
+the 200 is cheap, and `onDisconnect` releases a hung-up client's slot without
+counting it.
+
+**The dive-edge exposure P2 was closed as a policy for is now re-asked where the
+read actually lives.** A streamed read runs over seconds, so one decision at the
+request cannot cover it: every chunk re-asks the header's rule
+(`exportlock::csvStreamMayContinue`), and unknown is diving there too. The surface
+route has no dive lock but watches the store's new `compactions()` counter, taken
+with the identity row and the record count under the log mutex at open — a
+compaction mid-stream aborts the stream rather than sending rows from two
+generations of the file. `diveLogExportCsv` / `surfaceLogExportCsv` (the
+`session_wiring.cpp:607` wrappers) are gone; the handset reaches the store through
+the link's own export hook, already inside the session lock.
+
+**A stream that is cut cannot take back its 200, so the honesty lives where it can:
+on both sides.** The client compares the file's own promise with the rows that
+arrived — the surface view against its identity row's count, the dive view against
+the `M,` trailer's snapshot and event counts, and a dive with NO trailer row is
+flagged `no trailer row: file truncated` in its own right. The board's half is the
+new `expab=` beat field and the sixth field of `HEAP,` (append-only; a five-field
+`HEAP,` is no longer a legal answer and `web_probe`'s shape gate reddens one). No
+new wire sentence was invented for an abort — inventing a second way to say it is
+how two transports drift.
+
+**The crossing is measured, not remembered.** `test_the_block_crossing_is_measured_
+not_remembered` bisects the fixture's own rows: this firmware's CSV text passes the
+65 536 B block between 914 rows (65 535 B) and 915 rows (65 607 B) — about 6 h 57
+min at the bench's 30 s dive grid. The soak-sized fixture (1400 rows: 51 881 B of
+file, 100 527 B of CSV) put 486 rows PAST the block — the buffered route's answer
+to a dive like that was a 200 whose body stopped at the ruler and said nothing.
+`kExportBlock` stays in the header as the ruler every log artifact in `logs/` is
+graded against, and `test_heapwatch` pins that no route mallocs it any more — a
+constant that measures while a route quietly allocates is the drift that suite
+exists to catch.
+
+**The bench reads the append everywhere.** `soak_logger`, `hw_accept`, `web_storm`
+and `heap_fragment` parse `expab=` (optional group: every pre-P15 leg still
+parses, and absence grades NOT EVALUATED, never a quiet zero); `web_storm`'s flood
+clients now classify each 503 by its body and pair only the memory-worded and
+unworded ones against `expref=`, leaving slot-cap refusals reported but unpaired;
+`web_probe` splits the two vocabularies the same way and refuses to guess a
+bodyless 503 into either bucket. 494 native tests pass in `native` and `native_o2`
+(was 482), the esp32 image builds (Flash 80.0%), and every new contract was
+planted wrong and caught: **18/18** in `logs/p15_mutation_20261129.log`, including
+the window that loses unread bytes, the CRC stop that stops reporting truncation,
+the filler that stops re-asking the dive rule, the uncounted cut, the renumbered
+`HEAP,` line, and the page that stops flagging a missing trailer.
+
+**Not claimed yet: the metal witness.** No leg has run against this firmware. The
+witness is a dive-cycle leg (`web_probe.py --handset /dev/ttyACM1 --dive-cycle
+--export-lock`) plus a heavy-shape leg graded for 0 × `503 "no memory"`, a flat
+`expref=`, and `expab=` counting exactly the dive-edge cut the lock provokes —
+compared against legs d/f/i above. Until it runs, the claim this section may carry
+is "the allocation is gone in code, and its absence is tested", not "the refusals
+are gone on metal".
+
 
 ---
 
@@ -1122,6 +1209,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the board's heap was invisible to everything except a 503 count | `503 "no memory for export"` was the only heap telemetry this bench could see, and it arrived after the allocation had already failed; the web layer kept a minimum (`minFreeHeap()`) that **nothing in the tree called** | **closed 2026-11-29** | one owner (`comms/heapwatch`) for four counters: the `HB` beat's appended `heap=/heapmin=/heapbig=/expref=`, `GET HEAP` on both transports, and a refusal counter sampled at the refusal. Both export routes malloc the header's own `kExportBlock`, and the tools read that constant out of the header. Witnessed as arithmetic on metal (`logs/p12_storm_8c_d_stdout_20261129.log`): block 38 900 against the 65 536 asked, **19 refusals counted and the same 19 seen by clients** | §1 P12 |
 | a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **open (the mechanism), §1 P13** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg | §1 P13 |
 | the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
+| the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (metal witness legs pending) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
 | `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28) | an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
 
 
@@ -2691,6 +2779,7 @@ who has to catch the next one.
 | `tools/heap_fragment.py`'s unwind and AP answers keyed on a phase's **minimum**, and its report contradicted itself | `logs/p13_fragment_20261129_d_stdout.log` prints "does it unwind when the load stops: NO: still under the ruler with no client connected: min 61 428 over 21 beats" and "does taking the AP down free it: YES" **eleven lines after** its own edge table prints `after:end (180 392, 63 580, 86 004, 58)`, and after the beat log shows the last four beats of that window at 110 580 — a phase minimum can sit under the ruler while the whole end of the window is above it, which is the opposite answer to the one printed. The same defect made leg B's capture (after pinned at 42 996) the only one where the AP claim is actually available, and leg D's the one where it is not | the phase table now carries `block tail` (highest block in the phase's last four beats) next to the extremes, and Q2/Q3 are keyed on it; on leg D the tail is a reconstruction from its beat log — its report has no tail column — and with it the two answers become YES and NOT EVALUATED. Pinned by a planted fixture with leg D's own numbers and by mutations M26/M27/M28 in `logs/p13_mutation_20261129.log` |
 | `tools/heap_fragment.py`'s load claim keyed on the failure **errno names**, so a window that answered 96 of 280 was reported as having reached nobody | `logs/p13_fragment_20261129_c_stdout.log` prints `[NOT EVALUATED] the flood actually reached the controller: 24 connects failed with EHOSTUNREACH … the bench's radio was re-armed 1 time(s)` over a counters line reading `answered-200=34, answered-302=18, answered-404=32, answered-503=12` — 96 answers, against `web_storm.py`'s floor of 32 for that shape, whose own docstring says "the floor's only job is to catch the run that reached nobody" | the delivery verdict is keyed on that same floor (imported, not copied), and the errno counts and the re-arm count are printed as what happened inside the window rather than as the verdict. Re-graded on that floor, `c`'s 96 of 280 grades PASS today and `b`'s 32 of 545 — 368 of them `EHOSTUNREACH` — still reddens for missing the floor, not for the errno list (`logs/p13_fragment_20261129_b_stdout.log`). Mutations M20/M21 |
 | the leg's beats and its console lines were stamped by **two different clocks**, and a new check caught it on metal before any answer was drawn from it | `logs/p13_fragment_20261129_f_stdout.log` and `..._g_stdout.log` both print `[FAIL] the ap-down window lies between the console's own radio lines: console says down at 286.32s … ap-down beats taken with the radio back up: [118548.09…, 118553.10…]` — the beats carried raw `time.monotonic()` (33 h of machine uptime) while the log's own stamps were seconds since the reader started. Both legs then answered their two AP questions `NOT EVALUATED`, which is the correct output from wrong input | the beat and the stamp share the reader's zero (`time.monotonic() - t0`), a check scans the reader for it, and mutation M35 puts the raw call back and reddens. The two legs stay as they ran: their load, refusal and phase numbers are good, and their AP answers are not |
+| "both web export routes malloc one contiguous 64 KiB block before reading any flash" — true wherever it was written on 2026-11-29 (§1 P12's and P13's prose, BENCH.md's ruler section, `docs/HANDSET_PROTOCOL.md` §4) | it was true when written and stopped being true the same day: §1 P15 made the routes stream the handset's chunk walk, and the block is now a ruler no allocation asks for. The dated sections keep their sentences as records of what the P12/P13 legs measured; the protocol document and BENCH.md — the live instructions — were re-pointed, and a test now reddens any export route that names `kExportBlock` | §1 P15 |
 | a scan written inside the file it scans passed on the broken file | a whole-file `sed` over `tools/heap_fragment.py` replaced the imported `FIRMWARE_EXPORT_BLOCK` with the literal `65536` — which broke the rule that the ruler has one owner — and the tool's own scan, which was checking that same file, was rewritten by the same `sed` and reported **0 failures**; the leg still ran and graded memory against a retyped constant | the durable guard lives on the other side of the language boundary: `test/test_heapwatch` greps both bench tools and reddens if one stops importing the heap-tail regex, stops applying it, grows a `heapmin=(` regex of its own, or grades memory without `FIRMWARE_EXPORT_BLOCK`. Mutations X1/X3 are probed by that C++ test, not by the tool, and both reddened; the in-file scans that survived now build their needles at runtime so a scan cannot contain the code it looks for
 
 

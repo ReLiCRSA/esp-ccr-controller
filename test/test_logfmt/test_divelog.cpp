@@ -6,6 +6,7 @@
 
 #include "config/defaults.h"   // VBAT_CELLS: this fixture's pack volts follow the chemistry
 #include "deco/zhl16c.h"
+#include "comms/heapwatch.h"   // kExportBlock: the size the buffered export needed
 #include "log/divelog.h"
 #include "log/rowfill.h"
 #include "util/numfmt.h"
@@ -1394,6 +1395,367 @@ void test_a_failed_vote_row_marks_the_held_number_with_existing_bytes() {
         "say FAILED in b1..2, not the healthy default (N3 x N2)");
 }
 
+// ---- the chunked walk: the same rows, read in windows ----------------------
+// Why these exist (docs/REVIEW.md §1 P15): the web's two CSV downloads used to
+// malloc one 65 536 B block (comms/heapwatch.h's kExportBlock), and behind them
+// DiveStore::exportCsv malloc'd the whole dive file. A flooded board lost the
+// first and, for a long dive, could not even open the second: §1 P12's 503s and
+// §1 P13's nine legs, whose flood minima are 12 276…65 524 bytes. The streamed
+// routes read the file in windows instead, so the walk below is now the export
+// path on metal — for the handset's `LOG EXPORT n` too, since the whole-file
+// slurp is gone. What these tests own is the claim the swap rests on: chopping
+// the read up changes nothing about the bytes, and every way a file can end
+// badly still ends the same way.
+namespace {
+
+// A reader that hands back at most `cap` bytes per call — the shape the web's
+// filler is when the socket takes one row at a time. `failuresLeft` answers
+// kReadError once, which is a fact the walk must not confuse with the
+// end of the file.
+struct ChunkReader {
+    const uint8_t* img;
+    size_t len;
+    size_t at;
+    size_t cap;
+    size_t failAfterBytes;   // SIZE_MAX: never fail; N: fail once N bytes are read
+};
+
+size_t chunkRead(void* v, uint8_t* dst, size_t want) {
+    ChunkReader& r = *static_cast<ChunkReader*>(v);
+    if (r.failAfterBytes <= r.at) return kReadError;
+    size_t n = want < r.cap ? want : r.cap;
+    if (n > r.len - r.at) n = r.len - r.at;
+    for (size_t i = 0; i < n; i++) dst[i] = r.img[r.at + i];
+    r.at += n;
+    return n;
+}
+
+void strSink(const char* line, void* v) {
+    static_cast<std::string*>(v)->append(line);
+}
+
+// Everything the chunked walk hands over, in one string. `stOut` gets the final
+// state so a test can ask WHICH fact the walk ended on: exhausted, torn, or a
+// reader that failed.
+std::string chunkCsv(const uint8_t* img, size_t len, size_t cap, DiveCsvState* stOut,
+                     size_t failAfterBytes = ~size_t(0), size_t lineCap = 192) {
+    DiveCsvState st;
+    ChunkReader r{img, len, 0, cap, failAfterBytes};
+    const ByteReader rd{chunkRead, &r};
+    char line[192];
+    std::string all;
+    const size_t cap2 = lineCap > sizeof(line) ? sizeof(line) : lineCap;
+    while (csvRowNext(st, len, rd, line, cap2)) all += line;
+    if (stOut) *stOut = st;
+    return all;
+}
+
+}  // namespace
+
+// The byte-for-byte claim. Same image, same rows, at every window size — and a
+// window smaller than a record, and one larger than the file, because the web
+// asks for chunks of whatever the socket can take.
+void test_chunked_rows_do_not_depend_on_the_window() {
+    static uint8_t img[4096];
+    Snapshot ss[8];
+    for (int i = 0; i < 8; i++) ss[i] = mkSnap(30 * i);
+    const Event es[3] = {{5, EVT_ALARM_RAISED, 1}, {35, EVT_MODE_CHANGE, 2},
+                         {95, EVT_SP_CHANGE, 0}};
+    const size_t len = buildImage(img, ss, 8, es, 3, true);
+
+    std::string ref;
+    const ScanResult sc = emitCsvRows(img, len, strSink, &ref);
+    TEST_ASSERT_TRUE_MESSAGE(sc.headerOk, "fixture did not build a readable dive");
+
+    const size_t caps[] = {1, 2, 3, 7, 16, 17, 36, 37, 64, 65, 127, CSV_WINDOW_BYTES,
+                           CSV_WINDOW_BYTES + 1, 4096};
+    for (size_t c : caps) {
+        DiveCsvState st;
+        const std::string got = chunkCsv(img, len, c, &st);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(ref.c_str(), got.c_str(),
+                                         (std::string("window ") + std::to_string(c) +
+                                          " changed the bytes of the export").c_str());
+        TEST_ASSERT_TRUE_MESSAGE(st.done, "a complete file did not end the walk");
+        TEST_ASSERT_FALSE_MESSAGE(st.truncated,
+                                  "a complete file was reported as torn");
+        TEST_ASSERT_FALSE_MESSAGE(st.readError, "a good read was reported as an error");
+        TEST_ASSERT_TRUE_MESSAGE(st.metaOk, "the trailer row was not handed over");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(sc.snapshots, st.snapshots, "snapshot count moved");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(sc.events, st.events, "event count moved");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)len, (uint32_t)st.consumed,
+                                         "the walk did not consume the whole file");
+        const ScanResult sum = csvRowSummary(st);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(sc.snapshots, sum.snapshots, "summary snapshots");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(sc.events, sum.events, "summary events");
+        TEST_ASSERT_TRUE_MESSAGE(sum.metaOk, "summary lost the trailer");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)len, (uint32_t)sum.bytesConsumed,
+                                         "summary bytes consumed");
+    }
+}
+
+// A torn record must stop the walk exactly where scanRecords stops it, and the
+// rows on either side must be identical: the diver's download and the handset's
+// download of the same damaged dive cannot be two different stories.
+void test_chunked_walk_stops_at_a_corrupt_record_like_the_scan() {
+    static uint8_t img[2048];
+    Snapshot ss[6];
+    for (int i = 0; i < 6; i++) ss[i] = mkSnap(30 * i);
+    const size_t len = buildImage(img, ss, 6, nullptr, 0, true);
+
+    size_t p = HEADER_SIZE;
+    int seen = 0;
+    while (p < len && seen < 3) {
+        const size_t sz = (img[p] == REC_SNAPSHOT) ? SNAPSHOT_SIZE : EVENT_SIZE;
+        p += 1 + sz;
+        seen++;
+    }
+    img[p + 1 + 4] ^= 0x01;   // the 4th snapshot's CRC now fails
+
+    std::string ref;
+    const ScanResult sc = emitCsvRows(img, len, strSink, &ref);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(3, sc.snapshots, "fixture: the scan stops at row 3");
+
+    for (size_t c : {(size_t)1, (size_t)9, CSV_WINDOW_BYTES}) {
+        DiveCsvState st;
+        const std::string got = chunkCsv(img, len, c, &st);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(ref.c_str(), got.c_str(),
+                                         (std::string("a corrupt record at window ") +
+                                          std::to_string(c) + " gave different rows").c_str());
+        TEST_ASSERT_TRUE_MESSAGE(st.done, "the walk kept going past a bad CRC");
+        TEST_ASSERT_TRUE_MESSAGE(st.truncated,
+                                 "bytes after the bad record went unreported as a short file");
+        TEST_ASSERT_FALSE_MESSAGE(st.readError, "a CRC failure is not a reader failure");
+        TEST_ASSERT_FALSE_MESSAGE(st.metaOk, "the trailer of a stopped file was claimed");
+        TEST_ASSERT_EQUAL_INT_MESSAGE(3, st.snapshots, "the walk counted rows it did not emit");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)p, (uint32_t)st.consumed,
+                                         "consumed must be exactly the bytes of the rows handed over");
+    }
+}
+
+// A file that ends inside a record: the rows before it are delivered, the walk
+// says the file was torn, and it does not claim the reader failed.
+void test_chunked_walk_reports_a_torn_tail_as_torn() {
+    static uint8_t img[2048];
+    Snapshot ss[6];
+    for (int i = 0; i < 6; i++) ss[i] = mkSnap(30 * i);
+    const size_t len = buildImage(img, ss, 6, nullptr, 0, true);
+    const size_t cut = len - 20;   // mid-record
+
+    std::string ref;
+    emitCsvRows(img, cut, strSink, &ref);
+
+    DiveCsvState st;
+    const std::string got = chunkCsv(img, cut, 31, &st);
+    TEST_ASSERT_EQUAL_STRING(ref.c_str(), got.c_str());
+    TEST_ASSERT_TRUE_MESSAGE(st.truncated,
+                             "a file ending inside a record read as a complete dive");
+    TEST_ASSERT_FALSE_MESSAGE(st.readError, "a torn tail is not a reader failure");
+    TEST_ASSERT_TRUE(st.done);
+}
+
+// The flash refusing mid-file is a different fact from the file ending, and it
+// is the one that would otherwise look like a shorter dive.
+void test_a_reader_failure_is_not_the_end_of_the_file() {
+    static uint8_t img[4096];
+    Snapshot ss[40];
+    for (int i = 0; i < 40; i++) ss[i] = mkSnap(30 * i);
+    const size_t len = buildImage(img, ss, 40, nullptr, 0, true);
+
+    DiveCsvState st;
+    // Fail in the MIDDLE of the file: the first window is read whole, rows come
+    // out of it, and the failure lands on the refill after that.
+    const std::string got = chunkCsv(img, len, 12, &st, /*failAfterBytes=*/len / 2);
+    TEST_ASSERT_TRUE_MESSAGE(st.readError,
+                             "a failed read was reported as the end of the dive");
+    TEST_ASSERT_TRUE_MESSAGE(!got.empty(),
+                             "the failure came too early to test anything: rows should "
+                             "have arrived before it");
+    TEST_ASSERT_TRUE_MESSAGE(st.done, "a failed read left the walk running");
+    TEST_ASSERT_TRUE_MESSAGE(st.consumed < len, "a failed read claimed the whole file");
+
+    // Whatever arrived is an exact prefix of the good export: in order, whole,
+    // no half row and no re-ordered row.
+    std::string ref;
+    emitCsvRows(img, len, strSink, &ref);
+    TEST_ASSERT_TRUE_MESSAGE(got.size() < ref.size(), "the failure did not cut the export");
+    TEST_ASSERT_EQUAL_MESSAGE(0, (int)ref.compare(0, got.size(), got),
+                              "a reader failure scrambled the rows that did arrive");
+    const ScanResult sum = csvRowSummary(st);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, sum.metaOk, "the trailer of an unread file was claimed");
+}
+
+// A row that does not fit the caller's buffer ends the stream; it never arrives
+// cut in half. Same rule test_rows_refuse_rather_than_truncate holds the
+// buffered writers to, now graded on the streamed one.
+void test_a_row_that_will_not_fit_ends_the_stream_unhalfed() {
+    static uint8_t img[2048];
+    Snapshot ss[4];
+    for (int i = 0; i < 4; i++) ss[i] = mkSnap(30 * i);
+    const size_t len = buildImage(img, ss, 4, nullptr, 0, true);
+
+    DiveCsvState st;
+    const std::string got = chunkCsv(img, len, 40, &st, /*failuresLeft=*/0, /*lineCap=*/40);
+    TEST_ASSERT_EQUAL_MESSAGE(0, (int)got.size(),
+                              "a 40-byte row buffer produced a partial row: the identity "
+                              "line alone is longer than that, so nothing should have come out");
+    TEST_ASSERT_TRUE(st.done);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, st.snapshots,
+                                  "rows were counted but never handed over");
+}
+
+// The number the streamed change is justified by, measured with the firmware's
+// own row formatter rather than remembered: a dive the soak legs actually
+// record is bigger than the block the web used to accumulate into, and bigger
+// than the file cap the whole-file slurp refused. Before 2026-11-29 that dive
+// answered a short file with no word about it, or `no such dive`.
+void test_a_soak_sized_dive_does_not_fit_the_buffered_shape() {
+    constexpr int kRows = 1400;   // the soak legs recorded 642..1684 rows
+    static uint8_t img[80 * 1024];
+    static Snapshot ss[kRows];
+    for (int i = 0; i < kRows; i++) ss[i] = mkSnap(30 * i);
+    const size_t len = buildImage(img, ss, kRows, nullptr, 0, true);
+
+    // Over the cap dive_store.cpp put on the whole-file slurp (48 KB): that
+    // file was refused outright, `no such dive`, readable the whole time.
+    TEST_ASSERT_TRUE_MESSAGE(len > 48u * 1024u,
+                             "fixture is no longer a dive the old slurp cap refused");
+
+    std::string ref;
+    const ScanResult sc = emitCsvRows(img, len, strSink, &ref);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(kRows, sc.snapshots, "fixture rows");
+    TEST_ASSERT_TRUE_MESSAGE(ref.size() > comms::heapwatch::kExportBlock,
+                             "this dive's CSV text no longer exceeds the block the web "
+                             "routes used to malloc: the crossing this change is about "
+                             "needs a bigger fixture, not a passing test");
+
+    // The buffered route's answer for that dive: the block fills and the rest
+    // of the rows are dropped, silently, with a 200 and a Content-Disposition.
+    std::string intoBlock;
+    size_t dropped = 0;
+    {
+        ChunkReader r{img, len, 0, CSV_WINDOW_BYTES, ~size_t(0)};
+        const ByteReader rd{chunkRead, &r};
+        DiveCsvState st;
+        char line[192];
+        while (csvRowNext(st, len, rd, line, sizeof(line))) {
+            const size_t n = std::strlen(line);
+            if (intoBlock.size() + n <= comms::heapwatch::kExportBlock) intoBlock.append(line);
+            else dropped++;
+        }
+    }
+    TEST_ASSERT_TRUE_MESSAGE(dropped > 0,
+                             "the 64 KB block absorbed a whole soak dive: the buffered "
+                             "route is not the failure this change claims to fix");
+
+    // The streamed walk hands over all of it, in the same order.
+    DiveCsvState st;
+    const std::string got = chunkCsv(img, len, CSV_WINDOW_BYTES, &st);
+    TEST_ASSERT_EQUAL_STRING(ref.c_str(), got.c_str());
+    TEST_ASSERT_FALSE_MESSAGE(st.truncated, "a complete dive reported as torn");
+    std::printf("soak-sized dive: %d rows, %u B of file, %u B of CSV, "
+                "%u rows past the %u B block\n",
+                kRows, (unsigned)len, (unsigned)ref.size(), (unsigned)dropped,
+                (unsigned)comms::heapwatch::kExportBlock);
+}
+
+// The crossing, measured instead of remembered. The buffered route's failure
+// began at a row count, and that count is a property of the row formatter:
+// widen a column and it moves. So the test finds it by bisection over the
+// fixture's own rows and pins the number; the review and BENCH.md quote it. A
+// row shape that moves the crossing turns this red, which is the point — the
+// doc number changes on purpose, not by deletion.
+void test_the_block_crossing_is_measured_not_remembered() {
+    // 2026-11-29, this fixture's rows. Deliberately exact: see the message.
+    constexpr int kMeasuredCrossRows = 915;
+
+    static uint8_t img[100 * 1024];
+    static Snapshot ss[2000];
+    for (int i = 0; i < 2000; i++) ss[i] = mkSnap(30 * i);
+
+    auto csvBytes = [&](int rows) -> size_t {
+        const size_t len = buildImage(img, ss, rows, nullptr, 0, true);
+        std::string out;
+        emitCsvRows(img, len, strSink, &out);
+        return out.size();
+    };
+    TEST_ASSERT_TRUE_MESSAGE(csvBytes(2000) > comms::heapwatch::kExportBlock,
+                             "the fixture no longer reaches the export block: this test "
+                             "cannot find a crossing it is supposed to pin");
+    TEST_ASSERT_TRUE_MESSAGE(csvBytes(1) < comms::heapwatch::kExportBlock,
+                             "fixture: one row cannot already exceed the block");
+
+    int lo = 1, hi = 2000;   // lo stays under the block, hi stays over it
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) / 2;
+        if (csvBytes(mid) > comms::heapwatch::kExportBlock) hi = mid;
+        else lo = mid;
+    }
+    std::printf("the dive CSV passes the %u B export block between %d rows (%u B) and "
+                "%d rows (%u B)\n",
+                (unsigned)comms::heapwatch::kExportBlock, lo, (unsigned)csvBytes(lo), hi,
+                (unsigned)csvBytes(hi));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(kMeasuredCrossRows, hi,
+                                  "the block crossing moved: the row formatter changed "
+                                  "width, so the number the review and BENCH.md quote has "
+                                  "to change with it — say the new number, do not widen "
+                                  "this assertion");
+}
+
+// The surface log's walk: identity row, one row per record, and the same stop
+// rule when a record will not decode. The surface log has no handset command, so
+// this is the only reader its download has.
+void test_surface_rows_are_the_identity_row_then_the_records() {
+    static uint8_t img[8 * logfmt::SURFACE_RECORD_SIZE];
+    const int n = 5;
+    for (int i = 0; i < n; i++) {
+        SurfaceRecord r{};
+        r.seq = (uint32_t)(10 + i);
+        r.epoch = 1700000000u + 60u * (uint32_t)i;
+        r.id = 7;   // cal_air
+        r.value = 2;
+        r.samples = 3;
+        packSurface(r, img + (size_t)i * SURFACE_RECORD_SIZE);
+    }
+    const size_t len = (size_t)n * SURFACE_RECORD_SIZE;
+
+    SurfaceCsvState st;
+    st.total = n;          // what the caller counted at open, as the route does
+    st.seqLo = 10;
+    st.seqHi = 10 + n - 1;
+    ChunkReader r{img, len, 0, 5, ~size_t(0)};   // window smaller than one record
+    const ByteReader rd{chunkRead, &r};
+    char line[192];
+    std::string all;
+    while (surfaceCsvRowNext(st, rd, line, sizeof(line))) all += line;
+
+    const char* head = "SURFACE,1,5,10,14\n";
+    TEST_ASSERT_EQUAL_MESSAGE(0, (int)std::strncmp(all.c_str(), head, std::strlen(head)),
+                              (std::string("surface identity row wrong: ") + all.substr(0, 40)).c_str());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(n, st.emitted, "records emitted");
+    TEST_ASSERT_TRUE_MESSAGE(st.done, "the walk did not end");
+    TEST_ASSERT_FALSE_MESSAGE(st.readError, "a complete log reported a reader failure");
+    int rcount = 0;
+    for (size_t p = 0; p < all.size(); p++)
+        if (all[p] == 'R' && (p == 0 || all[p - 1] == '\n')) rcount++;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(n, rcount, "R rows in the stream");
+
+    // A torn tail: the count in the identity row stays the count the file made
+    // when it opened, and the rows stop short — which is what lets the page say
+    // "header says 5 records, 3 arrived".
+    SurfaceCsvState st2;
+    st2.total = n;
+    st2.seqLo = 10;
+    st2.seqHi = 10 + n - 1;
+    ChunkReader r2{img, len - 10, 0, 9, ~size_t(0)};
+    const ByteReader rd2{chunkRead, &r2};
+    std::string all2;
+    while (surfaceCsvRowNext(st2, rd2, line, sizeof(line))) all2 += line;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(4, st2.emitted, "one record short of the count");
+    TEST_ASSERT_TRUE_MESSAGE(st2.done, "the surface walk did not stop at the torn tail");
+    TEST_ASSERT_TRUE_MESSAGE(std::strstr(all2.c_str(), "SURFACE,1,5,10,14") != nullptr,
+                             "a short surface file lost the count that says it is short");
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_snapshot_roundtrip_and_size);
@@ -1418,6 +1780,14 @@ int main() {
     RUN_TEST(test_rows_refuse_rather_than_truncate);
     RUN_TEST(test_both_export_paths_are_the_same_bytes);
     RUN_TEST(test_pack_image_refuses_a_short_buffer);
+    RUN_TEST(test_chunked_rows_do_not_depend_on_the_window);
+    RUN_TEST(test_chunked_walk_stops_at_a_corrupt_record_like_the_scan);
+    RUN_TEST(test_chunked_walk_reports_a_torn_tail_as_torn);
+    RUN_TEST(test_a_reader_failure_is_not_the_end_of_the_file);
+    RUN_TEST(test_a_row_that_will_not_fit_ends_the_stream_unhalfed);
+    RUN_TEST(test_a_soak_sized_dive_does_not_fit_the_buffered_shape);
+    RUN_TEST(test_surface_rows_are_the_identity_row_then_the_records);
+    RUN_TEST(test_the_block_crossing_is_measured_not_remembered);
     RUN_TEST(test_surface_record_roundtrip_and_stride);
     RUN_TEST(test_surface_record_offsets_are_the_documented_bytes);
     RUN_TEST(test_surface_record_crc_and_version_gates);

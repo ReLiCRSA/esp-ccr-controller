@@ -253,42 +253,58 @@ int DiveStore::list(int* slotOut, uint32_t* mtimeOut, uint32_t* seqOut,
 
 namespace {
 
-// Dive files are ~15 KB/hour by design; a whole file fits a one-shot heap
-// buffer with room to spare. Export runs only on request (handset/web at
-// the surface), never during control, so a temporary allocation is safe.
-constexpr size_t kMaxFile = 48 * 1024;
-
-bool slurp(const char* path, uint8_t*& buf, size_t& len) {
-    File f = LittleFS.open(path, "r");
-    if (!f) return false;
-    const size_t sz = (size_t)f.size();
-    buf = nullptr;
-    len = 0;
-    if (sz == 0 || sz > kMaxFile) { f.close(); return false; }
-    buf = (uint8_t*)malloc(sz);
-    if (!buf) { f.close(); return false; }
-    if (f.read(buf, sz) != (int)sz) { free(buf); buf = nullptr; f.close(); return false; }
-    f.close();
-    len = sz;
-    return true;
+// Sequential read through an open file, the shape logfmt's chunked walks drive.
+// A short read is the end of the file; a NEGATIVE one is the filesystem saying
+// no, and those are different facts — a dive download that stopped because the
+// flash failed must not look like a dive that ended.
+size_t fileRead(void* ctx, uint8_t* dst, size_t want) {
+    File& f = *static_cast<File*>(ctx);
+    const int n = f.read(dst, want);
+    if (n < 0) return logfmt::kReadError;
+    return static_cast<size_t>(n);
 }
 
 } // namespace
 
-int DiveStore::exportCsv(int slot, void (*sink)(const char*, void*), void* ctx) const {
-    if (!mounted_ || slot < 1 || slot > kMaxDives) return -1;
+bool DiveStore::openRead(int slot, File& out, size_t& len) const {
+    if (!mounted_ || slot < 1 || slot > kMaxDives) return false;
     char p[24];
     pathFor(slot, p, sizeof(p));
-    uint8_t* img = nullptr;
+    out = LittleFS.open(p, "r");
+    if (!out) return false;
+    len = static_cast<size_t>(out.size());
+    if (len == 0) { out.close(); return false; }
+    return true;
+}
+
+int DiveStore::exportCsv(int slot, void (*sink)(const char* line, void* ctx), void* ctx) const {
+    File f;
     size_t len = 0;
-    if (!slurp(p, img, len)) return -1;
+    if (!openRead(slot, f, len)) return -1;
 
     // One canonical row formatter for the whole project (see logfmt's CSV
     // section): the handset's `LOG EXPORT n` and the web's `/dive/<n>.csv` are
     // the same bytes out of the same code. They were two writers with two
     // different shapes until 2026-11-23, and the bench check that claimed they
     // matched had never compared them.
-    const logfmt::ScanResult sc = logfmt::emitCsvRows(img, len, sink, ctx);
-    free(img);
+    //
+    // The file is walked in windows now (logfmt::csvRowNext) instead of being
+    // slurped into one malloc'd image: the old shape asked for the whole file —
+    // up to 48 KB — on top of the web layer's own 64 KB block, and a dive longer
+    // than that cap answered `no such dive` for a file that was sitting there
+    // readable. docs/REVIEW.md §1 P15.
+    //
+    // The state is static, not a stack temporary: DiveCsvState carries the read
+    // window, and this runs on the command task whose free stack the `u2stk=`
+    // field watches. One handset export at a time is already true — every
+    // command-path entry takes the session lock — so one instance cannot be
+    // entered twice; the web's streams have their own.
+    static logfmt::DiveCsvState st;
+    st = logfmt::DiveCsvState{};
+    const logfmt::ByteReader rd{fileRead, &f};
+    char line[192];   // the widest row this codec can produce (see test_logfmt)
+    while (logfmt::csvRowNext(st, len, rd, line, sizeof(line))) sink(line, ctx);
+    f.close();
+    const logfmt::ScanResult sc = logfmt::csvRowSummary(st);
     return sc.headerOk ? sc.snapshots + sc.events : -1;
 }

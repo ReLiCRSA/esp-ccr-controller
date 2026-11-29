@@ -71,12 +71,20 @@ public:
     /// `seq 41..300` with 256 records says 44 went, `1..256` says nothing did.
     bool seqRange(uint32_t& lo, uint32_t& hi) const;
 
-    /// Streams the whole log through a line sink: identity row first, then one
-    /// `R,` row per record, oldest first. Returns the records emitted (0 for an
-    /// empty or absent log), or -1 if the file could not be opened at all.
-    int exportCsv(void (*sink)(const char* line, void* ctx), void* ctx) const;
+    /// Opens the log for a CHUNKED read (logfmt::surfaceCsvRowNext) and reports
+    /// its byte length. The caller owns the handle and must close it; the path
+    /// scheme stays in this class either way.
+    bool openRead(File& out, size_t& len) const;
+
+    /// Successful compactions since this object was created. A streamed read
+    /// compares this with the value it saw at open: compaction rewrites the file
+    /// from the front, so rows already sent and rows about to be sent would then
+    /// describe different records, and the stream stops instead of mixing them
+    /// (web_server.cpp, docs/REVIEW.md §1 P15).
+    uint32_t compactions() const { return compactions_; }
 
 private:
+    uint32_t compactions_ = 0;   // successful rewrites, for the streamed reader
     static constexpr const char* kPath = "/surface.bin";
     static constexpr const char* kTmpPath = "/surface.tmp";
 

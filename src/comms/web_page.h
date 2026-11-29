@@ -694,9 +694,26 @@ function showDive(slot){
     });
     if(!snaps.length){ v.innerHTML="dive "+slot+": no readable records"; return; }
     var h="<h3 style='margin-top:0'>dive "+slot+"</h3><canvas id='cv"+slot+"'></canvas>";
+    // The trailer row is the file's promise about itself: the firmware writes
+    // M, LAST, and it carries the snapshot and event counts of the whole dive
+    // (grammar: divelog.cpp metaCsvLine, f[7] snapshots f[8] events). Since
+    // 2026-11-29 the download streams instead of accumulating one block, so a
+    // stream cut mid-file arrives 200-ok with rows and no trailer, or a trailer
+    // whose counts exceed what arrived. Both are the file saying it is short,
+    // and both must say so here: a short list shown as the truth is the failure.
+    var bad="";
+    if(meta){
+      var ms=+meta[7], me=+meta[8];
+      if(ms!==snaps.length||me!==evts.length)
+        bad=" &#183; <b>trailer says "+(ms+me)+" records, "+(snaps.length+evts.length)+
+            " arrived: file truncated</b>";
+    } else {
+      bad=" &#183; <b>no trailer row: file truncated</b>";
+    }
     if(meta) h+="<div class='hint'>duration "+Math.round(+meta[1]/60)+" min &#183; max "+
       (+meta[2]/100).toFixed(1)+" m &#183; ppO2 "+(+meta[3]/1000).toFixed(2)+" .. "+
       (+meta[4]/1000).toFixed(2)+" &#183; pulses "+meta[5]+" &#183; CNS peak "+meta[6]+"%</div>";
+    h+="<div class='hint'>"+snaps.length+" sample rows &#183; "+evts.length+" verdict rows"+bad+"</div>";
     // Verdicts in file order — which is occurrence order (the dive-file
     // grader pins the file's E, rows against the wire's sequence, so the
     // page may trust "after the failure came the lift" without sorting).

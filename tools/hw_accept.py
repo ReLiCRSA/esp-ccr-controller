@@ -199,13 +199,14 @@ PROTOCOL_CHECKS = [
     ("GET HIST", r"^(HIST,|ERR no histogram)", "histogram answer, or the truth",
      "family:^HIST,"),
     ("GET FAULT", r"^FAULT,", "fuse/stuck-open/duty on request"),
-    # The memory behind a refused web export (docs/REVIEW.md §1 P12). The matrix
-    # asks for the SHAPE; grade_heap joins the four numbers against the console's
-    # own HB tail, which is the only way to catch the failure this item is about:
-    # a web layer that answers heap out of its own private copy is exactly what
-    # `minFreeHeap()` was, and it is invisible on either transport alone.
-    ("GET HEAP", r"^HEAP,\d+,\d+,\d+,\d+$",
-     "free / floor / biggest block / export refusals, on request"),
+    # The memory behind a refused web export (docs/REVIEW.md §1 P12), and the
+    # streams the board cut mid-download (§1 P15). The matrix asks for the SHAPE;
+    # grade_heap joins the numbers against the console's own HB tail, which is
+    # the only way to catch the failure this item is about: a web layer that
+    # answers heap out of its own private copy is exactly what `minFreeHeap()`
+    # was, and it is invisible on either transport alone.
+    ("GET HEAP", r"^HEAP,\d+,\d+,\d+,\d+,\d+$",
+     "free / floor / biggest block / export refusals / export aborts, on request"),
     # Which chip owns depth, and whether the control path is using it (2026-11-25).
     # The matrix only asks for the SHAPE; the meaning is graded against the boot
     # announce in grade_depth_source below, because `1,1,1,0,...` says nothing until
@@ -434,28 +435,37 @@ HB_RAIL_RE = re.compile(r"vrail=([\d.]+) railstate=(\d)")
 
 # docs/REVIEW.md §1 P12, appended after railstate= under the same append-only
 # rule. `heap` is free bytes at the beat, `heapmin` the lowest free this boot has
-# been seen to hold, `heapbig` the biggest CONTIGUOUS free block, and `expref` the
-# web exports refused for want of memory since this boot.
+# been seen to hold, `heapbig` the biggest CONTIGUOUS free block, `expref` the
+# web exports refused, and — appended the same day under §1 P15 — `expab`, the
+# export STREAMS the board cut short after the 200 was already on the wire: a
+# dive edge reaching a dive-file read, or a surface compaction moving records
+# under one.
 #
-# `heapbig` is the number the finding turns on. Both web export routes malloc one
-# contiguous block (src/comms/heapwatch.h's kExportBlock, which
-# firmware_export_block() below reads out of that header), so a beat whose
-# heapbig is under that block is a beat where a diver's phone was going to be
-# refused — whether or not anyone was there to see the 503. `expref` is the
-# refusal itself arriving on the console a soak reads, which until 2026-11-29 it
-# never did: the floods of 2026-11-28/29 refused dive and surface CSVs and the
-# console beside them said nothing about memory.
+# `heapbig` is the number the §1 P12 finding turned on: both web export routes
+# then malloc'd one contiguous block (src/comms/heapwatch.h's kExportBlock,
+# which firmware_export_block() below reads out of that header), so a beat whose
+# heapbig was under that block was a beat where a diver's phone was going to be
+# refused. §1 P15 removed the allocation — the routes stream — but the ruler
+# stays: a headroom number graded against a fixed size is the only reason the
+# nine legs of §1 P13 are comparable, and hw_accept keeps reddening a board with
+# less headroom than that. Since P15 `expref` should stay flat where the floods
+# of 2026-11-28/29 made it climb; `expab` is the same honesty one level later,
+# because a stream that is cut cannot take back its status code. The `expab`
+# group is OPTIONAL: every pre-P15 artifact in logs/ carries no `expab=` and
+# must still parse.
 #
 # What this regex does NOT claim: that one line's four numbers are one instant.
 # heapwatch.cpp documents that a lower sample can be stored before its floor
 # lands, so a line can briefly carry heapmin above heap; grade_heap() tolerates
 # that on a single line and grades the TREND (a floor that rises across beats is
 # not a floor).
-HB_HEAP_RE = re.compile(r"heap=(\d+) heapmin=(\d+) heapbig=(\d+) expref=(\d+)")
+HB_HEAP_RE = re.compile(
+    r"heap=(\d+) heapmin=(\d+) heapbig=(\d+) expref=(\d+)(?: expab=(\d+))?")
 
-# `GET HEAP` on the handset: the same four numbers, from the same counters, over
-# the other transport. Shape here, meaning in grade_heap.
-HEAP_REPLY_RE = re.compile(r"^HEAP,(\d+),(\d+),(\d+),(\d+)$")
+# `GET HEAP` on the handset: the same numbers, from the same counters, over the
+# other transport. Six fields since §1 P15 — five is no longer a legal answer,
+# which is exactly what the shape grade is for. Meaning in grade_heap.
+HEAP_REPLY_RE = re.compile(r"^HEAP,(\d+),(\d+),(\d+),(\d+),(\d+)$")
 
 # The stall -> expiry interval measured on the controller 2026-11-27 with
 # env:esp32_twdtmeasure / env:esp32_twdtmask (BENCH.md): 3061 and 3011 ms with
@@ -2941,16 +2951,21 @@ def grade_heap(lines, pairs=()):
     for l in lines:
         m = HB_HEAP_RE.search(l)
         if m:
-            free, floor, block, refusals = (int(x) for x in m.groups())
-            beats.append((free, floor, block, refusals))
+            free, floor, block, refusals, aborts = m.groups()
+            # `expab=` absent (a pre-§1 P15 leg) is not zero: it is unknown, and
+            # the abort grade says so instead of certifying a number nobody sent.
+            beats.append((int(free), int(floor), int(block), int(refusals),
+                          int(aborts) if aborts is not None else None))
     if not beats:
         return [("HB reports the memory picture (heap/heapmin/heapbig/expref)", False,
                  "no HB line carries the §1 P12 tail: a refused export is invisible "
                  "on a soak or an acceptance capture again") ]
 
-    free_l, floor_l, block_l, ref_l = list(zip(*beats))
+    free_l, floor_l, block_l, ref_l, ab_l = list(zip(*beats))
     min_block, min_free = min(block_l), min(free_l)
     max_ref = max(ref_l)
+    abort_seen = [a for a in ab_l if a is not None]
+    max_ab = max(abort_seen) if abort_seen else None
 
     checks.append((f"every HB beat carries the heap tail ({len(beats)} beats)",
                    True, f"{len(beats)} beats sampled"))
@@ -2972,8 +2987,20 @@ def grade_heap(lines, pairs=()):
                    "nobody else could read"))
 
     checks.append((f"expref= export refusals == 0 (max seen {max_ref})", max_ref == 0,
-                   "a web export was refused for want of memory during this run: the "
-                   "dive file the page asked for did not arrive"))
+                   "a web export was refused during this run: since §1 P15 the only "
+                   "refusal left is the chunked-response object itself not fitting — "
+                   "the file downloads no longer ask for a block"))
+    if max_ab is None:
+        checks.append(("expab= present on the beats", False,
+                       "no beat carried `expab=`: this capture predates §1 P15, so a "
+                       "download the board cut mid-stream is unmeasurable in it — on a "
+                       "post-P15 flash the field is always there, and its absence on a "
+                       "new capture is a firmware regression"))
+    else:
+        checks.append((f"expab= export streams cut mid-download == 0 (max seen {max_ab})",
+                       max_ab == 0,
+                       "a CSV download was cut after its 200: the client sees a short "
+                       "file, and the board's only proof it said so is this counter"))
 
     if FIRMWARE_EXPORT_BLOCK is None:
         checks.append(("export block readable from src/comms/heapwatch.h", False,
@@ -2996,11 +3023,11 @@ def grade_heap(lines, pairs=()):
     else:
         reply = next((l for l in (asks[0][1] or []) if HEAP_REPLY_RE.match(l)), None)
         if reply is None:
-            checks.append(("the handset's GET HEAP answers four numbers", False,
+            checks.append(("the handset's GET HEAP answers six numbers", False,
                            f"replies were {asks[0][1][:2]}"))
         else:
-            h_free, h_floor, h_block, h_ref = (int(x) for x in
-                                               HEAP_REPLY_RE.match(reply).groups())
+            h_free, h_floor, h_block, h_ref, h_ab = (
+                int(x) for x in HEAP_REPLY_RE.match(reply).groups())
             first_floor, last_floor = floor_l[0], floor_l[-1]
             checks.append((f"the handset's heap floor is bracketed by the beats "
                            f"({first_floor} >= {h_floor} >= {last_floor})",
@@ -3012,6 +3039,12 @@ def grade_heap(lines, pairs=()):
                            f"({h_ref} == {max_ref})", h_ref == max_ref,
                            "an export refused on the web is not counted where the "
                            "handset can read it: the failure is invisible again"))
+            checks.append((f"the handset sees the same export-abort count "
+                           f"({h_ab} == {max_ab})",
+                           max_ab is None or h_ab == max_ab,
+                           "a stream the board cut is counted on one transport only: "
+                           "§1 P15's honesty claim is that a cut download is visible, "
+                           "and a counter the handset cannot read is half a claim"))
             checks.append((f"the handset's block <= free ({h_block} <= {h_free})",
                            h_block <= h_free, "one transport's heap numbers are physics-"
                            "impossible"))
@@ -3030,16 +3063,18 @@ def selftest_heap():
     the firmware's own export block as the threshold, a planted 41 000 B block must
     redden the beat-vs-block check and nothing else.
     """
-    def beat(free=181234, floor=96000, block=70000, ref=0):
+    def beat(free=181234, floor=96000, block=70000, ref=0, ab=0, p15=True):
+        tail = f"heap={free} heapmin={floor} heapbig={block} expref={ref}"
+        if p15:                     # a pre-§1 P15 beat carries no expab=
+            tail += f" expab={ab}"
         return ("HB st=1 c0=1515 c1=1518 c2=1524 fresh=111 smp=30 i2cerr=0 rec=0 "
                 "vbat=1.56 stale=0 batlow=0 vote=1.320 sp=1.30 al=0x0000 mode=0 "
                 "pulses=4 sol=0 ctrl=1 stk=1408 u2stk=1536 worst=45 logskip=0 "
-                "surfskip=0 contskip=0 cfggen=4/4 vrail=11.90 railstate=0 "
-                f"heap={free} heapmin={floor} heapbig={block} expref={ref}")
+                "surfskip=0 contskip=0 cfggen=4/4 vrail=11.90 railstate=0 " + tail)
 
     honest = [beat(), beat(free=176000, floor=91000, block=68000),
               beat(free=180000, floor=91000, block=71000)]
-    honest_pairs = [("GET HEAP", ["HEAP,178000,91000,69000,0"])]
+    honest_pairs = [("GET HEAP", ["HEAP,178000,91000,69000,0,0"])]
 
     cases = [
         ("an honest boot: three beats, the handset's floor inside the bracket",
@@ -3052,20 +3087,33 @@ def selftest_heap():
         ("the floor rises between beats: two counters, not one",
          [beat(floor=96000), beat(floor=99000)], honest_pairs, "heapmin never rises"),
         ("an export was refused and the run still calls itself clean",
-         [beat(ref=2)], [("GET HEAP", ["HEAP,178000,91000,69000,2"])],
+         [beat(ref=2)], [("GET HEAP", ["HEAP,178000,91000,69000,2,0"])],
          "export refusals == 0"),
+        ("a download was cut mid-stream and the run still calls itself clean",
+         [beat(ab=1)], [("GET HEAP", ["HEAP,178000,91000,69000,0,1"])],
+         "cut mid-download == 0"),
+        ("the handset does not see the abort the console counted",
+         [beat(ab=2)], [("GET HEAP", ["HEAP,178000,91000,69000,0,0"])],
+         "same export-abort count"),
+        ("a GET HEAP answer that kept the old five-field shape",
+         honest, [("GET HEAP", ["HEAP,178000,91000,69000,0"])],
+         "answers six numbers"),
+        ("a pre-P15 capture: no expab= anywhere, so a cut stream is unmeasurable",
+         [beat(p15=False)], [("GET HEAP", ["HEAP,178000,91000,69000,0"])],
+         "expab= present on the beats"),
         (f"a beat whose biggest block is under the firmware's export block: the 503 "
          f"is arithmetic, not a maybe",
          [beat(block=41000)], honest_pairs, "biggest free block >="),
         ("the handset answers a floor no beat ever showed: two heap owners",
-         honest, [("GET HEAP", ["HEAP,178000,150000,69000,0"])], "is bracketed by the beats"),
+         honest, [("GET HEAP", ["HEAP,178000,150000,69000,0,0"])],
+         "is bracketed by the beats"),
         ("the handset does not see the refusal the console does",
-         [beat(ref=3)], [("GET HEAP", ["HEAP,178000,91000,69000,0"])],
+         [beat(ref=3)], [("GET HEAP", ["HEAP,178000,91000,69000,0,0"])],
          "same export-refusal count"),
         ("the matrix never asks GET HEAP: the join quietly stopped running",
          honest, [("GET FAULT", ["FAULT,0,0,0.0"])], "the handset asks GET HEAP"),
         ("the matrix asks and the board answers something else",
-         honest, [("GET HEAP", ["ERR unknown key"])], "answers four numbers"),
+         honest, [("GET HEAP", ["ERR unknown key"])], "answers six numbers"),
         ("a beat reports 0, which heapwatch means as 'never sampled'",
          [beat(free=0, floor=0, block=0)], honest_pairs, "reported 0 memory"),
     ]
@@ -3108,12 +3156,17 @@ def selftest_heap():
     under = block_check([beat(block=FIRMWARE_EXPORT_BLOCK - 1)])
     checks.append(("...and one byte under it reddens",
                    len(under) == 1 and not under[0][0], under))
-    # HB_HEAP_RE's group ORDER is the wire's: (free, floor, block, refusals). The
-    # physics checks depend on it — swap block and free in the regex and
-    # "block never exceeds free" compares two numbers it did not read.
+    # HB_HEAP_RE's group ORDER is the wire's: (free, floor, block, refusals,
+    # aborts). The physics checks depend on it — swap block and free in the
+    # regex and "block never exceeds free" compares two numbers it did not read.
     m = HB_HEAP_RE.search("… heap=181234 heapmin=96000 heapbig=70000 expref=5")
-    checks.append(("HB_HEAP_RE's groups are free, floor, block, refusals — in that order",
-                   bool(m) and m.groups() == ("181234", "96000", "70000", "5"),
+    checks.append(("HB_HEAP_RE's groups are free, floor, block, refusals, aborts — "
+                   "in that order, and a pre-P15 line parses with aborts=None",
+                   bool(m) and m.groups() == ("181234", "96000", "70000", "5", None),
+                   f"got {m.groups() if m else None}"))
+    m = HB_HEAP_RE.search("… heap=181234 heapmin=96000 heapbig=70000 expref=5 expab=2")
+    checks.append(("HB_HEAP_RE reads the appended expab=",
+                   bool(m) and m.groups() == ("181234", "96000", "70000", "5", "2"),
                    f"got {m.groups() if m else None}"))
     # And the phase is actually wired into the live run: a grader nobody calls is
     # how a soak passes next to a heap nobody read.
@@ -3238,9 +3291,13 @@ def selftest_soak_contract():
     # prints now; line_e is what it printed between batch E and now, and a soak
     # that straddles THAT flash must still read every line it can.
     line_p12 = line_e + " heap=181234 heapmin=96000 heapbig=70000 expref=0"
+    # §1 P15 (also 2026-11-29): `expab=`, the streams cut after the 200. Same
+    # append-only rule, same pinning: both copies of the contract must read it.
+    line_p15 = line_p12 + " expab=2"
     for name, line in (("batch-E line (rail tail present)", line_e),
                        ("pre-batch-E line (no rail tail)", line_pre),
-                       ("§1 P12 line (heap tail present)", line_p12)):
+                       ("§1 P12 line (heap tail present)", line_p12),
+                       ("§1 P15 line (heap tail carries expab)", line_p15)):
         mh, ms = HB_RE.match(line), soak_logger.HB_RE.match(line)
         checks.append((f"both HB_RE copies parse the {name}",
                        bool(mh and ms),
@@ -3283,9 +3340,18 @@ def selftest_soak_contract():
                    == ("181234", "96000", "70000", "0"),
                    "the heap tail matched but was not captured"))
     mhb = HB_HEAP_RE.search(line_p12)
-    checks.append(("hw_accept's HB_HEAP_RE reads the same four numbers",
-                   bool(mhb) and mhb.groups() == ("181234", "96000", "70000", "0"),
+    checks.append(("hw_accept's HB_HEAP_RE reads the same four numbers, and no phantom "
+                   "fifth on a pre-P15 line",
+                   bool(mhb) and mhb.groups() == ("181234", "96000", "70000", "0", None),
                    "hw_accept's copy of the heap contract drifted from soak_logger's"))
+    m5 = soak_logger.HB_RE.match(line_p15)
+    checks.append(("soak_logger captures expab= from the §1 P15 line",
+                   bool(m5) and grp(m5, 20) == "2",
+                   "the §1 P15 append matched but was not captured, or moved a group"))
+    mhb5 = HB_HEAP_RE.search(line_p15)
+    checks.append(("hw_accept's HB_HEAP_RE reads expab= too",
+                   bool(mhb5) and mhb5.groups() == ("181234", "96000", "70000", "0", "2"),
+                   "the two HB heap parsers drifted on the append"))
     m4 = soak_logger.HB_RE.match(line_e)
     checks.append(("soak_logger reports no heap tail on a pre-P12 line",
                    bool(m4) and grp(m4, 16) is None,

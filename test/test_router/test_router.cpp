@@ -843,21 +843,24 @@ void test_get_heap_answers_the_samples_on_the_wire() {
     // Never sampled: 0 means "no sample since this boot", the same convention as
     // GET TIME's epoch 0. It must not invent a floor.
     b.run("GET HEAP", r);
-    TEST_ASSERT_TRUE_MESSAGE(has(r, "HEAP,0,0,0,0"),
+    TEST_ASSERT_TRUE_MESSAGE(has(r, "HEAP,0,0,0,0,0"),
                              "an un-sampled GET HEAP invented memory numbers");
 
     comms::heapwatch::note(181234u, 70000u);
     comms::heapwatch::note(96000u, 41000u);
     comms::heapwatch::noteExportRefusal();
+    comms::heapwatch::noteExportAborted();     // §1 P15's sixth field
+    comms::heapwatch::noteExportAborted();
     comms::heapwatch::note(150000u, 60000u);   // the flood let go again
     b.run("GET HEAP", r);
     // free = the LAST sample, min = the floor, block = the last sample's biggest
-    // contiguous block, refusals = the count taken at the refusal. Each field is
-    // deliberately a different number, so a field-order slip cannot hide.
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("HEAP,150000,96000,60000,1\n", r.text,
+    // contiguous block, refusals = the count taken at the refusal, aborts = the
+    // streams cut after their 200. Each field is deliberately a different
+    // number, so a field-order slip cannot hide.
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("HEAP,150000,96000,60000,1,2\n", r.text,
                                      "GET HEAP does not answer free/min/biggest-block/"
-                                     "refusals in that order from the samples: the field "
-                                     "order is append-only protocol vocabulary");
+                                     "refusals/aborts in that order from the samples: the "
+                                     "field order is append-only protocol vocabulary");
 
     // A display key, never a setting: exec() asks the registry before it asks the
     // formatters, so a real key called HEAP would take the name and the bench

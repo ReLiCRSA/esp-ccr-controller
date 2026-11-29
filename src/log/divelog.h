@@ -304,6 +304,85 @@ size_t packImage(uint8_t* out, size_t cap, uint32_t startEpoch, uint8_t slot,
                  uint32_t seq, const ImageRecord* recs, size_t n,
                  const DiveMeta* meta);
 
+// ---- chunked dive CSV rows: the same file, read in bounded windows ----------
+// Why this exists, and what it is not. Until 2026-11-29 both web export routes
+// malloc'd ONE contiguous block (heapwatch::kExportBlock, 65 536 B) to accumulate
+// these rows, and DiveStore::exportCsv malloc'd the whole dive file behind them —
+// two asks, and a flooded board loses both: docs/REVIEW.md §1 P12 recorded the
+// 503s, and §1 P13's nine legs measured the biggest contiguous block falling to
+// 12 276 B under a flood that the board otherwise served fine. The handset path
+// has always streamed these rows one at a time and never failed that way, and the
+// bench's own logs say it never once refused in a window where the web's did.
+//
+// So this is the row pump the web serves from: one row per call, the file read
+// through a caller-supplied reader, at most `CSV_WINDOW_BYTES` of file bytes
+// held at a time. It is NOT a second formatter — the rows come from the same
+// snapshotCsvLine/eventCsvLine/metaCsvLine that emitCsvRows uses, and
+// test_logfmt pins that the bytes are identical to the whole-image path at
+// every window size, at a CRC failure, at a torn tail and at an empty file.
+//
+// The window is sized by the widest unit that has to be held at once: the 16 B
+// file header, or one record (1 tag byte + 64 B for the meta trailer). Records
+// are fixed-size (see the DIVE_VERSION note above), which is what makes a
+// resumable read exact: the window is refilled only at record boundaries, so the
+// caller can take one row per call and pause for as long as it likes between
+// rows — the property the web's chunk filler depends on, because it hands a row
+// to the HTTP layer and comes back for the next one when that layer wants more.
+constexpr size_t CSV_WINDOW_BYTES = 512;
+static_assert(CSV_WINDOW_BYTES >= 1 + 64, "the window must hold the widest record");
+
+/// Sequential byte source for one open file. `read` fills up to `want` bytes with
+/// the NEXT bytes of the file and returns how many it placed: 0 means exhausted,
+/// kReadError means the read failed, which is NOT the same fact as EOF and is
+/// reported separately (a dive download that stops because the flash said no must
+/// not look like a dive that ended).
+constexpr size_t kReadError = ~size_t(0);
+struct ByteReader {
+    size_t (*read)(void* ctx, uint8_t* dst, size_t want);
+    void* ctx;
+};
+
+/// The live position of one chunked read. Plain data: the web keeps exactly one
+/// of these in static storage, which is the whole memory story — no per-request
+/// allocation, and one export at a time.
+struct DiveCsvState {
+    uint8_t win[CSV_WINDOW_BYTES] = {};
+    size_t anchor = 0;    // file offset of win[0]
+    size_t have = 0;      // valid bytes in win[0..have)
+    size_t pos = 0;       // next unread byte of the window
+    size_t consumed = 0;  // accepted file bytes: header + every accepted record
+    bool headerOk = false;
+    bool identitySent = false;   // the `DIVE,` line has been handed over
+    bool done = false;           // exhausted, trailer read, or stopped at a bad record
+    bool readError = false;      // the reader failed: the file is NOT fully read
+    bool truncated = false;      // bytes were left over that never formed a record
+    int snapshots = 0, events = 0;
+    bool metaOk = false;
+    uint8_t slot = 0;
+    uint32_t startEpoch = 0, seq = SEQ_UNKNOWN;
+};
+
+/// Hands over the next CSV row of a dive file: the `DIVE,` identity line first,
+/// then one row per accepted record, in file order. Returns true with a row in
+/// `line` (NUL-terminated, `'\n'`-terminated like every CSV row here), false
+/// when there is no row to give — which is not one fact but three, and they are
+/// kept apart in the state: `done` (the file ended, cleanly or at a bad record),
+/// `truncated` (a partial record was left at the end), `readError` (the reader
+/// failed). A caller that stops asking mid-file — a browser that went away, a
+/// stream aborted at a dive edge — simply stops calling; nothing is left to clean
+/// up beyond closing the file.
+/// `cap` must fit the widest row this codec can produce (see the 192 B line
+/// elsewhere in this file): a row that will not fit ends the stream rather than
+/// truncating a dive row, the same rule `test_rows_refuse_rather_than_truncate`
+/// holds the buffered writers to.
+bool csvRowNext(DiveCsvState& st, size_t fileLen, const ByteReader& rd,
+                char* line, size_t cap);
+
+/// The summary of a finished chunked read, in the same shape `scanRecords`
+/// returns, so the web can report the same row counts the handset reports and
+/// the two transports cannot drift into two readers again.
+ScanResult csvRowSummary(const DiveCsvState& st);
+
 // ---- the surface log: fixed-stride records of what happened at the surface --
 // A calibration verdict and a pre-dive result are facts about the machine, not
 // about a dive, so they cannot live in a dive file: the dive that a failed
@@ -359,6 +438,34 @@ size_t packSurface(const SurfaceRecord& r, uint8_t out[SURFACE_RECORD_SIZE]);
 // false on a CRC failure or a version this build does not understand — both mean
 // "stop here", never "guess at the fields".
 bool unpackSurface(const uint8_t in[SURFACE_RECORD_SIZE], SurfaceRecord& out);
+
+// ---- chunked surface CSV rows: the same file, read record by record --------
+// Same reason as the dive chunk above: the web route used to accumulate these
+// rows into the same 65 536 B block the flood starves. The surface file is a
+// flat array of `SURFACE_RECORD_SIZE` records with no header and no trailer, so
+// the walk is one record per call and nothing is buffered beyond one record.
+// The identity row (`SURFACE,ver,count,seqLo,seqHi`) is emitted first, carrying
+// the count the caller read at open time: the header and the rows must describe
+// the same file, which is why the caller takes the log lock at open and holds
+// the record count for the whole stream.
+struct SurfaceCsvState {
+    uint8_t rec[SURFACE_RECORD_SIZE] = {};
+    size_t index = 0;       // next record to read
+    int total = 0;          // records the file held when it was opened
+    uint32_t seqLo = 0, seqHi = 0;
+    bool headerSent = false;
+    bool done = false;
+    bool readError = false;
+    int emitted = 0;
+};
+
+/// One row of the surface log: the identity row first, then one row per record.
+/// Returns false when there is no row — the log ended, or a record failed its
+/// CRC (`done`, and `readError` separately if the reader itself failed). This is
+/// now the only walker of the surface file: the sink form that used to sit in
+/// `SurfaceStore` was the second one, and it had the same stop rule only by
+/// coincidence.
+bool surfaceCsvRowNext(SurfaceCsvState& st, const ByteReader& rd, char* line, size_t cap);
 
 // Stable name for an id, for the CSV export. Unknown ids render `id<n>`: an
 // appended id must never become a row a reader silently drops or mislabels.

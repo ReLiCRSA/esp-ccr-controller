@@ -292,6 +292,12 @@ def grade_storm(obs: dict) -> list[tuple[str, bool | None, str]]:
     # served, and that sentence is only worth having if both halves come from the
     # machine.
     heap, seen503, need = obs["heap"], obs["seen_503"], obs["export_block"]
+    # §1 P15 buckets, when the flood could word them. Unworded 503s count with
+    # the memory ones for the counter pairing (conservative: a download was
+    # refused and the body is unknown); slot-cap 503s NEVER pair with the
+    # counter — the firmware does not count them, and it is right not to.
+    seen_mem = obs.get("seen_503_mem", seen503)
+    seen_slot = obs.get("seen_503_slot", 0)
     if not heap:
         checks.append(("HB carried the memory tail during the flood", False,
                        "no HB heap=/heapbig= line during the flood: the flood is the "
@@ -302,20 +308,47 @@ def grade_storm(obs: dict) -> list[tuple[str, bool | None, str]]:
         floor_min = min(h[1] for h in heap)
         block_min = min(h[2] for h in heap)
         ref_max = max(h[3] for h in heap)
+        abs_seen = [h[4] for h in heap if len(h) > 4 and h[4] is not None]
+        ab_max = max(abs_seen) if abs_seen else None
         checks.append((f"the flood reported its memory ({len(heap)} beats)", True,
                        f"min free {free_min}, board floor {floor_min}, biggest block "
                        f"down to {block_min}, export refusals counted by the firmware "
-                       f"{ref_max}; clients saw {seen503} x 503"))
+                       f"{ref_max}; clients saw {seen503} x 503"
+                       + (f" ({seen_mem} memory-worded, {seen_slot} slot-cap)"
+                          if seen_slot else "")
+                       + (f"; firmware cut {ab_max} stream(s)" if ab_max else "")))
+        if ab_max is None:
+            checks.append(("expab= present on the beats", None,
+                           "no beat carried expab=: a stream the board cut "
+                           "mid-download is unmeasurable in a pre-§1 P15 capture"))
+        else:
+            falls_ab = [(a[4], b[4]) for a, b in zip(heap, heap[1:])
+                        if len(a) > 4 and len(b) > 4
+                        and a[4] is not None and b[4] is not None and b[4] < a[4]]
+            checks.append(
+                (f"expab= export streams cut mid-flood == 0 (max seen {ab_max})",
+                 ab_max == 0 and not falls_ab,
+                 ("the board aborted download streams during the flood: a storm "
+                  "shape has no dive and no compaction, and a cut client holds a "
+                  "short file either way") if ab_max else
+                 (f"the cut-stream counter moved backwards: {falls_ab} — it is "
+                  "per boot and monotone") if falls_ab else
+                 "no download stream was cut in the flood window"))
         if need is None:
             checks.append(("the export block is readable from src/comms/heapwatch.h",
                            False, "kExportBlock could not be read: block-vs-export has "
                                   "no ruler, so the 503 count is folklore again"))
         elif block_min < need and seen503:
-            checks.append(("a flood that must refuse exports does refuse them", True,
-                           f"biggest block fell to {block_min} and the routes ask for "
-                           f"{need} in one allocation: the {seen503} client-side 503s are "
-                           "arithmetic, not a mystery — this is the sentence §1 P12 "
-                           "queued the telemetry for"))
+            # Re-pointed for §1 P15: on streaming routes a block under the ruler
+            # is no longer the refusal CAUSE (nothing allocates the block), so
+            # the sentence cannot claim arithmetic the way the pre-P15 grade did.
+            checks.append(("a flood under the export ruler with client 503s", None,
+                           f"biggest block fell to {block_min}, under the {need} B "
+                           f"ruler, and clients saw {seen503} x 503. Pre-§1 P15 that "
+                           "was arithmetic — the routes malloc'd the block. The "
+                           "routes stream now: these 503s are the slot cap, the "
+                           "response object, or unworded, and the block alone "
+                           "cannot say which"))
         elif block_min < need:
             checks.append(("a flood that must refuse exports does refuse them", None,
                            f"biggest block fell to {block_min} under the {need} B the "
@@ -326,11 +359,18 @@ def grade_storm(obs: dict) -> list[tuple[str, bool | None, str]]:
         elif seen503:
             checks.append(("503s with every sampled block big enough", None,
                            f"clients saw {seen503} x 503 while every beat's biggest "
-                           f"block was >= {block_min} (the routes ask {need} plus malloc's "
-                           "own header). Either the low moment fell between beats or the "
-                           "allocation needs margin the beat did not sample — neither is "
-                           "a contradiction, and neither is a pass: it is what a 5 s "
-                           "sample cannot answer"))
+                           f"block was >= {block_min}. On streaming routes the block "
+                           "is not what the export allocates, so these are slot-cap "
+                           "or response-object refusals (or unworded ones) — the "
+                           "block-vs-refusal pairing is a §1 P13 instrument, not a "
+                           "cause here"))
+        if seen_slot:
+            checks.append(("stream-slot 503s are the slot cap, not the counter's",
+                           None,
+                           f"{seen_slot} request(s) refused with `export already "
+                           "streaming`: the static stream pool was full. NOT paired "
+                           "with expref= — the firmware does not count these on "
+                           "purpose (docs/REVIEW.md §1 P15)"))
         if ref_max and obs["fatals"] and ref_max != seen503:
             # expref= is a per-boot counter and the flood contained a boot: the
             # clients' tally spans both boots. Comparing them would be a grade
@@ -338,12 +378,14 @@ def grade_storm(obs: dict) -> list[tuple[str, bool | None, str]]:
             checks.append(("the firmware's refusal count covers what clients were refused",
                            None, f"expref= is per boot and the flood contained a boot: "
                                  f"{ref_max} vs {seen503} cannot be compared"))
-        elif ref_max < seen503:
+        elif ref_max < seen_mem:
             checks.append(("the firmware's refusal count covers what clients were refused",
                            False,
                            f"the console's expref= peaked at {ref_max} while clients saw "
-                           f"{seen503} x 503: two counters for one fact — and the one on "
-                           "the console is the one a soak reads"))
+                           f"{seen_mem} memory/unworded x 503: two counters for one "
+                           "fact — and the one on the console is the one a soak "
+                           "reads (slot-cap 503s are excluded on purpose: the "
+                           "firmware does not count those)"))
     # The two-transport flash leg: the web flood plus handset LOG EXPORTs reading
     # the same SPI flash in the same window. Three-state, because "the board has no
     # closed dive to export" is not a firmware finding and must not be a pass either.
@@ -382,7 +424,8 @@ def selftest_storm() -> list[tuple[str, bool | None, str]]:
                 max_recover=90.0, recover_probes=1, recover_unreachable=0,
                 # §1 P12: one healthy beat, a block bigger than the export asks
                 # for, no refusal on either side of the pairing.
-                heap=[(180000, 96000, 70000, 0)], seen_503=0, export_block=65536)
+                # Post-§1 P15 beat shape: the fifth field (expab=) is present.
+                heap=[(180000, 96000, 70000, 0, 0)], seen_503=0, export_block=65536)
 
     def lie(**over):
         return {**base, **over}
@@ -597,17 +640,49 @@ def selftest_storm() -> list[tuple[str, bool | None, str]]:
         ("a flood whose heap tail never arrived reddens",
          bool(bad(grade_storm(lie(heap=[])))),
          bad(grade_storm(lie(heap=[])))),
-        ("a flood that fragmented below the export block and refused exports says so as arithmetic",
-         [c[1] for c in grade_storm(lie(heap=[(120000, 90000, 41000, 2)], seen_503=2))
-          if c[0].startswith("a flood that must refuse")] == [True],
+        # §1 P15 re-pointed: under-ruler + 503s is no longer claimable as
+        # arithmetic (the routes allocate no such block), so the grade must be
+        # NOT EVALUATED, not the old True. A lie that still claimed arithmetic
+        # would redden THIS case.
+        ("a flood under the ruler with client 503s is NOT EVALUATED on streaming routes",
+         (lambda cs: cs and cs[0][1] is None and "P15" in cs[0][2])(
+             [c for c in grade_storm(lie(heap=[(120000, 90000, 41000, 2)], seen_503=2))
+              if c[0].startswith("a flood under the export ruler")]),
          [c for c in grade_storm(lie(heap=[(120000, 90000, 41000, 2)], seen_503=2))
-          if c[0].startswith("a flood that must refuse")]),
+          if c[0].startswith("a flood under the export ruler")]),
         ("...and a fragmented flood with no refusal is NOT EVALUATED, not a pass and not a red",
          (lambda cs: cs and cs[0][1] is None)(
              [c for c in grade_storm(lie(heap=[(120000, 90000, 41000, 0)], seen_503=0))
               if c[0].startswith("a flood that must refuse")]),
          [c for c in grade_storm(lie(heap=[(120000, 90000, 41000, 0)], seen_503=0))
           if c[0].startswith("a flood that must refuse")]),
+        # §1 P15: the slot cap refuses a third concurrent stream on purpose, and
+        # that refusal is NOT counted by the firmware. A pairing that reddens it
+        # would punish the honest answer.
+        ("slot-cap 503s do not redden the refusal pairing",
+         not any("count covers what clients" in n
+                 for n in bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0, 0)],
+                                              seen_503=3, seen_503_mem=0,
+                                              seen_503_slot=3)))),
+         bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0, 0)], seen_503=3,
+                             seen_503_mem=0, seen_503_slot=3)))),
+        ("...and they ARE reported, quietly, as a separate line",
+         any("slot cap" in c[0] for c in grade_storm(
+             lie(heap=[(180000, 96000, 70000, 0, 0)], seen_503=3, seen_503_mem=0,
+                 seen_503_slot=3))),
+         [c[0] for c in grade_storm(lie(heap=[(180000, 96000, 70000, 0, 0)],
+                                        seen_503=3, seen_503_mem=0, seen_503_slot=3))]),
+        ("a flood that CUT export streams reddens; expab= is the witness",
+         any("expab=" in n for n in bad(grade_storm(
+             lie(heap=[(180000, 96000, 70000, 0, 0), (179000, 96000, 70000, 0, 2)])))),
+         bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0, 0),
+                                   (179000, 96000, 70000, 0, 2)])))),
+        ("a pre-P15 capture (no expab on any beat) is NOT EVALUATED on cuts, not green",
+         (lambda cs: cs and cs[0][1] is None)(
+             [c for c in grade_storm(lie(heap=[(180000, 96000, 70000, 0)]))
+              if c[0].startswith("expab=")]),
+         [c for c in grade_storm(lie(heap=[(180000, 96000, 70000, 0)]))
+          if c[0].startswith("expab=")]),
         ("a client-side 503 the firmware did not count reddens the pairing",
          any("did not count" in n or "count covers what clients" in n
              for n in bad(grade_storm(lie(heap=[(180000, 96000, 70000, 0)], seen_503=3)))),
@@ -741,7 +816,11 @@ class Console(threading.Thread):
                             self.cfggen.append((int(g.group(1)), int(g.group(2))))
                         h = HB_HEAP_RE.search(line)
                         if h:
-                            self.heap.append(tuple(int(x) for x in h.groups()))
+                            # The fifth group (expab=, §1 P15) is absent on
+                            # pre-P15 captures: None, NOT a fabricated zero.
+                            self.heap.append(tuple(
+                                int(x) if x is not None else None
+                                for x in h.groups()))
         finally:
             ser.close()
 
@@ -877,6 +956,18 @@ def classify_exchange(data: bytes, status: str | None, closed: bool,
     if status is not None:
         keys.append(f"answered-{status}")
         keys.append("bytes")
+        # §1 P15 (2026-11-29): two export 503s share the status line and mean
+        # different things. `no memory for export` is the only one heapwatch's
+        # expref= counts; `export already streaming` is the static slot pool
+        # being full — policy, deliberately uncounted. Classifying on the body
+        # here is what keeps the counter pairing from reddening an honest cap.
+        if status == "503":
+            if b"no memory for export" in data:
+                keys.append("answered-503-memory")
+            elif b"export already streaming" in data:
+                keys.append("answered-503-slot")
+            else:
+                keys.append("answered-503-unworded")
     elif data:
         keys.append("header-only")
     else:
@@ -906,6 +997,17 @@ def selftest_exchange() -> list[tuple[str, bool | None, str]]:
     out.append(("an answered request whose socket closed counts once, not twice",
                 sum(1 for k in closed if k.startswith("answered-")) == 1
                 and "socket-closed" in closed, closed))
+    mem503 = classify_exchange(
+        b"HTTP/1.1 503 Service Unavailable\r\n\r\nno memory for export",
+        "503", True, False, False)
+    slot503 = classify_exchange(
+        b"HTTP/1.1 503 Service Unavailable\r\n\r\nexport already streaming",
+        "503", True, False, False)
+    out.append(("a memory-worded 503 is tallied where the counter pairing can use it",
+                "answered-503-memory" in mem503 and "answered-503" in mem503, mem503))
+    out.append(("a slot-cap 503 is tallied separately and never paired with expref=",
+                "answered-503-slot" in slot503 and "answered-503-memory" not in slot503,
+                slot503))
     refused = classify_exchange(b"", None, False, False, True)
     out.append(("a connection the server killed is not an answer",
                 "answered-" not in "".join(refused) and "io-error" in refused
@@ -1324,15 +1426,22 @@ def main() -> int:
     # are in the table above as `answered-503`: the refusal is the web layer
     # degrading honestly, and what used to be missing was the number that says WHY.
     seen_503 = counts.get("answered-503", 0)
+    # §1 P15 split: which 503s said WHY. Unworded ones count with the memory
+    # side for pairing (conservative); slot-cap ones stand alone.
+    seen_503_mem = (counts.get("answered-503-memory", 0)
+                    + counts.get("answered-503-unworded", 0))
+    seen_503_slot = counts.get("answered-503-slot", 0)
     heap_rows = console.heap if console else []
     if heap_rows:
+        cuts = [h[4] for h in heap_rows if len(h) > 4 and h[4] is not None]
         print(f"  {'memory (HB beats)':<24} {len(heap_rows)} beats: min free "
               f"{min(h[0] for h in heap_rows)}, board floor "
               f"{min(h[1] for h in heap_rows)}, biggest block down to "
               f"{min(h[2] for h in heap_rows)}, firmware export refusals "
-              f"{max(h[3] for h in heap_rows)} (the export routes ask for "
-              f"{FIRMWARE_EXPORT_BLOCK if FIRMWARE_EXPORT_BLOCK else 'UNREADABLE'} "
-              f"in one block)")
+              f"{max(h[3] for h in heap_rows)}"
+              + (f", streams cut {max(cuts)}" if cuts else "")
+              + f" (the {FIRMWARE_EXPORT_BLOCK if FIRMWARE_EXPORT_BLOCK else 'UNREADABLE'} "
+              f"B export block is a ruler, not an allocation, since §1 P15)")
 
     # How long the listener stays dead after the load stops. Measured, not
     # assumed: the flood ending is not the same event as the dashboard working
@@ -1454,7 +1563,8 @@ def main() -> int:
         handset_rows=handset.rows if handset else 0,
         handset_errs=handset.errs if handset else [],
         max_recover=args.max_recover,
-        heap=heap_rows, seen_503=seen_503, export_block=FIRMWARE_EXPORT_BLOCK,
+        heap=heap_rows, seen_503=seen_503, seen_503_mem=seen_503_mem,
+        seen_503_slot=seen_503_slot, export_block=FIRMWARE_EXPORT_BLOCK,
     ))
 
     print()

@@ -5,7 +5,9 @@ and whether it unwinds.
 Why this tool exists
 --------------------
 §1 P12 put four memory fields on the `HB` beat (`heap= heapmin= heapbig= expref=`)
-and `GET HEAP` on both transports. The first afternoon they ran, the number they
+and `GET HEAP` on both transports; §1 P15 appended `expab=` — the download
+streams the board cut after their 200 — and made the export block a ruler no
+route allocates. Every beat grade here carries both counters. The first afternoon they ran, the number they
 produced raised a new question rather than answering the old one: a board with
 162 228 B free and 36 852 B in its biggest contiguous block refused both web
 export routes, which malloc one 65 536 B block (`kExportBlock`,
@@ -166,15 +168,19 @@ TAIL_BEATS = 4
 class Beat:
     """One `HB` line's worth of memory telemetry, tagged with its phase."""
 
-    __slots__ = ("phase", "t", "smp", "free", "floor", "block", "ref")
+    __slots__ = ("phase", "t", "smp", "free", "floor", "block", "ref", "ab")
 
-    def __init__(self, phase, t, smp, free, floor, block, ref):
+    def __init__(self, phase, t, smp, free, floor, block, ref, ab=None):
         self.phase, self.t, self.smp = phase, t, smp
         self.free, self.floor, self.block, self.ref = free, floor, block, ref
+        # `ab` is the §1 P15 expab= field: streams cut after the 200. None means
+        # the beat predates that flash — unknown, NOT zero.
+        self.ab = ab
 
     def __repr__(self):
         return (f"Beat({self.phase}, smp={self.smp}, free={self.free}, "
-                f"floor={self.floor}, block={self.block}, ref={self.ref})")
+                f"floor={self.floor}, block={self.block}, ref={self.ref}, "
+                f"ab={self.ab})")
 
 
 class BeatReader(threading.Thread):
@@ -243,9 +249,11 @@ class BeatReader(threading.Thread):
                     # against a console radio line stamped at 286 s — two clocks
                     # in one file — and the AP answers correctly declined to
                     # answer from them.
+                    g = heap.groups()
                     self.beats.append(Beat(self.phase, time.monotonic() - t0,
-                                           int(smp.group(1)), *[int(x) for x in
-                                                                 heap.groups()]))
+                                           int(smp.group(1)),
+                                           *[int(x) if x is not None else None
+                                             for x in g]))
         finally:
             ser.close()
 
@@ -303,11 +311,14 @@ class Handset:
         return None
 
     def heap(self) -> tuple[int, int, int, int] | None:
-        """`GET HEAP` on the wired link: the same counters as the console beat."""
+        """`GET HEAP` on the wired link: the same counters as the console beat.
+        Six fields since §1 P15 (free/floor/block/refusals/aborts); the old
+        five-field answer is not accepted — a transport still answering it is
+        the shape difference the cross-transport join exists to catch."""
         for l in self.ask("GET HEAP"):
             if l.startswith("HEAP,"):
                 f = l.split(",")
-                if len(f) == 5 and all(x.isdigit() for x in f[1:]):
+                if len(f) == 6 and all(x.isdigit() for x in f[1:]):
                     return tuple(int(x) for x in f[1:])
         return None
 
@@ -512,6 +523,23 @@ def grade_leg(table: list[dict], beats: list[Beat], ruler: int | None,
                    f"the counter moved backwards: {down[:4]}" if down
                    else f"max seen {max((b.ref for b in beats), default=0)}"))
 
+    # 4b. Same rule for the §1 P15 counter. A leg across that flash carries the
+    # field only from the P15 beats on: those before it are None — unknown — and
+    # the grade says the field is absent rather than inventing a zero.
+    abs_seen = [b.ab for b in beats if b.ab is not None]
+    if not abs_seen:
+        checks.append(("expab= never falls", None,
+                       "no beat carried expab=: a download the board cut "
+                       "mid-stream is unmeasurable in a pre-§1 P15 capture"))
+    else:
+        down_ab = [(a.ab, b.ab) for a, b in zip(beats, beats[1:])
+                   if a.ab is not None and b.ab is not None and b.ab < a.ab]
+        checks.append(("expab= never falls", not down_ab,
+                       f"the cut-stream counter moved backwards: {down_ab[:4]} — "
+                       "it is per boot and monotone" if down_ab
+                       else f"max seen {max(abs_seen)}, over "
+                            f"{len(abs_seen)} beats carrying the field"))
+
     # 5. Every phase sampled. A phase with no beats cannot be compared, and the
     # honest outcome is NOT EVALUATED for the answers that need it — but the leg
     # itself is wrong if a phase was asked for and never produced a beat.
@@ -715,11 +743,20 @@ def refusal_pairing(table: list[dict], counts: Counter | None,
     if counts is None:
         return ("the refusals match what the clients were refused", None,
                 "no flood counters: the pairing has one side only")
-    seen = counts.get("answered-503", 0)
+    # §1 P15: only the memory-worded (and unworded) 503s pair with expref=;
+    # `export already streaming` is the slot cap and deliberately uncounted.
+    # A counters dict with no wording at all is the pre-P15 flood shape: fall
+    # back to the total, which is what the pre-P15 pairing compared.
+    worded = (counts.get("answered-503-memory", 0) + counts.get("answered-503-slot", 0)
+              + counts.get("answered-503-unworded", 0))
+    seen = (counts.get("answered-503-memory", 0) + counts.get("answered-503-unworded", 0)
+            if worded else counts.get("answered-503", 0))
+    slot = counts.get("answered-503-slot", 0)
     total = sum(d["ref_delta"] or 0 for d in table if d["phase"] in PHASES)
     flood = next(d for d in table if d["phase"] == "flood")
     where = (f"{total} counted across the leg ({flood['ref_delta'] or 0} of them in "
-             f"the flood phase), {seen} x 503 seen by the clients")
+             f"the flood phase), {seen} x 503 seen by the clients"
+             + (f" (+{slot} slot-cap 503s, deliberately uncounted)" if slot else ""))
     if seen > total:
         return ("the firmware's refusal count covers what clients were refused", False,
                 f"the firmware counted {total} and the clients were refused {seen}: "
@@ -770,8 +807,9 @@ def cautions(table: list[dict], beats: list[Beat], ruler: int | None,
                "by allocations from another set are invisible to it, so 'the AP went "
                "down and the block did not move' does not by itself clear the "
                "sockets.")
-    out.append("heapmin= is a floor of samples and expref= is a per-boot count: "
-               "neither is a record of what happened between beats "
+    out.append("heapmin= is a floor of samples, and expref= and expab= are per-boot "
+               "counts (refused, and cut-after-the-200 — two different failures): "
+               "none is a record of what happened between beats "
                "(docs/HANDSET_PROTOCOL.md §4). A phase's refusal delta is counted "
                "from that phase's first beat, so a refusal between the phase "
                "boundary and that beat is charged to the earlier window.")
@@ -1058,10 +1096,11 @@ def _write_log(path: str | None, log: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 def _beat(phase: str, smp: int, free: int, floor: int, block: int, ref: int,
-          t: float = 0.0) -> Beat:
+          t: float = 0.0, ab: int | None = None) -> Beat:
     """A planted beat. `t` is in the same clock as the leg's own stamps, so the
-    radio-window check can be exercised against planted fixtures too."""
-    return Beat(phase, t, smp, free, floor, block, ref)
+    radio-window check can be exercised against planted fixtures too. `ab=None`
+    is the pre-§1 P15 shape: the cut-stream field absent, not zero."""
+    return Beat(phase, t, smp, free, floor, block, ref, ab)
 
 
 def selftest() -> int:
@@ -1071,20 +1110,23 @@ def selftest() -> int:
         print("selftest: cannot read kExportBlock; every check below is meaningless")
         return 1
 
-    def beats_fragmented() -> list[Beat]:
+    def beats_fragmented(ab=0) -> list[Beat]:
         """The §1 P13 shape: block fine at idle, under it in the flood, and NOT
-        recovered afterwards — then given back by taking the AP down."""
+        recovered afterwards — then given back by taking the AP down. The numbers
+        are the measured P13 legs; `ab=0` carries the §1 P15 field as present,
+        because the canonical clean fixture must be clean on CURRENT firmware.
+        Call with `ab=None` for the pre-P15 shape (field absent, not zero)."""
         return [
-            _beat("idle", 100, 191000, 191000, 110580, 0, t=100),
-            _beat("idle", 108, 191000, 191000, 110580, 0, t=108),
-            _beat("flood", 116, 124276, 107604, 55284, 3, t=116),
-            _beat("flood", 124, 124276, 107604, 38900, 19, t=124),
-            _beat("after", 132, 152688, 107604, 34804, 19, t=132),
-            _beat("after", 140, 163588, 107604, 36852, 19, t=140),
-            _beat("ap-down", 148, 181000, 107604, 102388, 19, t=148),
-            _beat("ap-down", 156, 181000, 107604, 110580, 19, t=156),
-            _beat("ap-up", 164, 178000, 107604, 98304, 19, t=164),
-            _beat("ap-up", 172, 178000, 107604, 102388, 19, t=172),
+            _beat("idle", 100, 191000, 191000, 110580, 0, t=100, ab=ab),
+            _beat("idle", 108, 191000, 191000, 110580, 0, t=108, ab=ab),
+            _beat("flood", 116, 124276, 107604, 55284, 3, t=116, ab=ab),
+            _beat("flood", 124, 124276, 107604, 38900, 19, t=124, ab=ab),
+            _beat("after", 132, 152688, 107604, 34804, 19, t=132, ab=ab),
+            _beat("after", 140, 163588, 107604, 36852, 19, t=140, ab=ab),
+            _beat("ap-down", 148, 181000, 107604, 102388, 19, t=148, ab=ab),
+            _beat("ap-down", 156, 181000, 107604, 110580, 19, t=156, ab=ab),
+            _beat("ap-up", 164, 178000, 107604, 98304, 19, t=164, ab=ab),
+            _beat("ap-up", 172, 178000, 107604, 102388, 19, t=172, ab=ab),
         ]
 
     counts_ok = Counter({"answered-200": 60, "answered-404": 40, "answered-503": 19,
@@ -1385,6 +1427,62 @@ def selftest() -> int:
                 bad5))
     out.append(("a refusal counter that falls reddens",
                 "expref= never falls" in bad5, bad5))
+
+    # ---- §1 P15: the cut-stream counter, planted both directions ----
+    # Same phase shape as beats_fragmented, with ab= added on every beat.
+    def p15_stream(ab_flood, ab_after):
+        return [
+            _beat("idle", 100, 191000, 191000, 110580, 0, t=100, ab=0),
+            _beat("idle", 108, 191000, 191000, 110580, 0, t=108, ab=0),
+            _beat("flood", 116, 124276, 107604, 55284, 0, t=116, ab=ab_flood),
+            _beat("flood", 124, 124276, 107604, 38900, 0, t=124, ab=ab_flood),
+            _beat("after", 132, 152688, 107604, 34804, 0, t=132, ab=ab_after),
+            _beat("after", 140, 163588, 107604, 36852, 0, t=140, ab=ab_after),
+            _beat("ap-down", 148, 181000, 107604, 102388, 0, t=148, ab=ab_after),
+            _beat("ap-down", 156, 181000, 107604, 110580, 0, t=156, ab=ab_after),
+            _beat("ap-up", 164, 178000, 107604, 98304, 0, t=164, ab=ab_after),
+            _beat("ap-up", 172, 178000, 107604, 102388, 0, t=172, ab=ab_after),
+        ]
+
+    p12 = beats_fragmented(ab=None)
+    out.append(("a pre-P15 beat stream grades expab= NOT EVALUATED, never green",
+                (lambda cs: cs and cs[0][1] is None)(
+                    [c for c in grade_leg(phase_table(p12, ruler), p12, ruler,
+                                          counts_ok, 8, 60.0, radio)
+                     if c[0] == "expab= never falls"]),
+                "the expab grade is missing or silently green on a P12-era stream"))
+    out.append(("a clean planted leg carries expab= and grades it green",
+                all(v is True for n, v in
+                    [(n, v) for n, v, _ in grade_leg(
+                        phase_table(beats_fragmented(), ruler), beats_fragmented(),
+                        ruler, counts_ok, 8, 60.0, radio, edges=EDGES)]
+                    if n == "expab= never falls"),
+                "the current-shape clean stream does not clear the cut-stream grade"))
+    c_ab = grade_leg(phase_table(p15_stream(2, 1), ruler), p15_stream(2, 1), ruler,
+                     None, 8, 60.0, radio)
+    out.append(("expab= falling mid-leg reddens: per boot and monotone, like expref=",
+                "expab= never falls" in [n for n, ok, _ in c_ab if ok is False],
+                [n for n, ok, _ in c_ab if ok is False]))
+    c_ab2 = grade_leg(phase_table(p15_stream(2, 2), ruler), p15_stream(2, 2), ruler,
+                      None, 8, 60.0, radio)
+    out.append(("expab= holding flat across the leg does not redden",
+                "expab= never falls" not in [n for n, ok, _ in c_ab2 if ok is False],
+                [n for n, ok, _ in c_ab2 if ok is False]))
+    # The pairing: slot-cap 503s never count against expref=.
+    pair_slot = refusal_pairing(phase_table(beats_fragmented(), ruler),
+                                Counter({"answered-503": 3, "answered-503-slot": 3,
+                                         "answered-200": 40}), ruler)
+    out.append(("slot-cap 503s do not redden the refusal pairing",
+                pair_slot[1] is not False, pair_slot))
+    out.append(("...and they are named in the pairing's own sentence",
+                "slot-cap" in pair_slot[2], pair_slot))
+    # And the memory-worded shape still pairs: 19 refusals counted, 19 seen.
+    pair_worded = refusal_pairing(
+        phase_table(beats_fragmented(), ruler),
+        Counter({"answered-503": 19, "answered-503-memory": 19, "answered-200": 40}),
+        ruler)
+    out.append(("memory-worded 503s still pair with the counter, as before",
+                pair_worded[1] is True, pair_worded))
 
     # The caution about a refusal no beat can explain. Planted on purpose: a
     # phase with refusals whose every beat reads a block OVER the ruler.

@@ -20,12 +20,14 @@ reboots" from a log that begins with one.
 
 ```
 fuser /dev/ttyUSB0 /dev/ttyACM1 # must be empty; a reader here corrupts the run
-pio test -e native            # host gate, currently 482 cases (measured 2026-11-29;
-                                 # 468 before test/test_heapwatch added 13 and the
-                                 # `GET HEAP` router case added 1. The number
+pio test -e native            # host gate, currently 494 cases (re-measured 2026-11-29
+                                 # after §1 P15: 482 before the streaming change, which
+                                 # added the chunk-walker cases to test_logfmt, the
+                                 # per-chunk lock cases to test_exportlock, and the
+                                 # ruler/cut-stream cases to test_heapwatch. The number
                                  # here had drifted to 448 once — a count copied forward
                                  # instead of re-run, the same failure §1 warns about)
-pio test -e native -e native_o2   # both levels: 964 cases. The -O2 env is the
+pio test -e native -e native_o2   # both levels: 988 cases. The -O2 env is the
                                  # optimizer gate (platformio.ini's comment carries
                                  # what it has and has not been shown to catch)
 tools/port_id.py --listen 4   # name the ports before trusting any of the below:
@@ -103,7 +105,7 @@ tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
                                   # earlier failed FIVE checks in --cal-air on good
                                   # firmware: the leg took a stale warm-up refusal for
                                   # the verdict — see "Calibration honesty" below.)
-tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window/memory/air-calibration graders, no board: 218 cases (re-counted 2026-11-29: batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read. The 2026-11-29 additions are the four
+tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window/memory/air-calibration graders, no board: 227 cases (re-counted 2026-11-29 after §1 P15; batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read. The 2026-11-29 additions are the four
                                  # memory fields — a beat with no tail, `heapbig > heap`, a floor
                                  # that RISES, a refusal reported clean, a block one byte under the
                                  # ruler and one exactly on it, the handset's `GET HEAP` floor
@@ -111,7 +113,11 @@ tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ru
                                  # of `kExportBlock` in `src/comms/heapwatch.h` the same way the
                                  # stall ceiling is read out of `defaults.h`, scans that the live
                                  # run really calls `grade_heap` and that `soak_logger`'s copy of
-                                 # the heap regex captures all four numbers, and the
+                                 # the heap regex captures all five numbers — and, since §1 P15,
+                                 # that the optional `expab=` group is NONE on a pre-P15 beat,
+                                 # never an invented zero, that `expab=` > 0 reddens a leg whose
+                                 # shape has no dive edge, and that a five-field `HEAP,` answer
+                                 # is refused where the six-field published shape is asked,
                                  # air-calibration fixtures that plant the stale-refusal
                                  # window
 tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock
@@ -151,17 +157,22 @@ tools/.../python tools/web_probe.py --handset /dev/ttyACM1
                                   # logs/p12_webprobe_pairing_b_20261129.log
  tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page +
                                   # surface-log + export-lock + transport-comparison +
-                                  # memory graders, no board: 121 cases (was 90). The
+                                  # memory graders, no board: 126 cases (was 121
+                                  # before §1 P15). The
                                   # transport cases drive the whole phase against a
                                   # scripted board that answers per client and can be
                                   # told to answer late or to hand a window the
                                   # previous command's reply; its 16 named mutations
                                   # are in logs/comparegrade_mutation_20261129.log.
-                                  # The memory cases pin the HEAP, shape gate (a
-                                  # transport that cannot answer at all must not scrub
-                                  # equal), the refusal↔block pairing, and scans that
-                                  # the live run still asks `GET HEAP` and still calls
-                                  # the pairing grader
+                                  # The memory cases pin the HEAP, shape gate — SIX
+                                  # fields since §1 P15, and a five-field answer is
+                                  # refused, not padded — the refusal↔block pairing,
+                                  # the two 503 vocabularies kept apart (`no memory
+                                  # for export` counts, `export already streaming`
+                                  # does not), and a bodyless 503 reported as
+                                  # unworded rather than guessed into either bucket;
+                                  # and scans that the live run still asks `GET HEAP`
+                                  # and still calls the pairing grader
 tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no board and
                                  # no radio: the stall-grade join (the ceiling is
                                  # hw_accept's, read against `TASK_STALL_CONTROL_MS` from
@@ -169,10 +180,17 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # reddens the run), the request classifier (an answer on
                                  # a keep-alive socket counts as ANSWERED, which it did
                                  # not), the shape-derived answer floor, and the handset
-                                 # export leg, and the memory pairing: 56 cases. Its 34 + 10
+                                 # export leg, and the memory pairing: 62 cases (was
+                                 # 56 before §1 P15). Its 34 + 10
                                  # named mutations (logs/stormgrade_mutation_20261128.log, and the
                                  # ten §1 P12 ones in logs/p12_mutation_20261129.log)
-tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 9 fixtures (the four extra are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum)
+                                 # and four §1 P15 ones (logs/p15_mutation_20261129.log):
+                                 # the tool stops reading which 503 said why, and pairs
+                                 # the slot cap against expref= anyway — the cap refuses
+                                 # a third concurrent stream on purpose and the firmware
+                                 # does not count it, so a pairing that reddens it would
+                                 # punish the honest answer
+tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 11 fixtures (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; the fifth and the rest are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200)
 tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation leg, no port:
                                    # the phase table (beats per phase, the block RANGE not
                                    # one sample, the state a window ENDED IN and not only
@@ -183,9 +201,15 @@ tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation 
                                    # window flags real, the answers printed, the capture
                                    # flushed on the exception path, the shared heap regex
                                    # imported AND applied, the beats and the console
-                                   # lines stamped by one clock. 64 checks; 37 named
+                                   # lines stamped by one clock. 71 checks (was 64
+                                   # before §1 P15); 37 named
                                    # mutations, all caught
-                                   # (logs/p13_mutation_20261129.log)
+                                   # (logs/p13_mutation_20261129.log), plus the §1 P15
+                                   # ones (logs/p15_mutation_20261129.log): the beat
+                                   # reader that would invent a zero for a pre-P15
+                                   # capture's missing `expab=`, a cut-stream counter
+                                   # allowed to fall, and the pre-P15 fallback dropped
+                                   # from the refusal pairing
 ```
 
 Two radio-policy legs are opt-in on top of the run above: `--wifi-idle
@@ -632,24 +656,32 @@ board, NetworkManager kept `ESP-CCR-3828` "activated" while ARP for 192.168.4.1
 went `INCOMPLETE`, and 240 connects answered nothing. A load test that quietly
 loads nothing is the easiest false PASS there is.
 
-### The heap is on the wire: `heap=` / `heapmin=` / `heapbig=` / `expref=` (added 2026-11-29)
+### The heap is on the wire: `heap=` / `heapmin=` / `heapbig=` / `expref=` / `expab=` (added 2026-11-29; `expab=` appended by §1 P15 the same day)
 
-The heartbeat grew four fields at its tail — append-only, after `railstate=`:
+The heartbeat grew four fields at its tail — append-only, after `railstate=` — and
+§1 P15 appended a fifth, `expab=`:
 
 ```
-HB st=0 c0=1578 … cfggen=1/1 vrail=0.00 railstate=3 heap=191204 heapmin=191192 heapbig=110580 expref=0
+HB st=0 c0=1578 … cfggen=1/1 vrail=0.00 railstate=3 heap=191204 heapmin=191192 heapbig=110580 expref=0 expab=0
 ```
 
-and `GET HEAP` answers `HEAP,<free>,<min>,<big>,<refusals>` on both transports, from
+and `GET HEAP` answers `HEAP,<free>,<min>,<big>,<refusals>,<aborts>` on both
+transports, from
 the same counters (`src/comms/heapwatch.{h,cpp}` is the one owner; the console and the
 handset are two readers of it, never two copies). Why `heapbig` and not `free` is the
-field that matters: an export route asks for its block **in one allocation**, so a
-board with 162 228 free and 36 852 in its biggest piece refuses, and `free` alone would
-have read as healthy. The ruler is the firmware's own number — `kExportBlock` in
-`src/comms/heapwatch.h`, the constant both web routes malloc — read out of that header
+field that matters: until §1 P15 an export route asked for its block **in one
+allocation**, so a board with 162 228 free and 36 852 in its biggest piece refused, and
+`free` alone would have read as healthy. The ruler is the firmware's own number —
+`kExportBlock` in `src/comms/heapwatch.h` — read out of that header
 by `hw_accept.py` at import (`firmware_export_block()`), exactly like the stall ceiling
 comes out of `defaults.h`. `web_storm.py` and `web_probe.py` import that reader; a
-second hand-typed 64 KB in a tool reddens `--selftest`.
+second hand-typed 64 KB in a tool reddens `--selftest`. Since §1 P15 **no route
+allocates that block** — the routes stream — so a low `heapbig` is headroom, not a
+refusal cause, and the tools say so: `heap_fragment` and `web_storm` grade a
+block-under-ruler flood with client 503s as NOT EVALUATED instead of the old
+"as arithmetic" PASS, and the cross-language scan pins that no export route mentions
+`kExportBlock` any more. The counter pair is now two facts: `expref=` refused before
+starting, `expab=` cut after the 200.
 
 What each tool now says, with the witness from the day it landed:
 
@@ -690,14 +722,55 @@ floor land in different orders. Both limits are in `docs/HANDSET_PROTOCOL.md` §
 the line, and `soak_logger --selftest` pins the second one (it must report the pair as
 it arrived, not "fix" it).
 
-What pins all of it: `test/test_heapwatch` (13 host cases, including the two
+What pins all of it: `test/test_heapwatch` (host cases including the two
 cross-language scans — every bench tool must parse `heapbig=`, and the protocol document
-must publish `HEAP,<free>,<min>,<big>,<refusals>` verbatim), the `GET HEAP` router case,
+must publish `HEAP,<free>,<min>,<big>,<refusals>,<aborts>` verbatim), the `GET HEAP` router case,
 and the four tools' `--selftest`. The graders were also broken on purpose in both
 directions: 14 mutations, all caught, in `logs/p12_mutation_20261129.log` — the ruler's
 `>=` → `>`, a rising floor let through, a refusal reported clean, the handset↔console
 join dropped, `soak_logger` matching the tail while capturing nothing from it, a
 fragmented flood promoted from NOT EVALUATED to PASS, and the pairing never called.
+
+### Streaming exports: what the bench must now look for (§1 P15, 2026-11-29)
+
+The two web CSV routes no longer malloc a 64 KiB block: they stream chunked rows
+through the same walker the handset's `LOG EXPORT n` uses. That changes what a
+refusal and a truncated file mean, and the bench tools follow:
+
+* **Two 503s, two facts.** `503 "no memory for export"` (the response object did not
+  fit) raises `expref=`; `503 "export already streaming"` is the static slot pool —
+  two dive streams + two surface streams — full, and deliberately raises nothing.
+  `web_probe` and `web_storm` classify every 503 by its body and only pair
+  memory-worded (and unworded) ones against `expref=`; a 503 with no readable body is
+  reported in its own bucket, never guessed. A third concurrent download answering
+  `export already streaming` is the cap working, so it is reported but never reddens
+  a leg.
+* **A file can now arrive short after its 200**, and both sides carry the witness.
+  The board: `expab=`, sixth `HEAP,` field, bumped only when the firmware itself cut
+  the stream (the dive edge reaching a dive-file read, re-asked per chunk, or a
+  surface compaction moving records under a running download) — never when a client
+  hung up. The client: the page compares the surface identity row's count, or the
+  dive `M,` trailer's promised snapshot/event counts, against the rows that arrived,
+  and a dive with **no trailer row at all** is flagged truncated in its own right.
+  `hw_accept` and `heap_fragment` grade `expab=` == 0 and monotone on legs whose
+  shape has no dive edge and no compaction; a capture without the field (any pre-
+  2026-11-29 leg) grades NOT EVALUATED, never a quiet zero.
+* **The block crossing is a measured number, not folklore.** On this firmware's own
+  fixture, the CSV text passes 65 536 B between 914 rows (65 535 B) and **915 rows
+  (65 607 B)** — ≈6 h 57 min at the bench's 30 s dive grid — and `test_logfmt`
+  bisects that every run (`test_the_block_crossing_is_measured_not_remembered`) so a
+  row-format change moves the number instead of letting a stale one stand. The old
+  buffered path died earlier still: its whole-file slurp capped at 48 KB, crossed by
+  a dive file at 1327 rows, and a dive past the cap answered `no such dive` while
+  sitting readable on the flash. Both caps are gone; the soak-sized fixture (1400
+  rows, 100 527 B of CSV) streams 486 rows past the ruler.
+* **Metal witness, still open.** No leg has run against this firmware yet. The
+  witness is `web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock` plus a
+  heavy-shape leg graded for 0 × `503 "no memory"`, flat `expref=`, and `expab=`
+  counting exactly the dive-edge cut the lock provokes — against the P13 legs d/f/i
+  (17/29/33 client 503s). Until then no document may claim the refusals are gone on
+  metal. The graders for this section were planted wrong and caught like the others:
+  **18/18** in `logs/p15_mutation_20261129.log`.
 Two of those taught something: the `soak_logger` one first surfaced as an `IndexError`
 that killed the selftest instead of naming the broken contract, so the contract check
 now reads through a bounds-checked getter; and the `GET HEAP` byte-identity mutation

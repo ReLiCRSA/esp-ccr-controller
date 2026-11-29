@@ -25,9 +25,14 @@
 //     literal that survives in a caller is a second rule that drifts: the two
 //     routes already drifted once, and the drift was written down as a design
 //     choice in four documents;
-//   * ordering inside serveDiveCsv: the refusal must precede the 64 KB
-//     allocation and the flash read, or "refused" still costs the heap and the
-//     seek it was supposed to avoid;
+//   * ordering inside serveDiveCsv: the refusal must precede opening the file
+//     and reading its first row, or "refused" still pays the seek;
+//   * that a STREAMED export asks the rule again per chunk (export_lock.h's
+//     csvStreamMayContinue), treats unknown as diving there too, and ends
+//     through a counted abort — the read is spread over seconds now, so one
+//     decision at the request cannot cover a dive edge in the middle;
+//   * that a cut stream is visible on both sides: the page compares the file's
+//     promised row count with what arrived, and the board counts the cut.
 //   * the page renders the refusal as a verdict. A 409 body fed to the CSV
 //     parser reads as "no readable records" — an empty dive instead of the
 //     reason the board gave.
@@ -161,24 +166,24 @@ void test_both_transports_ask_the_rule_and_neither_owns_the_words() {
                         "src/comms/web_server.cpp re-types the refusal: same reason");
 }
 
-// Ordering inside the web route. A refusal that happens after the malloc and
-// the export call refuses the ANSWER and still pays the cost: 64 KB of heap on
-// the network task, and the flash read this decision exists to avoid.
+// Ordering inside the web route. A refusal that happens after the file is
+// opened and the first row is read refuses the ANSWER and still pays the cost:
+// the seek, and the flash read this decision exists to avoid.
 void test_the_web_refusal_happens_before_it_pays_for_an_export() {
     const std::string f = body(readFile("src/comms/web_server.cpp"), "void serveDiveCsv");
     TEST_ASSERT_MESSAGE(!f.empty(), "cannot find serveDiveCsv in src/comms/web_server.cpp");
 
     const size_t decideAt = f.find("exportlock::decide");
-    const size_t allocAt = f.find("std::malloc");
-    const size_t readAt = f.find("diveLogExportCsv");
+    const size_t openAt = f.find("diveLogStreamOpen");
+    const size_t readAt = f.find("logfmt::csvRowNext");
     TEST_ASSERT_TRUE_MESSAGE(decideAt != std::string::npos, "serveDiveCsv does not decide");
-    TEST_ASSERT_TRUE_MESSAGE(allocAt != std::string::npos,
-                             "serveDiveCsv changed shape: no std::malloc to order against — "
-                             "update this test deliberately, not by deleting it");
+    TEST_ASSERT_TRUE_MESSAGE(openAt != std::string::npos,
+                             "serveDiveCsv changed shape: no diveLogStreamOpen to order "
+                             "against — update this test deliberately, not by deleting it");
     TEST_ASSERT_TRUE_MESSAGE(readAt != std::string::npos, "serveDiveCsv does not read the dive");
-    TEST_ASSERT_TRUE_MESSAGE(decideAt < allocAt && decideAt < readAt,
-                             "the lock moved after the allocation or the flash read: a "
-                             "refused export must cost no heap and no seek");
+    TEST_ASSERT_TRUE_MESSAGE(decideAt < openAt && decideAt < readAt,
+                             "the lock moved after the file open or the first row read: a "
+                             "refused export must cost no seek and no flash read");
 
     // The state is the chain's, asked from the router that took the radio down
     // at DIVE START. And an absent router is treated as diving: not knowing is
@@ -187,6 +192,90 @@ void test_the_web_refusal_happens_before_it_pays_for_an_export() {
                         "serveDiveCsv no longer asks the router and treats 'unknown' as "
                         "diving: inferring dive state from a live socket is how this route "
                         "would quietly depend on the radio policy instead of on the dive");
+}
+
+// A streamed export is not one decision at the request: the read now runs over
+// seconds, so the same rule has to be asked again at every chunk boundary. This
+// grades the three things that make that true — the filler asks the header's rule
+// (not its own copy), it treats the unknown as diving for the same reason the
+// request-time decision does, and the two routes both do it.
+void test_a_streamed_export_asks_the_rule_again_at_every_chunk() {
+    const std::string web = readFile("src/comms/web_server.cpp");
+    TEST_ASSERT_MESSAGE(!web.empty(), "cannot read src/comms/web_server.cpp");
+
+    const std::string f = body(web, "size_t fillDive(", "\nsize_t fillSurface(");
+    TEST_ASSERT_MESSAGE(!f.empty(), "cannot find fillDive in src/comms/web_server.cpp");
+    TEST_ASSERT_MESSAGE(f.find("exportlock::csvStreamMayContinue") != std::string::npos,
+                        "the dive CSV filler no longer re-asks the export rule per chunk: "
+                        "a dive opening mid-download would leave a whole-dive flash read "
+                        "running over the live dive file — the exposure §1 P2 was closed "
+                        "as a policy precisely because it was never measurable");
+    TEST_ASSERT_MESSAGE(f.find("rt ? rt->diving() : true") != std::string::npos,
+                        "the per-chunk recheck stopped treating 'unknown' as diving: the "
+                        "chunk path would be the one place the unknown is allowed to read "
+                        "the flash");
+    // The chunk path may not invent its own sentence or its own idea of what a
+    // cut stream means: it ends through the route's abort helper.
+    TEST_ASSERT_MESSAGE(f.find("abortDive(") != std::string::npos,
+                        "fillDive stopped ending the stream through abortDive: an uncounted "
+                        "cut is a truncated download with nothing saying it was cut");
+    TEST_ASSERT_MESSAGE(web.find("\"export locked in dive\"") == std::string::npos,
+                        "src/comms/web_server.cpp re-types the refusal again: the chunk "
+                        "path would be a second owner of the sentence");
+
+    // The surface route has no dive lock — its records are about the machine, not
+    // an open dive — but it must still stop when the file is rewritten under it,
+    // and end through its own counted abort.
+    const std::string sf = body(web, "size_t fillSurface(");
+    TEST_ASSERT_MESSAGE(!sf.empty(), "cannot find fillSurface in src/comms/web_server.cpp");
+    TEST_ASSERT_MESSAGE(sf.find("surfaceLogCompactions()") != std::string::npos,
+                        "the surface CSV filler no longer watches the store's compaction "
+                        "counter: a compaction moves records, and a download spanning one "
+                        "would send rows from two generations of the same file");
+    TEST_ASSERT_MESSAGE(sf.find("abortSurface(") != std::string::npos,
+                        "fillSurface stopped ending the stream through abortSurface");
+}
+
+// A stream that is cut cannot change its status code: the 200 is on the wire.
+// So the honesty has to come from the two places that CAN see it — the file's
+// identity row on the client, the board's counter on the console — and neither
+// may be quietly replaced by a new sentence nobody asked for.
+void test_a_cut_stream_is_visible_on_both_sides() {
+    const std::string web = readFile("src/comms/web_server.cpp");
+    const std::string page = readFile("src/comms/web_page.h");
+    TEST_ASSERT_MESSAGE(!web.empty() && !page.empty(), "cannot read the web module");
+
+    // Client side: both views compare the file's own promised counts with the
+    // rows that arrived. The surface view compares its identity row (the only
+    // row with a count); the dive view compares the M, trailer's snapshot and
+    // event counts, and flags a missing trailer as truncation in its own right.
+    // Without those comparisons a cut download reads as a legitimately short file.
+    TEST_ASSERT_MESSAGE(page.find("header says") != std::string::npos &&
+                            page.find("arrived: file truncated") != std::string::npos,
+                        "the surface view no longer compares the identity row's count with "
+                        "what arrived");
+    TEST_ASSERT_MESSAGE(page.find("trailer says") != std::string::npos,
+                        "the dive view no longer compares the M, trailer's promised counts "
+                        "with the rows that arrived");
+    TEST_ASSERT_MESSAGE(page.find("no trailer row: file truncated") != std::string::npos,
+                        "the dive view stopped treating a missing M, trailer as a truncated "
+                        "download: a stream cut before the last row would render as a "
+                        "complete short dive");
+
+    // Board side: the abort helpers count, and no route ends a stream by
+    // returning zero without going through one.
+    TEST_ASSERT_EQUAL_INT_MESSAGE(2, count(web, "heapwatch::noteExportAborted()"),
+                                  "a cut export stream is no longer counted where the "
+                                  "console and GET HEAP can see it");
+    for (const char* fn : {"size_t fillDive(", "size_t fillSurface("}) {
+        const std::string f = body(web, fn);
+        TEST_ASSERT_MESSAGE(f.find("releaseDive(") != std::string::npos ||
+                                f.find("releaseSurface(") != std::string::npos,
+                            (std::string(fn) + " ends a stream without releasing its file "
+                                              "handle through the route's release helper: a "
+                                              "leaked handle is a download slot lost for the "
+                                              "rest of the boot").c_str());
+    }
 }
 
 // The page must render a refusal as the board's verdict. Before this, a 409
@@ -245,6 +334,8 @@ int main() {
     RUN_TEST(test_the_words_are_the_published_protocol_sentence);
     RUN_TEST(test_both_transports_ask_the_rule_and_neither_owns_the_words);
     RUN_TEST(test_the_web_refusal_happens_before_it_pays_for_an_export);
+    RUN_TEST(test_a_streamed_export_asks_the_rule_again_at_every_chunk);
+    RUN_TEST(test_a_cut_stream_is_visible_on_both_sides);
     RUN_TEST(test_the_page_shows_the_refusal_instead_of_parsing_it_as_a_file);
     RUN_TEST(test_the_list_stays_open_while_the_export_is_locked);
     return UNITY_END();

@@ -189,10 +189,6 @@ SurfAppend surfaceLogAppendBounded(logfmt::SurfaceRecord& r);
 bool surfaceRetryPending(logfmt::SurfaceRecord& landed);
 uint32_t surfaceSkippedRecords();                 // the HB `surfskip=` field
 
-/// Dive-file reads for the web pages. Serialized with the command path (same
-/// lock): an export must not race DIVE START opening the next file. Returns
-/// records emitted, or -1 if the slot is empty.
-int diveLogExportCsv(int slot, void (*sink)(const char*, void*), void* ctx);
 int diveLogList(int* slots, uint32_t* mtimes, uint32_t* seqs, int max);
 
 /// The dive-sequence range on the partition, for the boot banner: false when no
@@ -234,11 +230,41 @@ bool surfaceLogAppend(logfmt::SurfaceRecord& r);
 /// absent, never by a silence that looks like an empty log.
 int surfaceLogBoot(uint32_t& seqLo, uint32_t& seqHi);
 
-/// Streams the whole log to a line sink (the web's /surface.csv). Returns records
-/// emitted, 0 for an empty log. Takes the log mutex: a compaction must not move
-/// records between the pass that writes the identity row and the pass that
-/// streams them, or the header and the rows would describe different files.
-int surfaceLogExportCsv(void (*sink)(const char*, void*), void* ctx);
+
+// ---- streamed export seams (docs/REVIEW.md §1 P15) -------------------------
+// The web answers a CSV download chunk by chunk, so the file has to stay open
+// across callbacks and be read in bounded windows instead of malloc'd whole —
+// the shape behind §1 P12's 503s, which §1 P13's nine flood legs measured.
+// `handle` is one of `kExportStreamHandles` slots owned by the wiring layer: it
+// names the open file, opening twice on the same handle closes whatever was
+// streaming there first, and the route that took a handle closes it — when the
+// stream ends, when it is aborted, and when the client hangs up.
+constexpr int kExportStreamHandles = 4;
+
+/// Opens dive `diveSlot` for a chunked read through `handle`. On true, `rd`
+/// reads the file from its first byte and `fileLen` is its length in bytes.
+/// False means no such dive, an empty file, or no open: the route answers 404.
+bool diveLogStreamOpen(int diveSlot, int handle, logfmt::ByteReader* rd, size_t* fileLen);
+
+/// Opens the surface log through `handle`, with the record count and sequence
+/// range read off the file AT OPEN, under the log mutex: the identity row and
+/// the rows must describe the same file. `compactions` is the store's rewrite
+/// counter at that same moment — a reader that sees it move has had the file
+/// rewritten under it, and stops instead of mixing rows from two generations.
+bool surfaceLogStreamOpen(int handle, logfmt::ByteReader* rd, size_t* fileLen,
+                          int* records, uint32_t* seqLo, uint32_t* seqHi,
+                          uint32_t* compactions);
+
+/// Closes whatever `handle` holds. Always safe, including when it is already
+/// closed: a route reaches this from the stream ending and from the socket
+/// closing, in either order.
+void exportStreamClose(int handle);
+
+/// Surface-log rewrites since this boot (SurfaceStore::compactions). A streamed
+/// /surface.csv read watches this against the value it got at open: compaction
+/// moves records, and a download that spans one would send rows from two
+/// generations of the same file.
+uint32_t surfaceLogCompactions();
 
 // ---- dive continuity: carrying a diver's tissues across a power cycle (H1) --
 // Every startDive() used to reset the tissues, so dive 2 an hour after dive 1

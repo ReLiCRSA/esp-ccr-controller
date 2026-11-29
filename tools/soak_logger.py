@@ -46,13 +46,15 @@ HB_RE = re.compile(
     # 24 h of nothing.
     r"(?:.*? vrail=([\d.]+) railstate=(\d))?"
     # docs/REVIEW.md §1 P12, appended the same way and with the same optionality.
-    # The four numbers are the memory behind a refused web export: free bytes, the
-    # lowest free this boot, the biggest CONTIGUOUS block, and the count of web
-    # exports refused for want of memory. Before this tail a soak could report
-    # "the board is healthy" about a machine whose dive downloads were failing:
-    # the 503 was the only heap telemetry, and it lived in the web layer's answer,
-    # not on the console a soak reads.
-    r"(?:.*? heap=(\d+) heapmin=(\d+) heapbig=(\d+) expref=(\d+))?"
+    # The numbers are the memory story of a web export: free bytes, the lowest
+    # free this boot, the biggest CONTIGUOUS block, and the count of web exports
+    # refused. Before this tail a soak could report "the board is healthy" about
+    # a machine whose dive downloads were failing: the 503 was the only heap
+    # telemetry, and it lived in the web layer's answer, not on the console a
+    # soak reads. §1 P15 appended `expab` — the streams cut after their 200 —
+    # nested optional so a P12..P14 line (heap tail, no expab) still parses.
+    r"(?:.*? heap=(\d+) heapmin=(\d+) heapbig=(\d+) expref=(\d+)"
+    r"(?: expab=(\d+))?)?"
 )
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
@@ -104,15 +106,23 @@ def apply_hb(m, stats) -> dict:
     # from before 2026-11-29, which is the case the optional group exists for:
     # a soak that straddles that flash must keep reading, and the record should
     # say how many lines came from an image that could not say.
-    heap, hmin, hbig, href = (m.group(16), m.group(17), m.group(18), m.group(19))
+    heap, hmin, hbig, href, habs = (m.group(16), m.group(17), m.group(18),
+                                    m.group(19), m.group(20))
     if hbig is None:
         stats["heap_pre_p12_lines"] += 1
     else:
+        if habs is None:
+            # A §1 P12..P14 line: heap yes, aborts unknown. Counted separately
+            # so a straddled reflash reads in the summary as "the cut-stream
+            # number only exists from this line on", never as a quiet zero.
+            stats["heap_pre_p15_lines"] += 1
         free, floor, block, refusals = (int(heap), int(hmin), int(hbig), int(href))
         last["heap"] = free
         last["heapmin"] = floor
         last["heapbig"] = block
         last["expref"] = refusals
+        if habs is not None:
+            last["expab"] = int(habs)
         # `heapmin=` is the board's own floor across the whole boot — including
         # windows with no export and no web command, which is what the beat
         # sampling buys. The two minima here are the SOAK's, over the lines it
@@ -130,6 +140,12 @@ def apply_hb(m, stats) -> dict:
         stats["heap_refusal_max"] = max(stats["heap_refusal_max"], refusals)
         if refusals:
             stats["heap_refusal_lines"] += 1
+        # expab= is the same kind of counter — per boot, monotone — for streams
+        # the board cut after the 200 went out (§1 P15).
+        if habs is not None:
+            stats["heap_abort_max"] = max(stats["heap_abort_max"], int(habs))
+            if int(habs):
+                stats["heap_abort_lines"] += 1
     # last_stats mirrors the LAST line for the heap too: a pre-P12 line clears
     # the heap keys rather than carrying a reading forward from an image that no
     # longer reports one.
@@ -150,8 +166,9 @@ def selftest() -> int:
         "stale_lines": 0, "batlow_lines": 0,
         "rail_low_lines": 0, "rail_high_lines": 0, "rail_unseen_lines": 0,
         "rail_pre_batch_e_lines": 0,
-        "heap_pre_p12_lines": 0, "heap_min_free": None, "heap_floor": None,
-        "heap_min_block": None, "heap_refusal_max": 0, "heap_refusal_lines": 0,
+        "heap_pre_p12_lines": 0, "heap_pre_p15_lines": 0, "heap_min_free": None,
+        "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
+        "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
         "last_stats": None, "max_i2cerr": 0, "max_rec": 0,
     }
     hb = ("HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=3 "
@@ -237,6 +254,43 @@ def selftest() -> int:
                      f"{stats['heap_floor']}: the soak's floor is taken from heapmin=, "
                      f"not from the per-line heap= samples")
 
+    # ---- the §1 P15 append ------------------------------------------------
+    # `expab=` on the same tail: the streams the board cut after the 200. A
+    # soak that counts refusals but not cuts grades a download that half-arrived
+    # as a success.
+    full15 = full + " expab=1"
+    stats["hb_lines"] += 1
+    fixtures += 1
+    m = HB_RE.match(full15)
+    if not m:
+        fails.append("an expab= line did not match HB_RE: the parser does not know "
+                     "the §1 P15 append")
+    else:
+        last = apply_hb(m, stats)
+        if last.get("expab") != 1 or stats["heap_abort_max"] != 1 \
+                or stats["heap_abort_lines"] != 1:
+            fails.append(f"expab=1 not folded into the stats: {last} {stats}")
+        if stats["heap_min_block"] != 41000:
+            fails.append("the expab line disturbed the block minima: the append must "
+                         "not move an existing group")
+
+    # A P12..P14 line (heap tail, no expab=): the line still parses and the
+    # missing number is COUNTED as unknown, not defaulted to zero.
+    stats["hb_lines"] += 1
+    fixtures += 1
+    pre15_before = stats["heap_pre_p15_lines"]
+    m = HB_RE.match(full)      # the P12 shape, deliberately without the append
+    last = apply_hb(m, stats)
+    if "expab" in last or stats["heap_pre_p15_lines"] != pre15_before + 1:
+        fails.append(f"a pre-P15 line was read as expab=0: unknown must stay unknown "
+                     f"({last})")
+    if stats["heap_abort_max"] != 1:
+        fails.append(f"a pre-P15 line reset or faked the abort counter: {stats}")
+    # and the summary says which beats could not know
+    note = heap_summary_line(stats)
+    if "expab" not in note or "streams cut" not in note:
+        fails.append(f"the soak summary never mentions the cut-stream counter: {note}")
+
     # The straddle, heap edition: an image without the tail clears the keys.
     stats["hb_lines"] += 1
     fixtures += 1
@@ -268,20 +322,31 @@ def heap_summary_line(stats) -> str:
     line = (f"heap: min free {stats['heap_min_free']}, board floor {stats['heap_floor']}, "
             f"biggest block ever seen down to {stats['heap_min_block']}, "
             f"exports refused {stats['heap_refusal_max']} (max in one boot, "
-            f"{stats['heap_refusal_lines']} beats carrying one)")
+            f"{stats['heap_refusal_lines']} beats carrying one), "
+            f"streams cut {stats['heap_abort_max']} (max in one boot, "
+            f"{stats['heap_abort_lines']} beats carrying one)")
     try:
         import hw_accept
         need = hw_accept.firmware_export_block()
     except Exception as e:                                    # noqa: BLE001
         return line + f" [export block not read: {e}]"
     if stats["heap_min_block"] < need:
-        line += (f" — and the export routes ask for {need} in one block, so during at "
-                 f"least one beat a dive download COULD NOT have been served here")
+        # Since §1 P15 (2026-11-29) NO route mallocs this block: the sentence
+        # names what the number means now — a beat where the buffered routes
+        # that existed before that change could not have served a download, and
+        # a headroom level every leg is still graded against.
+        line += (f" — under the {need} B ruler §1 P13 graded the buffered export "
+                 f"routes against; post-P15 routes stream and need no such block, "
+                 f"so on current firmware this is headroom, not a refusal")
     else:
-        line += f" — every beat could have served a {need} B export"
+        line += f" — every beat held the {need} B ruler (§1 P15: no route asks for it now)"
     if stats["heap_refusal_max"] and stats["heap_min_block"] >= need:
-        line += (" !! refusals happened while a block that size WAS available: the "
-                 "fragmentation story is not the one this grade predicts")
+        line += (" !! refusals happened while a block that size WAS available: "
+                 "post-P15 the only refusal left is the response object itself, so "
+                 "this is that, or a regression")
+    if stats["heap_pre_p15_lines"]:
+        line += (f" [{stats['heap_pre_p15_lines']} beats carried the heap tail but no "
+                 "expab= — the cut-stream number only exists from the §1 P15 flash on]")
     return line
 
 
@@ -331,11 +396,14 @@ def main() -> int:
         # contiguous block (heapwatch.h's kExportBlock), so a beat with a smaller
         # biggest block is a beat where a diver's phone was going to be refused.
         "heap_pre_p12_lines": 0,
+        "heap_pre_p15_lines": 0,   # heap tail present, no expab=: pre-§1 P15 beats
         "heap_min_free": None,
         "heap_floor": None,
         "heap_min_block": None,
         "heap_refusal_max": 0,     # max expref= seen in one boot (per-boot counter)
         "heap_refusal_lines": 0,   # beats that carried a nonzero expref=
+        "heap_abort_max": 0,       # max expab= seen in one boot (same shape)
+        "heap_abort_lines": 0,     # beats that carried a nonzero expab=
         "last_stats": None,
         "max_i2cerr": 0,   # max per-epoch counters seen
         "max_rec": 0,
@@ -346,6 +414,7 @@ def main() -> int:
     t_end = time.monotonic() + args.hours * 3600.0
     last_hb = time.monotonic()
     heap_was_said = False   # the refusal shout is once per soak, not once per beat
+    abort_was_said = False  # same, for the cut-stream shout
 
     with raw_path.open("a", buffering=1) as raw:
         buf = b""
@@ -382,14 +451,21 @@ def main() -> int:
                                     f" vrail={vrail} railstate={railstate}")
                         heap_txt = ("" if m.group(18) is None else
                                     f" heap={m.group(16)} big={m.group(18)} "
-                                    f"expref={m.group(19)}")
+                                    f"expref={m.group(19)}"
+                                    + (f" expab={m.group(20)}"
+                                       if m.group(20) is not None else ""))
                         if stats["heap_refusal_max"] and not heap_was_said:
                             heap_was_said = True
                             print(f"[soak] {time.strftime('%X')} !! web exports "
-                                  f"refused for want of memory: expref="
-                                  f"{m.group(19)} — a diver's download failed and "
-                                  f"this is the first place it shows (docs/REVIEW.md "
-                                  f"§1 P12)")
+                                  f"refused: expref={m.group(19)} — a diver's "
+                                  f"download did not arrive and this is the first "
+                                  f"place it shows (docs/REVIEW.md §1 P12)")
+                        if stats["heap_abort_max"] and not abort_was_said:
+                            abort_was_said = True
+                            print(f"[soak] {time.strftime('%X')} !! export streams "
+                                  f"cut mid-download: expab={m.group(20)} — a client "
+                                  f"holds a short file and this counter is the "
+                                  f"board's only word about it (docs/REVIEW.md §1 P15)")
                         print(f"[soak] {time.strftime('%X')} cells={last['c']} "
                               f"fresh={last['fresh']} smp={smp} "
                               f"i2cerr={cerr} rec={rec} boots={stats['boots']}"

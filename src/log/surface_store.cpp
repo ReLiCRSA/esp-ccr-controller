@@ -101,9 +101,12 @@ bool SurfaceStore::compact(int drop) {
 bool SurfaceStore::append(logfmt::SurfaceRecord& r) {
     const int held = count();
     const int drop = logfmt::compactSurface(held, kMaxRecords);
-    if (drop > 0 && !compact(drop))
-        Serial.printf("surface: compaction failed, log grows past %d for now\n",
-                      kMaxRecords);
+    if (drop > 0) {
+        if (compact(drop)) compactions_++;
+        else
+            Serial.printf("surface: compaction failed, log grows past %d for now\n",
+                          kMaxRecords);
+    }
 
     r.seq = lastSeq() + 1u;   // the file is the only durable counter
     if (r.seq > logfmt::SEQ_MAX) r.seq = logfmt::SEQ_MAX;
@@ -118,28 +121,9 @@ bool SurfaceStore::append(logfmt::SurfaceRecord& r) {
     return ok;
 }
 
-int SurfaceStore::exportCsv(void (*sink)(const char* line, void* ctx),
-                            void* ctx) const {
-    uint32_t lo = 0, hi = 0;
-    const int n = records(&lo, &hi);
-    if (n < 0) return -1;
-
-    char line[192];
-    if (logfmt::surfaceCsvHeader(line, sizeof(line), n, lo, hi))
-        sink(line, ctx);
-    if (n == 0) return 0;
-
-    File f = LittleFS.open(kPath, "r");
-    if (!f) return -1;
-    int emitted = 0;
-    uint8_t buf[kStride];
-    logfmt::SurfaceRecord r{};
-    while (f.read(buf, sizeof(buf)) == (int)sizeof(buf)) {
-        if (!logfmt::unpackSurface(buf, r)) break;
-        if (!logfmt::surfaceCsvLine(line, sizeof(line), r)) break;
-        sink(line, ctx);
-        emitted++;
-    }
-    f.close();
-    return emitted;
+bool SurfaceStore::openRead(File& out, size_t& len) const {
+    out = LittleFS.open(kPath, "r");
+    if (!out) return false;
+    len = static_cast<size_t>(out.size());
+    return true;   // len 0 is "no records yet", an honest empty export
 }

@@ -23,6 +23,7 @@ std::atomic<uint32_t> g_free{kNoSample};
 std::atomic<uint32_t> g_min{0xFFFFFFFFu};
 std::atomic<uint32_t> g_big{kNoSample};
 std::atomic<uint32_t> g_refused{0u};
+std::atomic<uint32_t> g_aborted{0u};
 std::atomic<bool> g_sampled{false};
 
 }  // namespace
@@ -32,6 +33,7 @@ void reset() {
     g_min.store(0xFFFFFFFFu, std::memory_order_relaxed);
     g_big.store(kNoSample, std::memory_order_relaxed);
     g_refused.store(0u, std::memory_order_relaxed);
+    g_aborted.store(0u, std::memory_order_relaxed);
     g_sampled.store(false, std::memory_order_relaxed);
 }
 
@@ -53,8 +55,9 @@ void note(uint32_t freeNow, uint32_t largestBlock) {
 Snapshot snapshot() {
     if (!g_sampled.load(std::memory_order_relaxed))
         return Snapshot{kNoSample, kNoSample, kNoSample,
-                        g_refused.load(std::memory_order_relaxed)};
-    // Deliberately not a transaction: these are four independent samples, and a
+                        g_refused.load(std::memory_order_relaxed),
+                        g_aborted.load(std::memory_order_relaxed)};
+    // Deliberately not a transaction: these are independent samples, and a
     // line can mix two beats — mid-update it can even carry `min` above `free`,
     // because a lower sample may be stored before its floor lands. Nothing that
     // reads this line infers a cause from one line's ordering; the bench grades
@@ -63,22 +66,28 @@ Snapshot snapshot() {
     return Snapshot{g_free.load(std::memory_order_relaxed),
                     g_min.load(std::memory_order_relaxed),
                     g_big.load(std::memory_order_relaxed),
-                    g_refused.load(std::memory_order_relaxed)};
+                    g_refused.load(std::memory_order_relaxed),
+                    g_aborted.load(std::memory_order_relaxed)};
 }
 
 void noteExportRefusal() { g_refused.fetch_add(1u, std::memory_order_relaxed); }
 
 uint32_t exportRefusals() { return g_refused.load(std::memory_order_relaxed); }
 
+void noteExportAborted() { g_aborted.fetch_add(1u, std::memory_order_relaxed); }
+
+uint32_t exportAborts() { return g_aborted.load(std::memory_order_relaxed); }
+
 size_t format(const Snapshot& s, char* buf, size_t n) {
-    // "HEAP,4294967295,4294967295,4294967295,4294967295\n" is the worst case;
-    // refuse rather than emit half a protocol line, which a client would parse
-    // as a shorter answer, not a broken one.
-    const int w = std::snprintf(buf, n, "HEAP,%u,%u,%u,%u\n",
+    // "HEAP,4294967295,4294967295,4294967295,4294967295,4294967295\n" is the
+    // worst case; refuse rather than emit half a protocol line, which a client
+    // would parse as a shorter answer, not a broken one.
+    const int w = std::snprintf(buf, n, "HEAP,%u,%u,%u,%u,%u\n",
                                 static_cast<unsigned>(s.freeHeap),
                                 static_cast<unsigned>(s.minFreeHeap),
                                 static_cast<unsigned>(s.largestBlock),
-                                static_cast<unsigned>(s.exportRefusals));
+                                static_cast<unsigned>(s.exportRefusals),
+                                static_cast<unsigned>(s.exportAborts));
     if (w < 0 || static_cast<size_t>(w) >= n) return 0;
     return static_cast<size_t>(w);
 }

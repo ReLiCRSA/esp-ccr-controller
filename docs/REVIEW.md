@@ -1117,13 +1117,32 @@ the window that loses unread bytes, the CRC stop that stops reporting truncation
 the filler that stops re-asking the dive rule, the uncounted cut, the renumbered
 `HEAP,` line, and the page that stops flagging a missing trailer.
 
-**Not claimed yet: the metal witness.** No leg has run against this firmware. The
-witness is a dive-cycle leg (`web_probe.py --handset /dev/ttyACM1 --dive-cycle
---export-lock`) plus a heavy-shape leg graded for 0 × `503 "no memory"`, a flat
-`expref=`, and `expab=` counting exactly the dive-edge cut the lock provokes —
-compared against legs d/f/i above. Until it runs, the claim this section may carry
-is "the allocation is gone in code, and its absence is tested", not "the refusals
-are gone on metal".
+**Witnessed on metal the same day, 2026-11-29** (`logs/p15_witness_20261129.log`,
+`logs/p15_storm_8c_a{,_stdout}_20261129.log`, `logs/p15_cut_race_20261129.log`,
+firmware at this section's own commit, flashed with the explicit-port gate):
+
+* the P13 heavy shape rerun — 8 clients + 100 half-open, 40 s, plus the handset
+  export leg (13/13 acked, 104 rows streamed) — fragmented the board to a
+  `heapbig` of 59 380, *under the ruler*, and produced **0 `no memory` refusals
+  and a flat `expref=` 0**, against 17 / 29 / 33 client 503s and 58 / 98 / 175
+  counted in legs d / f / i. The block still moves under load — it simply is not
+  what an export pays for any more. The leg's one 503 was the **slot cap**
+  (`export already streaming`, two of the flood's own export requests overlapping
+  a third), graded NOT EVALUATED against the counter exactly as designed, and the
+  tool refused to call the block-vs-503 pairing arithmetic any more.
+* `web_probe --handset /dev/ttyACM1 --dive-cycle --export-lock`: 86 checks,
+  0 failures — and note the refusal during a dive is still the request-time 409
+  `export locked in dive`, so the lock leg alone never exercises the abort path.
+* the abort path itself was raced on purpose: `GET /dive/8.csv` opened,
+  `DIVE START` on UART2 into the stream. The client held `200` with 8 bytes, one
+  row, **no trailer row** — the page's truncation check is what names that file
+  cut, not a status code — and the board answered `HEAP,178696,138440,110580,0,2`:
+  the sixth field moved 1→2 with the cut (and again 2→3 in the repeat race, a
+  second boot's stream). `DIVE END`, and the same URL answered the whole file,
+  trailer row included, byte-identical across two fetches. A first probe attempt
+  is deliberately NOT in the artifact: the PC's wlan0 was disconnected after the
+  flash reset and every fetch timed out — recorded here so the next reader knows
+  what a void leg looks like.
 
 
 ---
@@ -1209,7 +1228,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the board's heap was invisible to everything except a 503 count | `503 "no memory for export"` was the only heap telemetry this bench could see, and it arrived after the allocation had already failed; the web layer kept a minimum (`minFreeHeap()`) that **nothing in the tree called** | **closed 2026-11-29** | one owner (`comms/heapwatch`) for four counters: the `HB` beat's appended `heap=/heapmin=/heapbig=/expref=`, `GET HEAP` on both transports, and a refusal counter sampled at the refusal. Both export routes malloc the header's own `kExportBlock`, and the tools read that constant out of the header. Witnessed as arithmetic on metal (`logs/p12_storm_8c_d_stdout_20261129.log`): block 38 900 against the 65 536 asked, **19 refusals counted and the same 19 seen by clients** | §1 P12 |
 | a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **open (the mechanism), §1 P13** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg | §1 P13 |
 | the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
-| the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (metal witness legs pending) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
+| the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (witnessed on metal the same day) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
 | `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28) | an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
 
 

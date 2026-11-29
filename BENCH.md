@@ -764,13 +764,16 @@ refusal and a truncated file mean, and the bench tools follow:
   a dive file at 1327 rows, and a dive past the cap answered `no such dive` while
   sitting readable on the flash. Both caps are gone; the soak-sized fixture (1400
   rows, 100 527 B of CSV) streams 486 rows past the ruler.
-* **Metal witness, still open.** No leg has run against this firmware yet. The
-  witness is `web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock` plus a
-  heavy-shape leg graded for 0 × `503 "no memory"`, flat `expref=`, and `expab=`
-  counting exactly the dive-edge cut the lock provokes — against the P13 legs d/f/i
-  (17/29/33 client 503s). Until then no document may claim the refusals are gone on
-  metal. The graders for this section were planted wrong and caught like the others:
-  **18/18** in `logs/p15_mutation_20261129.log`.
+* **Metal witness, run 2026-11-29.** `logs/p15_witness_20261129.log` (dive-cycle +
+  export-lock leg, 86 checks 0 failures, and the deliberate cut race: a stream
+  caught by `DIVE START` arrives `200` + one row + no trailer, and `HEAP,`'s sixth
+  field moves; after `DIVE END` the same URL answers whole and byte-identical on a
+  re-fetch) and `logs/p15_storm_8c_a{,_stdout}_20261129.log` (the P13 heavy shape
+  rerun: `heapbig` down to 59 380 — under the ruler — with **0** memory refusals,
+  flat `expref=`, and the leg's single 503 classified and reported as the slot cap,
+  not paired) against P13 legs d/f/i (17/29/33 client 503s). The graders for this
+  section were planted wrong and caught like the others: **18/18** in
+  `logs/p15_mutation_20261129.log`.
 Two of those taught something: the `soak_logger` one first surfaced as an `IndexError`
 that killed the selftest instead of naming the broken contract, so the contract check
 now reads through a bounds-checked getter; and the `GET HEAP` byte-identity mutation

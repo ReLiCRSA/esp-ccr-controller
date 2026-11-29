@@ -334,12 +334,13 @@ void test_the_web_layer_samples_and_does_not_own_a_minimum() {
 }
 
 // Cross-language join, pinned in the firmware's own test: a field on the wire
-// that no parser knows is a field nobody reads. Three tools parse the HB tail;
+// that no parser knows is a field nobody reads. Four tools parse the HB tail;
 // web_probe.py parses the `HEAP,` ANSWER instead, and grades the refusal against
 // the block read out of this header — which is why its check is different, and
 // why it must import the number rather than type 65536 itself.
 void test_the_bench_parsers_know_the_new_fields() {
-    for (const char* tool : {"tools/soak_logger.py", "tools/hw_accept.py", "tools/web_storm.py"}) {
+    for (const char* tool : {"tools/soak_logger.py", "tools/hw_accept.py",
+                             "tools/web_storm.py", "tools/heap_fragment.py"}) {
         const std::string t = readFile(tool);
         TEST_ASSERT_MESSAGE(!t.empty(), (std::string("cannot read ") + tool).c_str());
         TEST_ASSERT_MESSAGE(t.find("heapbig=") != std::string::npos,
@@ -347,6 +348,32 @@ void test_the_bench_parsers_know_the_new_fields() {
                                                 "the field, the bench does not read it, "
                                                 "and §1 P12 is unfixed on the reading "
                                                 "side").c_str());
+    }
+    // The two tools that read the beat WITHOUT owning a regex must import the one
+    // owner AND apply it. A fourth regex for the same tail is how a flood's memory
+    // story stops being read (the §1 P12 finding, one level up), and an import
+    // that is never applied is the same failure with a cleaner diff.
+    for (const char* tool : {"tools/web_storm.py", "tools/heap_fragment.py"}) {
+        const std::string t = readFile(tool);
+        TEST_ASSERT_MESSAGE(t.find("HB_HEAP_RE") != std::string::npos,
+                            (std::string(tool) + " types its own copy of the HB heap tail "
+                                                "instead of importing hw_accept's: four "
+                                                "parsers of one wire format drift").c_str());
+        TEST_ASSERT_MESSAGE(t.find("HB_HEAP_RE.search") != std::string::npos,
+                            (std::string(tool) + " imports the heap tail and never applies "
+                                                "it: the beat arrives and the memory in it "
+                                                "is still thrown away").c_str());
+        TEST_ASSERT_MESSAGE(t.find("FIRMWARE_EXPORT_BLOCK") != std::string::npos,
+                            (std::string(tool) + " grades memory without the block this "
+                                                "header publishes").c_str());
+        // And they must not grow their own copy of the tail. This asks for the
+        // SHAPE of a private regex (`heapmin=(` ) rather than for the field names,
+        // which these tools legitimately write in prose and in the caution they
+        // print about what a beat cannot say.
+        TEST_ASSERT_MESSAGE(t.find("heapmin=(") == std::string::npos,
+                            (std::string(tool) + " compiles a heap tail of its own: the "
+                                                "beat's wire format now has two owners, "
+                                                "and §1 P12 removed exactly that").c_str());
     }
     const std::string probe = readFile("tools/web_probe.py");
     TEST_ASSERT_MESSAGE(!probe.empty(), "cannot read tools/web_probe.py");

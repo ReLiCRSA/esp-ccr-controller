@@ -173,6 +173,19 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # named mutations (logs/stormgrade_mutation_20261128.log, and the
                                  # ten §1 P12 ones in logs/p12_mutation_20261129.log)
 tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 9 fixtures (the four extra are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum)
+tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation leg, no port:
+                                   # the phase table (beats per phase, the block RANGE not
+                                   # one sample, the state a window ENDED IN and not only
+                                   # its extremes, a phase's refusal DELTA not its counter),
+                                   # the four phase answers in three states, the refusal↔503
+                                   # pairing, the radio windows on both transports, and
+                                   # scans of its own source — five phases driven, their
+                                   # window flags real, the answers printed, the capture
+                                   # flushed on the exception path, the shared heap regex
+                                   # imported AND applied, the beats and the console
+                                   # lines stamped by one clock. 64 checks; 37 named
+                                   # mutations, all caught
+                                   # (logs/p13_mutation_20261129.log)
 ```
 
 Two radio-policy legs are opt-in on top of the run above: `--wifi-idle
@@ -691,6 +704,112 @@ now reads through a bounds-checked getter; and the `GET HEAP` byte-identity muta
 reddened six checks at once, which is how the shape gate proved it was load-bearing.
 
 ---
+
+### Where the fragments live: `tools/heap_fragment.py` (added 2026-11-29, §1 P13)
+
+§1 P12 put four memory fields on the beat; this tool spends them. It walks **one boot**
+through five labelled phases and reports `heapbig` per phase — its minimum **and** the
+state the window ended in — because §1 P13's questions are separable only in time:
+
+| phase | how the leg produces it | what it asks |
+|---|---|---|
+| `idle` | nothing asked | was the block already under the ruler before anyone asked? |
+| `flood` | `web_storm.py`'s clients, paths and shape-derived floor, in this window | does the load take it under? |
+| `after` | load stopped, access point still up | does it unwind on its own? |
+| `ap-down` | `WIFI OFF` on the handset link (UART2) | do the radio's structures hold what is left? |
+| `ap-up` | `WIFI ON`, then the bench's own rejoin | does the answer survive the radio coming back? |
+
+```
+# one boot, ~9 min (leg h's capture ends at 522 s): 12 clients + 160 half-open for 150 s,
+# 150 s of nothing, radio down, radio up
+~/.platformio/penv/bin/python tools/heap_fragment.py \
+    --console /dev/ttyUSB0 --handset /dev/ttyACM1 --nmcli-profile ESP-CCR-3828 \
+    --clients 12 --half-open 160 --seconds 150 --after 150 \
+    --log logs/p13_fragment_20261129_h.log
+#   phase     beats  min free    floor  block min  block max  block tail  ref delta
+#     idle       10    190832    63580     110580     110580     110580          0
+#     flood      33    136864    63580      65524     110580      94196         17
+#     after      31    189304    63580     110580     110580     110580          0
+#     ap-down    15    190840    63580     110580     110580     110580          0
+#     ap-up      15    181028    63580     110580     110580     110580          0
+#   does the load fragment the block .... YES: idle min 110580 -> flood min 65 524
+#   does it unwind when the load stops .. YES: the last 4 beats with no client connected are back over the ruler
+#   does taking the AP down free it ..... NOT EVALUATED: the block was already over the ruler when the radio went down
+#   does the radio coming back change it  SAME: ap-down min 110580, ap-up min 110580
+#   10 PASS, 0 failure(s), 0 not evaluated
+#   logs/p13_fragment_20261129_h_stdout.log is the report, ..._h.log the beats it reads
+```
+
+**The four phase answers are readings, not verdicts.** `does the load fragment the block`,
+`does it unwind when the load stops`, `does taking the AP down free it` and `does the radio
+coming back change it` each print `YES` / `NO` / `SAME` / `CHANGED` / `NOT EVALUATED` with
+the two numbers they are keyed on. A leg that printed PASS for "the sockets hold the
+fragments" would be a claim about AsyncTCP's internals; this one says which number moved.
+The first two are gated on the load claim, because "the load did it" is exactly what that
+claim establishes. The last two are **not** gated on it: a low block is a state of the
+machine whether or not this leg proved who made it — and when the load did not grade, the
+answer says so ("the state is unattributed") and the "what this instrument cannot say"
+block says it again.
+
+**A phase's minimum and its ending state are different numbers, and the last two answers
+use the second.** `block tail` is the highest block in a phase's last four beats: the state
+the next phase starts from. Keying the AP question on the minimum printed "the access point
+went down and the block came back" for a leg whose own report showed the block already back
+over the ruler before anyone touched the radio — its minimum was 61 428, its last four
+beats 110 580, and the wired read at that same boundary said 86 004
+(`logs/p13_fragment_20261129_d_stdout.log`, and docs/REVIEW.md §5).
+
+**The radio state is witnessed twice, from two transports.** The leg sends `WIFI OFF` over
+**UART2** — never the USB console, which is a monitor — and then grades the console's words
+rather than its own intent: `wifi: radio down (diver's WIFI OFF)` and `wifi: radio up
+(clear)` must both appear, the `ap-down` beats must lie between them, and the firmware's own
+`GET WIFI` on the wired link must answer `on=0` at those edges. On leg H the console check
+reads "14/15 ap-down beats inside that window (1 before the console's own radio-down line,
+which is the command taking effect, and 0 after the radio-up line)" and the wired one
+"on=[0, 0] through ap-down, [1, 1] at ap-up, with [0, 0] stations associated". Those two
+checks caught, on their first run on metal, that the beats were stamped by raw
+`time.monotonic()` while the console lines were stamped relative to the reader: 14 beats at
+118 548 s against a radio line at 286 s, and both AP answers correctly declined
+(`logs/p13_fragment_20261129_f_stdout.log`, `..._g_stdout.log`).
+
+**The bench loses its own association under these shapes, and the leg says so.** At 12
+clients + 160 half-open the board's AP stopped answering this PC mid-window: 368
+`EHOSTUNREACH` after a clean start (`logs/p13_fragment_20261129_b.log`) and 24 at 8 + 100
+(`..._c.log`). The flood watcher re-arms the association once inside the window, counts it,
+and hands the number to the grader. The load claim itself is keyed on `web_storm.py`'s
+shape-derived floor — *the floor's only job is to catch the run that reached nobody* — so
+the bar H's 96 answered of 482 attempts clears is the same bar a window carrying 24
+unreachable connects has to clear (`..._c.log`: 96 of 280, and it grades), while a window
+that answered 32 of 545 does not (`..._b.log` is that RED). An
+earlier cut keyed on the errno names instead and called a 96-answered window unloaded; that
+is in docs/REVIEW.md §5.
+
+The capture is flushed at every phase boundary and from the handset session's exit, so a leg
+that dies in `ap-up` still leaves `idle`/`flood`/`after` readable, and that same exit path
+restores `WIFI ON`: a leg that raises between the two words must not leave the board's
+access point down for the next operator.
+
+**Nine legs ran on 2026-11-29** (`logs/p13_fragment_20261129_a…_i`, shapes from 8 clients +
+100 half-open up to 16 + 200, the heaviest taking 580 s of wall clock); what they measured is
+written up in docs/REVIEW.md §1 P13.
+The heaviest shape, `i` at 16 + 200 for 180 s, is the one that went deepest — a flood-phase
+`heapbig` of 12 276 against the 65 536 the routes want — and it is also the leg whose
+refusal pair disagreed by one (36 counted, 33 seen), which the tool prints as arithmetic
+rather than hiding.
+
+What pins it: 64 checks in `--selftest` (planted beat streams for every answer — the
+fragmented boot, the relaxing boot, the boot already low before anyone asked, the
+dip-and-recover boot with leg D's numbers, a leg with one beat per phase, a boot that
+started mid-leg, a radio that never moved, a radio window that closed early, a window that
+was mostly beats taken before the radio went down, and a window that reached nobody), scans
+of the tool's own source for the wiring a passing run would otherwise hide, and 37 named
+mutations in `logs/p13_mutation_20261129.log` — all caught. Three of those mutations are
+probed by the **firmware's** test, not the tool's: `test/test_heapwatch` greps this tool and
+reddens if it stops importing `HB_HEAP_RE`, stops applying it, grows a `heapmin=(` regex of
+its own, or grades memory without `FIRMWARE_EXPORT_BLOCK`. That cross-language guard exists
+because a scan written inside the file it scans can be edited away by the edit that breaks
+the rule — measured, not assumed: a whole-file `sed` over this tool rewrote its own ruler
+check and the check passed on the broken file, while the C++ scan reddened.
 
 ### `cfggen=` — the applied rules as a generation pair
 

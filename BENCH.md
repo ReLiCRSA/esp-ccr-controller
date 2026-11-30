@@ -136,13 +136,16 @@ tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ru
                                  # id-8 stream fixtures (an arm-refusal row passes; a
                                  # DONE row for a run that was never confirmed, and two
                                  # verdict rows for one arm, are refused). Re-counted
-                                 # 2026-11-30: 284 cases, the extra ones being the
+                                 # 2026-11-30: 291 cases, the extra ones being the
                                  # battery-metering legs (--vbat-meter / --vbat-fit):
                                  # a declared optimism is graded against the meter, a
                                  # two-term floor is resolved not restated, points from
                                  # two firmware images are never averaged, and the fit
                                  # refuses both to trim an offset and to let a floor
-                                 # absorb more than was measured. 22 of 22 mutations
+                                 # absorb more than was measured, and the sense path
+                                 # bracketed by two meters at both ends (a series
+                                 # junction becomes a measurement instead of a guess).
+                                 # 26 of 26 mutations
                                  # caught (logs/p1_mutation_20261130.log).
 tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock
                                  # 83 checks (2026-11-28). 4 failures, all of them the
@@ -2567,17 +2570,36 @@ now keeps.
       Witnessed on the same boot: `battery: sense IMPLAUSIBLE: 12.52 V cannot be a
       1-cell pack of this chemistry (floor 3.65 V, ceiling 4.60 V)` — the new floor
       in the sentence, and the fail-closed half firing at the same moment.
-      The instrument is graded both ways: **284 host cases, exit 0**, and
-      **22 of 22 mutations caught** (`logs/p1_mutation_20261130.log`), including
+      The instrument is graded both ways: **291 host cases, exit 0**, and
+      **26 of 26 mutations caught** (`logs/p1_mutation_20261130.log`), including
       "the floor declares the optimism but never adds it", "the fit stops checking
-      that the floor absorbs what it measured", and "the fit stops checking that
+      that the floor absorbs what it measured", "the fit stops checking that
       the floor was not pushed up beyond the measurement" (over-absorbing costs dive
-      availability and no meter would ever notice).
-      **Still open on this item**: the reading at three loads with the **cell back
-      on the node** — this bench's node is a 5 V rail, not a cell, which is why
-      `vbat=4.97 batlow=1 al=0x0010` is the firmware being right, not wrong.
-      §1 P1 of `docs/REVIEW.md` has the resistance procedure, why `vbat=34.71` was
-      a pinned pad rather than a measurement, and the open cell-identity question.
+      availability and no meter would ever notice), "the sense-path bracket is
+      dropped, so a series junction becomes invisible to the fit", and "the path
+      check stops pairing by node, so any two meters become one measurement".
+      **Witnessed on a real pack the same evening** — one 3.7 V Li-ion on the node,
+      metered at three points while HB answered: cell terminals **3.80 V**, board pack
+      input pads **3.85 V**, GPIO35 pad **353 mV**, HB median **4.07 V** with
+      `batlow=0 al=0x0000` and the handset's `T,` row ending `FLAGS0x00,4.07`. That
+      closes the question this item could not answer before: the path meters
+      **10.91** (3.85 / 0.353) against the header's 11.00, so any element between the
+      cell and the divider would be dropping **−0.03 V** — a bound, where a silicon
+      junction would read ~0.7 V and a Schottky ~0.3 V. Nothing is in the path, so the
+      +0.25 V belongs to the ADC and not the copper, and `--vbat-fit` now grades that
+      as a check (`nothing measurable sits between the pack and the divider`, pairing
+      an input point with a pin point only when their HB medians agree). The six-point
+      fit, clips *and* pack, is still one line: residual 2.7 mV, offset +18.4 mV at the
+      pin, 0.25 V needed at the pack, 0.25 V absorbed. And the bare pack landing at
+      353 mV is exactly where the 47 k bottom-clip put it — two unrelated sources
+      reaching the same node voltage.
+      **Still open on this item**: the two loaded readings. HB's `vbat=` is a
+      median-of-8 fed by a burst every ~3 s, so valve pulses do not move it — measured,
+      not assumed: `MANUAL` (`sp=0.400` against air 0.217) and `TEST CELLS` both left
+      HB at 4.07–4.10 V. A sustained load is what would move it, and this bench has no
+      power resistor until the parts arrive. §1 P1 of `docs/REVIEW.md` has the
+      resistance procedure, why `vbat=34.71` was a pinned pad rather than a
+      measurement, and the load leg written as an open item rather than an assumed one.
 - [ ] Battery, second half — the chemistry matches the machine: `VBAT_CELLS` in
       `include/config/defaults.h` says **1** and the pack on the bench must be one
       3.7 V Li-ion. Everything else is derived from it — the alarm floor
@@ -2640,13 +2662,25 @@ now keeps.
       refuses a reading this chemistry cannot produce, and the host tests cover
       it, but no run of this image has ever produced the fault: driving the
       sense pad to 5 V (what produced §1 P1's `vbat=34.71`) should print
-      `battery: sense IMPLAUSIBLE: 34.71 V cannot be a 1-cell pack of this
-      chemistry (floor 3.40 V, ceiling 4.60 V)`, take HB to `batlow=1` with
+      `battery: sense IMPLAUSIBLE: <reading> V cannot be a 1-cell pack of this
+      chemistry (floor 3.65 V, ceiling 4.60 V)`, take HB to `batlow=1` with
       `al=0x0010`, light the handset's battery marker, and make the pre-dive
       BATTERY step refuse — then removing the drive should print the clearing
       sentence, which is a different sentence on purpose (the old single printf
-      said "cannot be a 1-cell pack" on the clearing edge too). Until that is
-      seen, the claim on this path is "host-tested", not "bench-tested".
+      said "cannot be a 1-cell pack" on the clearing edge too).
+      **Half of this was witnessed on 2026-11-30**, on the shipping image with the
+      floor carrying the metered optimism: the node sat on a 5 V rail, the ADC pad
+      read 1114 mV, and the boot printed `battery: sense IMPLAUSIBLE: 12.52 V cannot
+      be a 1-cell pack of this chemistry (floor 3.65 V, ceiling 4.60 V)` while HB went
+      to `vbat=12.52 batlow=1 al=0x0010`
+      (`logs/p1_meter_20261130_console.log`) — so the note above quoting a
+      `floor 3.40 V` sentence is stale, and the number the firmware prints is now the
+      two-term floor. Still unwitnessed, and all three need the out-of-band state
+      back on the node: the handset's battery marker, the pre-dive BATTERY step
+      refusing, and the **clearing** sentence on the edge where the drive comes off —
+      which cannot be faked by a fresh boot, because a boot re-seeds and never has an
+      edge to print. Until those are seen, the claim on this path is "host-tested,
+      sentence witnessed", not "bench-tested end to end".
 - [x] Rail, first half — **today's truth, no build change**: boot the flashed image
       and the console must contain `rail: coil rail NOT SENSED (VRAIL_SENSE=0, no
       divider fitted): no check here has looked at the 12 V the valve runs on`, and

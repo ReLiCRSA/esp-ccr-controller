@@ -73,7 +73,7 @@ what would close it. Nothing here is a style preference: every entry is either a
 the repo makes that it cannot yet witness, or a gap where a number that cannot be
 believed reaches a decision.
 
-### P1 — the battery sense path: firmware refuses it (2026-11-27), bench metered it (2026-11-30); the load leg and the cell identity are what is left
+### P1 — the battery sense path: firmware refuses it (2026-11-27), bench metered it and the path around it (2026-11-30); only the load leg is left
 
 The bench drove the `vbat` reading to a value no pack could produce, and no check in the
 firmware noticed. It is the only open item that changes a dive-blocking decision, and
@@ -247,26 +247,56 @@ ceiling is deliberately left uncorrected, so it fires at a true 4.35 V, above wh
 cell reaches. And the number that matters for a diver: before this, the 3.40 V floor let
 through a pack that was truly **3.15 V**.
 
-Still open, and both need the cell back on this node:
+**The cell-connection question (L3) closed the moment a real pack went on the node, also
+2026-11-30.** One 3.7 V Li-ion, metered at three places while HB answered:
 
-1. **The C3-c load leg**: HB `vbat=` against a meter at idle, under injection pulses and
-   under load, with the pack on the node. This bench's node is a **5 V rail with no cell on
-   it**, which is why `vbat=4.97 batlow=1 al=0x0010` is the firmware being correct rather
-   than broken.
-2. **The cell-connection identity (L3)**: where the 1S cell actually lands on this board,
-   and whether anything (a diode, a reverse-protection element) sits between it and the
-   divider input. The metered +0.25 V is a *constant*, which is the shape a diode drop
-   would also make — this bench cannot tell them apart because no cell was ever on the node
-   while the meter was. That question is open, and until it is answered the 0.25 V is
-   attributed to the ADC range, not to the copper.
+| meter point | reading |
+|---|---|
+| cell terminals | 3.80 V |
+| board pack input pads | **3.85 V** |
+| GPIO35 pad | **353 mV** |
+| HB itself | median **4.07 V**, `batlow=0`, `al=0x0000`; the handset's `T,` row ends `FLAGS0x00,4.07` |
 
-The instrument that produced all of the above is graded both ways: **284 host cases, exit
-0**, and **22 of 22 mutations caught** (`logs/p1_mutation_20261130.log`), including "the
+The input reads *at* the cell terminal — a series element cannot do that — and the two
+meters together bracket the whole path: **3.85 / 0.353 = 10.91** against the header's
+11.00, so `pack input − pin × ratio = −0.03 V`. A diode would appear there as a **positive**
+remainder (a silicon junction ~0.7 V, a Schottky ~0.3 V); the bound this pair puts on one is
+**0.03 V**, an order of magnitude below either. So nothing is dropping voltage between the
+cell and the divider, and the +0.25 V stays where the fit put it: the ADC conversion, not
+the copper. `--vbat-fit` grades that as a check rather than leaving it as prose
+(`nothing measurable sits between the pack and the divider`), and it only joins an
+input-side point to a pin-side point whose HB median agrees within the tolerance — a 12 V
+clip and a 4 V pin reading joined by arithmetic would print a path ratio that describes
+nothing, which is the trap this check exists to catch.
+
+Two things came free with that pair. The bare pack puts **353 mV** on the pin, exactly where
+the 47 k bottom-clip put it — two unrelated ways of reaching the same node voltage, which
+retroactively validates the clip method. And the fit over **six** points, clips *and* the
+pack, is still one straight line: residual 2.7 mV, offset +18.4 mV at the pin, **0.25 V
+needed at the pack, 0.25 V absorbed** by the floor. The header's 11.00 sits between the
+in-circuit path ratio (10.91) and the off-board resistance ratio (11.01); that 1 % spread is
+meter-and-lead territory and is already carried inside the fit's gain term (+1.2 mV at the
+floor). The direction of the whole correction is now witnessed instead of argued: a pack
+that is truly 3.85 V passes, and the gate trips at a true **3.40 V**, which is what the
+chemistry item asked for — the old floor tripped at a true 3.15 V.
+
+Still open — one item, and it needs a part this bench does not have: **the C3-c load leg**
+(HB `vbat=` against a meter at idle, under injection pulses, and under a sustained load).
+Idle on a real pack is done. The other two need a resistive load, because HB's `vbat=` is a
+median-of-8 fed by a sample burst every ~3 s and a few hundred milliseconds of valve current
+is smoothed out of the number — measured, not assumed: `MANUAL` with `sp=0.400` against air
+0.217, and `TEST CELLS`, both left HB flat at 4.07–4.10 V. A power resistor across the pack
+input (≈10 Ω, ≥2 W) arrives tomorrow. Until then the **sag case is unmeasured**, and the
+0.25 V the floor absorbs is metered at idle only.
+
+The instrument that produced all of the above is graded both ways: **291 host cases, exit
+0**, and **26 of 26 mutations caught** (`logs/p1_mutation_20261130.log`), including "the
 floor declares the optimism but never adds it", "the fit stops checking that the floor
 absorbs what it measured", "the fit stops checking that the floor was not pushed up beyond
-the measurement", and "points from two firmware images get averaged into one line" — the
-last matters because the ADC range is *compiled in*, so a point from each side of a flash
-is a different conversion wearing the same constants.
+the measurement", "points from two firmware images get averaged into one line" (the ADC
+range is *compiled in*, so a point from each side of a flash is a different conversion
+wearing the same constants), "the sense-path bracket is dropped (a diode becomes invisible
+to the fit)", and "the path check stops pairing by node".
 
 Note the knock-on: §1 P5 (the non-vacuous pulse witness) is blocked by *this*, not by an
 absent pack — and it was blocked by the floor itself until 2026-11-27, because 10.5 V

@@ -3661,6 +3661,73 @@ def vbat_point_record(label, probe, meter, beats, k, port, image=""):
     }
 
 
+def grade_vbat_path(points, tol=0.1):
+    """What sits between the pack terminals and the ADC pin, metered at both ends.
+
+    A pin-side point alone can only say the CONVERSION is wrong by a constant. A
+    series element in the path - a protection diode, a reverse-polarity part, a bad
+    connector - is also a constant at the pack, and a fit cannot see the difference.
+    Pairing an input-side meter with a pin-side meter at the SAME node can: the pin
+    reading times the divider ratio must account for the pack reading, and whatever
+    it does not account for is being dropped by something in between.
+    """
+    checks = []
+    inputs = [p for p in points if p.get("probe") == "input"
+              and p.get("meter") is not None and p.get("hb_median") is not None]
+    pins = [p for p in points if p.get("probe") == "pin"
+            and p.get("pin_measured_mV") is not None and p.get("hb_median") is not None]
+    if not inputs:
+        return checks
+    if not pins:
+        checks.append((f"what sits between the pack and the divider: NOT evaluated "
+                       f"({len(inputs)} input-side point(s), no pin-side partner)",
+                       True,
+                       "one meter at the pack input says what the path receives; a "
+                       "pin-side meter says what the divider hands the ADC. Only the "
+                       "pair separates a series voltage drop from an ADC offset, and "
+                       "this set has one of them: take --probe input and --probe pin "
+                       "on the same node before quoting either"))
+        return checks
+    ratio = inputs[0]["ratio"] * inputs[0]["cal"]
+    for ip in inputs:
+        # The partner must be a point the SAME node produced, not merely the nearest
+        # number in the file: joining a 3.85 V pack input to a 12 V clip point would
+        # print a path ratio that is arithmetic, not measurement.
+        partner = min(pins, key=lambda p: abs(p["hb_median"] - ip["hb_median"]))
+        away = abs(partner["hb_median"] - ip["hb_median"])
+        if away > tol:
+            checks.append((f"the input point {ip.get('label')!r} has no pin-side point "
+                           "at the same node",
+                           False,
+                           f"nearest pin-side point is {partner.get('label')!r} at HB "
+                           f"{partner['hb_median']:.2f} V against this point's "
+                           f"{ip['hb_median']:.2f} V: {away:.2f} V apart, so the two "
+                           "meters were not looking at the same node and their ratio "
+                           "describes nothing"))
+            continue
+        pin_v = partner["pin_measured_mV"] / 1000.0
+        metered_ratio = ip["meter"] / pin_v
+        unaccounted = ip["meter"] - pin_v * ratio
+        checks.append((f"nothing measurable sits between the pack and the divider "
+                       f"({unaccounted:+.2f} V unaccounted at {ip['meter']:.2f} V in)",
+                       abs(unaccounted) <= tol,
+                       f"{ip.get('label')!r} (input, {ip['meter']:.2f} V) paired with "
+                       f"{partner.get('label')!r} (pin, {partner['pin_measured_mV']:.1f} "
+                       f"mV) at HB {ip['hb_median']:.2f}/{partner['hb_median']:.2f} V: "
+                       f"the path meters {metered_ratio:.2f} against the header's "
+                       f"{ratio:.2f}, so something in between would have to drop "
+                       f"{unaccounted:+.2f} V"
+                       + ("" if abs(unaccounted) <= tol else
+                          (f": a series element (a silicon junction is ~0.7 V, a "
+                           f"Schottky ~0.3 V) is dropping that, so the pack-side error "
+                           f"is NOT the ADC and the divider input is not the pack"
+                           if unaccounted > 0 else
+                           ": the pin times the header's ratio exceeds the metered "
+                           "pack input, i.e. the real path ratio is below the declared "
+                           "one - meter the divider resistances and say which"))))
+    return checks
+
+
 def grade_vbat_fit(points, tol=0.1, header=None):
     """Gain or offset? The question a single point cannot answer, over two or more.
 
@@ -3685,13 +3752,16 @@ def grade_vbat_fit(points, tol=0.1, header=None):
     usable = [p for p in points if p.get("pin_measured_mV") is not None
               and p.get("pin_implied_mV") is not None]
     checks = []
-    if len(usable) < 2:
-        checks.append(("two or more points with a pin-side pair", False,
-                       f"{len(usable)} usable of {len(points)}: one point cannot "
-                       f"separate a gain error from an offset error"))
+    if not points:
+        checks.append(("at least one metered point", False,
+                       "no points supplied: a fit of nothing describes nothing"))
         return checks
-    k0 = (usable[0]["ratio"], usable[0]["cal"], usable[0].get("floor"))
-    if any((p["ratio"], p["cal"], p.get("floor")) != k0 for p in usable):
+    # The constants and image guards look at EVERY point, not only the pin-side ones
+    # that the line uses: an input-side point from the other side of an
+    # env:esp32_adatten flash is still a different conversion, and silently ignoring
+    # it would let a mixed set through with the tag machinery in place.
+    k0 = (points[0]["ratio"], points[0]["cal"], points[0].get("floor"))
+    if any((p["ratio"], p["cal"], p.get("floor")) != k0 for p in points):
         checks.append(("every point was taken against the same firmware constants",
                        False,
                        "the points straddle a change to VBAT_DIVIDER_RATIO, VBAT_CAL "
@@ -3702,8 +3772,8 @@ def grade_vbat_fit(points, tol=0.1, header=None):
     # The ADC range is a second, invisible constant: an 11 dB point and a 6 dB
     # point carry the same ratio and cal and describe different conversions, so the
     # image tag is what keeps a range comparison from becoming one averaged line.
-    tags = {p.get("image") for p in usable if p.get("image")}
-    untagged = [p for p in usable if not p.get("image")]
+    tags = {p.get("image") for p in points if p.get("image")}
+    untagged = [p for p in points if not p.get("image")]
     if len(tags) > 1:
         checks.append(("every point comes from one image tag "
                        f"({', '.join(sorted(tags))} seen)",
@@ -3716,7 +3786,7 @@ def grade_vbat_fit(points, tol=0.1, header=None):
     if tags and untagged:
         checks.append(("untagged points are never joined with tagged ones",
                        False,
-                       f"{len(untagged)} of {len(usable)} points carry no image tag "
+                       f"{len(untagged)} of {len(points)} points carry no image tag "
                        f"while {len(tags)} named one: the untagged points could be "
                        "from either side of a flash, and 'could be either' is exactly "
                        "what a fit must not average"))
@@ -3731,7 +3801,20 @@ def grade_vbat_fit(points, tol=0.1, header=None):
     else:
         checks.append(("the fit names the image the points came from",
                        same_image,
-                       f"all {len(usable)} point(s) carry image tag {sorted(tags)[0]!r}"))
+                       f"all {len(points)} point(s) carry image tag {sorted(tags)[0]!r}"))
+    # An input-side point and a pin-side point, taken at the same node, bracket the
+    # whole sense path: the pack meter says what the path receives, the pin meter says
+    # what the divider hands the ADC. Their difference is the ONLY thing that separates
+    # a series voltage drop (a diode, a reverse-protect element, a connector) from an
+    # ADC offset - and on this bench those two explanations produce the same +0.25 V at
+    # the pack and cannot be told apart any other way. Graded here, so "nothing is in
+    # the path" is a metered bound rather than an opinion.
+    checks.extend(grade_vbat_path(points, tol))
+    if len(usable) < 2:
+        checks.append(("two or more points with a pin-side pair", False,
+                       f"{len(usable)} usable of {len(points)}: one point cannot "
+                       f"separate a gain error from an offset error"))
+        return checks
     xs = [p["pin_measured_mV"] for p in usable]
     ys = [p["pin_implied_mV"] for p in usable]
     span = max(xs) - min(xs)
@@ -4169,6 +4252,67 @@ def selftest_vbat_meter():
     checks.append(("two input-side points are not a fit",
                    "two or more points with a pin-side pair" in "".join(bad(got)),
                    bad(got)))
+
+    # ---- the sense path, metered at BOTH ends ------------------------------------
+    # A pin-side fit says "the conversion carries a constant". A series diode says the
+    # same thing at the pack, and the fit cannot tell them apart. Two meters, one node,
+    # can: pin x ratio must account for the pack input, and the remainder is what
+    # something in between is dropping.
+    def pinpt(label, mv, med, tag="ship"):
+        return vbat_point_record(label, "pin", mv / 1000.0,
+                                 [hb(f"{med:.2f}", smp=1600 + i) for i in range(6)],
+                                 K, "/dev/ttyUSB0", tag)
+
+    def inpt(label, v, med, tag="ship"):
+        return vbat_point_record(label, "input", v,
+                                 [hb(f"{med:.2f}", smp=1700 + i) for i in range(6)],
+                                 K, "/dev/ttyUSB0", tag)
+
+    # This bench, 2026-11-30: pack on the node, 3.85 V at the input pads and 353 mV at
+    # the pin. The header says 11.0, the path meters 10.91, and the leftover is 0.03 V.
+    good = grade_vbat_path([pinpt("cell-pin", 353.0, 4.07), inpt("cell-input", 3.85, 4.07)])
+    checks.append(("a metered pair leaves nothing to drop",
+                   not bad(good) and "nothing measurable sits between" in "".join(
+                       n for n, _o, _d in good),
+                   good))
+    # A silicon junction in the path: the pin and HB agree with each other (both are
+    # downstream of the diode) and only the input meter knows the pack is 0.7 V higher.
+    diode = grade_vbat_path([pinpt("d-pin", 340.0, 4.07), inpt("d-input", 4.45, 4.07)])
+    checks.append(("a series junction in the path is a failure, not a finding",
+                   "nothing measurable sits between" in "".join(bad(diode)),
+                   bad(diode)))
+    # And it must name the size of what it found: +0.71 V is a silicon drop, and a
+    # verdict that cannot say so is not an answer to "is there a diode in there".
+    checks.append(("the junction verdict says what it rules out",
+                   any("silicon junction is ~0.7 V" in d for _n, _o, d in diode),
+                   diode))
+    # The same two meters on DIFFERENT nodes are arithmetic, not a measurement: 12 V at
+    # the input paired with a pin reading taken while the pack sat at 4 V.
+    wrong = grade_vbat_path([pinpt("cell-pin", 353.0, 4.07), inpt("top-clip", 12.25, 12.50)])
+    checks.append(("an input point only pairs with a pin point at the same node",
+                   "has no pin-side point at the same node" in "".join(bad(wrong)),
+                   bad(wrong)))
+    # One meter alone must not be allowed to imply a path verdict.
+    alone = grade_vbat_path([inpt("only-input", 3.85, 4.07)])
+    checks.append(("one meter cannot bracket the path",
+                   any("NOT evaluated" in n for n, _o, _d in alone) and not bad(alone),
+                   alone))
+    # The image guard has to cover input-side points too: today an 11 dB input point
+    # joined to 6 dB pin points slips through and the path verdict is computed across
+    # two conversions.
+    mixed = grade_vbat_fit([pinpt("a", 353.0, 4.07), pinpt("b", 1114.0, 12.50),
+                            inpt("c", 3.85, 4.07, tag="11db-default")])
+    checks.append(("an input-side point cannot smuggle a second image into a fit",
+                   "one image tag" in "".join(bad(mixed)), bad(mixed)))
+    # The fit itself has to run the bracket, not merely own the function: without this
+    # fixture, deleting the call from grade_vbat_fit is a mutation no test notices.
+    joined = grade_vbat_fit([pinpt("cell-pin", 353.0, 4.07),
+                             pinpt("top-clip", 1114.0, 12.50),
+                             inpt("cell-input", 3.85, 4.07)])
+    checks.append(("a fit that has both ends of the path grades the path",
+                   "nothing measurable sits between" in "".join(
+                       n for n, _o, _d in joined),
+                   joined))
 
     # The correction has to LAND. y = x + 20 mV is pure offset: nothing gets trimmed,
     # so the only honest close is a threshold that carries it - and the fit grades

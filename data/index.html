@@ -110,9 +110,18 @@ canvas{width:100%;height:180px;background:#0e141b;border:1px solid var(--line);b
     <div class="row"><span class="k">ceiling / NDL</span><span class="n" id="cn">-</span></div>
     <div class="row"><span class="k">deco</span><span class="n" id="deco">-</span></div>
     <div class="row"><span class="k">CNS O&#8322;</span><span class="n" id="cns">-</span></div>
-    <div class="row"><span class="k">battery</span><span class="n" id="bat">-</span></div>
+    <div class="row"><span class="k" title="Pack volts as this board senses them. Metered 2026-11-30 (docs/REVIEW.md 1 P1): this sense path reads high by a constant, and that constant is carried by the alarm floor, not subtracted from this number. So the reading is optimistic and the BATTERY marker is the thing to act on.">battery</span><span class="n" id="bat">-</span></div>
     <div class="row"><span class="k">injection</span><span class="n" id="inj">-</span></div>
     <div class="row"><span class="k">radio</span><span class="n" id="radio">-</span></div>
+    <!-- The number above is this board's own reading, and on this hardware it is
+         optimistic: the metered difference lives in the alarm floor, not subtracted
+         here (include/config/defaults.h VBAT_SENSE_OPTIMISM_V, docs/REVIEW.md 1 P1).
+         Deliberately no millivolts in this sentence - a second copy of a measured
+         constant is how a page starts disagreeing with the firmware that measured it.
+         A hover tooltip is not enough: the common client for this page is a phone. -->
+    <div class="hint">battery volts are what this board senses, not what the pack is:
+      the reading is high by a constant the alarm floor already carries, so act on the
+      BATTERY marker rather than on the number.</div>
   </div>
 </section>
 <section id="v-check">

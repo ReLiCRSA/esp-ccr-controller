@@ -136,7 +136,14 @@ tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ru
                                  # id-8 stream fixtures (an arm-refusal row passes; a
                                  # DONE row for a run that was never confirmed, and two
                                  # verdict rows for one arm, are refused). Re-counted
-                                 # 2026-11-30: 230 cases.
+                                 # 2026-11-30: 284 cases, the extra ones being the
+                                 # battery-metering legs (--vbat-meter / --vbat-fit):
+                                 # a declared optimism is graded against the meter, a
+                                 # two-term floor is resolved not restated, points from
+                                 # two firmware images are never averaged, and the fit
+                                 # refuses both to trim an offset and to let a floor
+                                 # absorb more than was measured. 22 of 22 mutations
+                                 # caught (logs/p1_mutation_20261130.log).
 tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock
                                  # 83 checks (2026-11-28). 4 failures, all of them the
                                  # transport-comparison desync recorded as docs/REVIEW.md
@@ -2525,11 +2532,52 @@ now keeps.
       `include/config/defaults.h` (0x07 = three fitted since 2026-11-22 —
       the dashboard, voting and histograms follow it exactly). Re-check it
       whenever the rig changes, and run CAL AIR after any change.
-- [ ] Battery, first half — the reading: HB `vbat=` within 0.1 V of a meter at three
-      loads; `VBAT_MIN` alarm fires with the meter confirming; log the divider
-      trim for the build (`VBAT_CAL` is still `1.00f`, never trimmed). §1 P1 of
-      `docs/REVIEW.md` has the resistance procedure and why `vbat=34.71` was a
-      pinned pad, not a measurement.
+- [x] Battery, the divider and the conversion — **metered 2026-11-30**, and the
+      answer is not the one this item assumed. Four points at the ADC pin, each a
+      multimeter on the GPIO35 pad against a 30 s window of HB beats
+      (`hw_accept.py --vbat-meter`, points in `logs/p1_points_ship-6db-floor365.jsonl`,
+      windows in `logs/vbat_meter_20261130_*_console.log`):
+
+      | clip across the divider | pin metered | pin implied by `vbat=` | error at the pin |
+      |---|---|---|---|
+      | 10 k across the bottom leg | 221.0 mV | 241.8 mV | +20.8 mV |
+      | 47 k across the bottom leg | 353.0 mV | 374.5 mV | +21.5 mV |
+      | bare divider | 422.0 mV | 440.9 mV | +18.9 mV |
+      | 47 k across the top leg | 1114.0 mV | 1136.8 mV | +22.8 mV |
+
+      893 mV apart, straight line, worst residual 1.8 mV, so the fault is a
+      **constant at the pin**: the fit (`--vbat-fit`) gives offset **+19.6 mV** and
+      gain +0.9 mV at the floor — **0.25 V at the pack, at every voltage the pack
+      occupies**. The copper is innocent: 100.1 k / 10.0 k = **11.01** against the
+      11.0 `defaults.h` assumes, and the metered pin pair (4.62 V in, 424 mV out)
+      says 10.90. Two candidate fixes were measured and rejected, not argued:
+      **a `VBAT_CAL` trim** — a ratio cannot cancel a constant, and the fit reddens
+      anyone who tries (`the floor absorbs the metered error` is a graded check, not
+      prose) — and **the ADC range**, which was never chosen at all and ran on the
+      Arduino core's default 11 dB: four points at each range, **11 dB +27.0 mV,
+      6 dB +19.6 mV**, so the range is part of the constant, not the whole of it.
+      What ships: `analogSetPinAttenuation(PIN_VBAT_SENSE, ADC_6db)` — named in
+      `setup()`, printed at boot (`sense: pack ADC on GPIO35, attenuation enum 2`),
+      with `env:esp32_adatten` kept to restore 11 dB for A/B — and the residue
+      carried by the **threshold**: `VBAT_CELL_MIN_V = VBAT_CELL_TRUE_MIN_V (3.40) +
+      VBAT_SENSE_OPTIMISM_V (0.25) = 3.65`, rounded up so the remainder fails
+      closed. `vbat=` therefore stays ~0.25 V optimistic **on purpose**, and
+      `docs/HANDSET_PROTOCOL.md` §6 says so to anything that displays it. Before
+      this, the 3.40 V floor passed a pack that was truly **3.15 V**.
+      Witnessed on the same boot: `battery: sense IMPLAUSIBLE: 12.52 V cannot be a
+      1-cell pack of this chemistry (floor 3.65 V, ceiling 4.60 V)` — the new floor
+      in the sentence, and the fail-closed half firing at the same moment.
+      The instrument is graded both ways: **284 host cases, exit 0**, and
+      **22 of 22 mutations caught** (`logs/p1_mutation_20261130.log`), including
+      "the floor declares the optimism but never adds it", "the fit stops checking
+      that the floor absorbs what it measured", and "the fit stops checking that
+      the floor was not pushed up beyond the measurement" (over-absorbing costs dive
+      availability and no meter would ever notice).
+      **Still open on this item**: the reading at three loads with the **cell back
+      on the node** — this bench's node is a 5 V rail, not a cell, which is why
+      `vbat=4.97 batlow=1 al=0x0010` is the firmware being right, not wrong.
+      §1 P1 of `docs/REVIEW.md` has the resistance procedure, why `vbat=34.71` was
+      a pinned pad rather than a measurement, and the open cell-identity question.
 - [ ] Battery, second half — the chemistry matches the machine: `VBAT_CELLS` in
       `include/config/defaults.h` says **1** and the pack on the bench must be one
       3.7 V Li-ion. Everything else is derived from it — the alarm floor

@@ -29,14 +29,20 @@ Usage (after the soak ends and the new build is flashed):
   --boot-wait SECS   console capture window (default 20)
   --replay FILE      grade a captured console log instead of opening a port
                      (host-side development of the boot checks; no hardware)
+  --vbat-meter       compare HB's vbat= with a multimeter (1 P1, C3-c): needs
+                     --meter VOLTS, --probe input|pin; standalone, no board reset
+  --vbat-fit         join metered points and decide gain vs offset: only gain is
+                     answered by a VBAT_CAL trim (no port opened)
 
 Exit 0 = every check passed. Non-zero = at least one failed, and the failing
 lines are listed. Raw console capture is kept under logs/.
 """
 import argparse
+import json
 import threading
 import inspect
 import re
+import statistics
 import sys
 import time
 from collections import Counter
@@ -3294,6 +3300,1014 @@ def selftest_cal_air():
     return checks
 
 
+# --------------------------------------------------------------------------------
+# The battery sense path, metered (docs/REVIEW.md §1 P1, BENCH.md C3-c).
+#
+# Every other leg of this tool grades the machine against itself. This one grades it
+# against a multimeter, because that is the only way to see a sense path that is
+# CONSISTENTLY wrong. A bound caught `vbat=34.71`; nothing in the tree catches a
+# reading 7 % off, and the C3-c item's "within 0.1 V of a meter at three loads" had
+# never been run on this bench when the divider was metered on 2026-11-30 — the
+# first such comparison this project has ever made.
+#
+# The constants come out of the firmware, they are not remembered here (the stall-
+# budget join rule): the divider ratio, the trim, the chemistry band and the alarm's
+# bit index all live in the source. If VBAT_CELLS becomes 2 this leg follows it; a
+# literal here would be a second ruler to drift, and P1 is a story about exactly
+# that — a battery number copied into a caller outlived the change and refused a
+# charged pack for a month.
+# --------------------------------------------------------------------------------
+FIRMWARE_ALARMS_H = Path(__file__).resolve().parent.parent / "src/control/alarms.h"
+
+# The two console sentences the battery block prints, and only on an EDGE. They are
+# graded when they appear and explicitly NOT evaluated when they do not: a window in
+# a steady state cannot contain an edge, and calling that a red would be the same
+# mistake the transport-comparison leg was rebuilt to stop making.
+VBAT_SENT_IMPLAUSIBLE = re.compile(
+    r"^battery: sense IMPLAUSIBLE: ([\d.]+) V cannot be a (\d+)-cell pack of this "
+    r"chemistry \(floor ([\d.]+) V, ceiling ([\d.]+) V\)")
+VBAT_SENT_BACK = re.compile(
+    r"^battery: sense is back inside the plausible band for a (\d+)-cell pack "
+    r"\(floor ([\d.]+) V, ceiling ([\d.]+) V\)")
+
+# `al=` is outside HB_RE's published prefix (append-only contract, shared with
+# soak_logger.py), so the alarm word is read by its own matcher rather than by
+# widening a regex two tools depend on.
+HB_ALARM_RE = re.compile(r"\bal=(0x[0-9A-F]{4})\b")
+
+
+def vbat_constants_from(text):
+    """The battery constants the flashed image judges with, out of header TEXT.
+
+    TEXT not a path: the lying-fixture case is a string, and a file read inside the
+    grader would make that case a statement about the filesystem instead of about
+    the join.
+    """
+    def plain(name):
+        m = re.search(r"^\s*#define\s+%s\s+([\d.]+)f?\s*(?://.*)?$" % name, text, re.M)
+        return float(m.group(1)) if m else None
+
+    patterns = {
+        "ratio": r"^\s*#define\s+VBAT_DIVIDER_RATIO\s+([\d.]+)f?",
+        "cal": r"^\s*#define\s+VBAT_CAL\s+([\d.]+)f?",
+        "cells": r"^\s*#define\s+VBAT_CELLS\s+(\d+)",
+        "cell_ceil": r"^\s*#define\s+VBAT_CELL_IMPLAUSIBLE_V\s+([\d.]+)f?",
+    }
+    out = {}
+    for key, pat in patterns.items():
+        m = re.search(pat, text, re.M)
+        if not m:
+            raise ValueError(
+                f"no `#define {pat.split(chr(92))[1]}`-shaped constant in the "
+                f"firmware header: the battery block moved or was renamed, and "
+                f"this leg's numbers would be unanchored")
+        out[key] = int(m.group(1)) if key == "cells" else float(m.group(1))
+    # The floor is TWO TERMS now (docs/REVIEW.md §1 P1, metered 2026-11-30): what the
+    # pack must actually be, plus how much too high this board's `vbat=` reads. The
+    # failure mode this resolves against is a header that DEFINES the metered
+    # optimism and never ADDS it to the floor - a correction parked in a comment.
+    # So the tool reads the arithmetic, not a copy of the answer.
+    optimism = plain("VBAT_SENSE_OPTIMISM_V")
+    two_term = re.search(r"^\s*#define\s+VBAT_CELL_MIN_V\s+\(\s*([A-Z_0-9]+)\s*\+\s*"
+                         r"([A-Z_0-9]+)\s*\)", text, re.M)
+    if optimism is None:
+        if two_term:
+            raise ValueError(
+                "VBAT_CELL_MIN_V is a sum whose terms this tool cannot name: the "
+                "floor moved into a form the bench leg does not understand")
+        v = plain("VBAT_CELL_MIN_V")
+        if v is None:
+            raise ValueError(
+                "no `#define VBAT_CELL_MIN_V <number>` in the firmware header: the "
+                "battery block moved or was renamed, and this leg's numbers would "
+                "be unanchored")
+        out["cell_min"] = v
+    else:
+        if not two_term:
+            raise ValueError(
+                f"the header defines VBAT_SENSE_OPTIMISM_V = {optimism} but "
+                f"VBAT_CELL_MIN_V is still a bare number: the metered correction is "
+                f"declared and never applied, which is the P1 fault rewritten as a "
+                f"comment")
+        terms = {}
+        for ident in (two_term.group(1), two_term.group(2)):
+            val = plain(ident)
+            if val is None:
+                raise ValueError(f"VBAT_CELL_MIN_V adds {ident}, which this header "
+                                 f"does not define as a plain number")
+            terms[ident] = val
+        if set(terms) != {"VBAT_CELL_TRUE_MIN_V", "VBAT_SENSE_OPTIMISM_V"}:
+            raise ValueError(
+                f"VBAT_CELL_MIN_V = ({' + '.join(terms)}) - the floor's two terms "
+                f"must be VBAT_CELL_TRUE_MIN_V and VBAT_SENSE_OPTIMISM_V, so the "
+                f"numbers stay attributable to a chemistry and to a measurement")
+        out["cell_true_min"] = terms["VBAT_CELL_TRUE_MIN_V"]
+        out["optimism"] = terms["VBAT_SENSE_OPTIMISM_V"]
+        out["cell_min"] = terms["VBAT_CELL_TRUE_MIN_V"] + terms["VBAT_SENSE_OPTIMISM_V"]
+    # The band is DERIVED in the firmware (VBAT_MIN_V is VBAT_CELLS *
+    # VBAT_CELL_MIN_V), so it is derived here too: restating it is how the old
+    # 10.5 V floor survived a chemistry change.
+    out["floor"] = out["cells"] * out["cell_min"]
+    out["ceiling"] = out["cells"] * out["cell_ceil"]
+    return out
+
+
+def firmware_vbat_constants(path=FIRMWARE_DEFAULTS_H):
+    return vbat_constants_from(Path(path).read_text(encoding="utf-8"))
+
+
+def battery_alarm_bit(text):
+    """BIT_BATTERY's index, read out of alarms.h rather than typed out here."""
+    m = re.search(r"\bBIT_BATTERY\s*=\s*(\d+)", text)
+    if not m:
+        raise ValueError("no `BIT_BATTERY = <n>` in src/control/alarms.h: the "
+                         "alarm enum moved, and `al=0x....` is unreadable without it")
+    return int(m.group(1))
+
+
+def hb_battery(line):
+    """The battery fields of one HB beat, or None if the line is not a beat.
+
+    The vbat field is numfmt::fixed(..., 2), so two decimals: a beat that reads
+    4.97 V cannot resolve better than 10 mV, which is why the leg's tolerance is
+    0.1 V and its spread gate 0.05 V, and why a fit over points 200 mV apart is
+    honest while a fit over noise is not.
+    """
+    m = HB_RE.match(line)
+    if not m:
+        return None
+    al = HB_ALARM_RE.search(line)
+    return {"smp": int(m.group(8)), "vbat": float(m.group(11)),
+            "stale": int(m.group(12)), "batlow": int(m.group(13)),
+            "al": int(al.group(1), 16) if al else None}
+
+
+def grade_vbat_meter(beats, console, meter, probe, k, floor, ceiling, al_bit,
+                     tol=0.1, spread_max=0.05, min_beats=6):
+    """One metered point: HB's claim, and the meter's, for the same node.
+
+    `probe` says where the meter sat:
+      "input" - on the divider's top leg, the node `vbat` claims to measure, so the
+                firmware's number should equal the meter's;
+      "pin"   - on the ADC pin itself, so the firmware's number should be the
+                meter's times the firmware's own ratio and trim. This is the
+                cheap second-and-third measurement point: a clipped resistor
+                changes what the divider does, and the meter at the pin is still
+                the input to the arithmetic, so no supply is needed to characterise
+                the ADC across the pack's own range.
+
+    Refuses to grade rather than averaging a moving or broken window: the whole
+    point of the leg is that a number inside ±0.1 V of a moving node is not a
+    measurement.
+    """
+    k = vbat_constants_from(k) if isinstance(k, str) else k
+    checks = []
+    rows = [r for r in (hb_battery(l) for l in beats) if r]
+    clean = [r for r in rows if not r["stale"]]
+    checks.append((f"{min_beats} clean HB beats in the window",
+                   len(clean) >= min_beats,
+                   f"{len(rows)} beats parsed, {len(clean)} without stale=1"))
+
+    # A reboot inside the window re-seeds the median filter: DividerSense starts at
+    # zero and the first beats of a boot epoch are not a measurement of anything.
+    smps = [r["smp"] for r in rows]
+    rebooted = any(b < a for a, b in zip(smps, smps[1:]))
+    checks.append(("the board did not reboot mid-window (smp= never goes back)",
+                   not rebooted,
+                   "a boot re-seeds the median filter, so the beats either side of "
+                   "it are not one measurement" if rebooted else
+                   f"smp {smps[0]}..{smps[-1]}" if smps else "no beats"))
+
+    vals = [r["vbat"] for r in clean]
+    if not vals:
+        checks.append(("the meter and HB agree within the tolerance", False,
+                       "nothing clean to compare"))
+        return checks
+    med = statistics.median(vals)
+    spread = max(vals) - min(vals)
+    # The gate asks whether the beats AGREE WITH THE MEDIAN the point is built from,
+    # not how far the extremes sit from each other. Two conditions, because one is
+    # not enough:
+    #   (a) no beat strays further from the median than the limit - this is what
+    #       kills a node that moved during the window;
+    #   (b) at least two thirds of the beats sit within half the limit of the median
+    #       - without it a node that STEPPED mid-window passes: three beats at 3.60
+    #       and three at 3.70 put the median at 3.65, which describes no beat that
+    #       ever existed.
+    # On 2026-11-30 the old max-minus-min rule reddened a STILL node on a 0.0500003 V
+    # float against a 0.05 V gate - one beat of ADC walk (HB prints 0.01 V steps) out
+    # of seven. A knife-edge like that teaches a bench to re-run until green, which is
+    # how a metering tool loses its authority. Half a print step of slack is the
+    # rounding this data cannot be finer than.
+    dev = max(abs(v - med) for v in vals)
+    slack = 0.005
+    cluster = sum(1 for v in vals if abs(v - med) <= spread_max / 2.0)
+    need_cluster = (2 * len(vals) + 2) // 3          # ceil(2n/3)
+    still = dev <= spread_max + slack and cluster >= need_cluster
+    checks.append((f"the node held still while it was metered "
+                   f"(no beat more than {spread_max:.2f} V from the median, "
+                   f"{need_cluster} of {len(vals)} beats within "
+                   f"{spread_max / 2.0:.2f} V of it)",
+                   still,
+                   f"HB beats {min(vals):.2f}..{max(vals):.2f} V (spread "
+                   f"{spread:.2f} V), worst {dev:.2f} V from the median {med:.2f} V, "
+                   f"{cluster}/{len(vals)} beats clustered around it: averaging or "
+                   f"medianning a moving node is not a measurement"
+                   + ("" if dev <= spread_max + slack else
+                      f"; {slack:.3f} V of print-resolution slack allowed, still "
+                      f"{dev - spread_max - slack:.3f} V over")
+                   + ("" if cluster >= need_cluster else
+                      f"; only {cluster} of {len(vals)} beats agree with the median, "
+                      f"so the median describes a node that was never there")))
+
+    scale = k["ratio"] * k["cal"]
+    expect = meter if probe == "input" else meter * scale
+    err = med - expect
+    pin_txt = (f" = {err / scale * 1000:+.1f} mV at the pin, which is where the "
+               f"fault lives" if probe == "pin" else "")
+    # A board may DECLARE its reading error instead of correcting it - this project
+    # chose that for the pack sense path (VBAT_SENSE_OPTIMISM_V carries the metered
+    # offset into the threshold, docs/REVIEW.md 1 P1). Grading such a board against
+    # zero is wrong twice over: it prints a red line for a measured, documented
+    # fact until the bench stops believing red lines, and it never asks whether the
+    # DECLARED error still matches the measured one. So the tolerance is applied to
+    # the residue after the declared optimism, and a mismatch is its own fault.
+    declared = k.get("optimism", 0.0) * k["cells"] if isinstance(k, dict) else 0.0
+    resid = err - declared
+    if declared > 0.0:
+        checks.append((f"HB's vbat is optimistic by the amount defaults.h declares "
+                       f"({tol:.2f} V of residue)",
+                       abs(resid) <= tol,
+                       f"HB median {med:.2f} V vs meter's implied {expect:.3f} V: "
+                       f"{err:+.3f} V ({err / max(expect, 1e-6) * 100:+.1f} %)"
+                       f"{pin_txt}. defaults.h declares {declared:+.2f} V of "
+                       f"optimism, so the residue is {resid:+.3f} V"
+                       + ("" if abs(resid) <= tol else
+                          ": the declared correction no longer matches what this "
+                          "bench meters - either the sense path moved or the "
+                          "threshold is carrying a fault it did not measure")))
+    else:
+        checks.append((f"HB's vbat and the meter agree within {tol:.2f} V",
+                       abs(err) <= tol,
+                       f"HB median {med:.2f} V vs meter's implied {expect:.3f} V: "
+                       f"{err:+.3f} V ({err / max(expect, 1e-6) * 100:+.1f} %)"
+                       f"{pin_txt}, which is {abs(err) / tol:.1f}x the C3-c "
+                       "tolerance and defaults.h declares no optimism to account "
+                       "for it"))
+
+    # The band verdict is graded against the METER, not against the beats: a
+    # reading that is wrong by enough to cross the floor is exactly the fault this
+    # item is about, and grading the verdict against the beats would call it
+    # self-consistent and pass.
+    out_of_band = expect < floor or expect > ceiling
+    low = sum(1 for r in clean if r["batlow"])
+    checks.append((f"the battery marker follows the metered voltage "
+                   f"(floor {floor:.2f} V, ceiling {ceiling:.2f} V)",
+                   low == len(clean) if out_of_band else low == 0,
+                   f"the meter puts the node at {expect:.2f} V, "
+                   f"{'outside' if out_of_band else 'inside'} the firmware's "
+                   f"{floor:.2f}..{ceiling:.2f} V band, and {low} of {len(clean)} "
+                   f"beats say batlow=1"))
+    bits = [bool(r["al"] is not None and (r["al"] >> al_bit) & 1) for r in clean]
+    if all(b is not None for b in bits):
+        set_n = sum(1 for b in bits if b)
+        # One marker, three raisers in alarms.cpp: vbatMin, vbatMax and
+        # railUntrusted. A set bit with the pack in band is the rail speaking, and
+        # that is named, not failed.
+        checks.append((f"the alarm word carries bit {al_bit} for the same reading "
+                       f"the marker does",
+                       all(bits) if out_of_band else not any(bits),
+                       f"{set_n} of {len(bits)} beats carry al bit {al_bit}; "
+                       f"the metered voltage is "
+                       f"{'out of' if out_of_band else 'inside'} the band, and "
+                       f"railUntrusted is the only other raiser of this bit"))
+
+    # The two edge sentences: graded when seen, not evaluated when not.
+    sent = [l for l in console if VBAT_SENT_IMPLAUSIBLE.match(l) or VBAT_SENT_BACK.match(l)]
+    if not sent:
+        checks.append(("the console's battery sentence, if it fired, matches the meter",
+                       True,
+                       "not evaluated this window: the sentence is printed on an "
+                       "edge only, and a steady bench has no edge in it"))
+    else:
+        ok, why = True, []
+        for s in sent:
+            mi, mb = VBAT_SENT_IMPLAUSIBLE.match(s), VBAT_SENT_BACK.match(s)
+            g = mi.groups() if mi else (None,) + mb.groups()
+            reading, cells, flo, ceil = g
+            if cells != str(k["cells"]) or abs(float(flo) - floor) > 0.005 \
+                    or abs(float(ceil) - ceiling) > 0.005:
+                ok = False
+                why.append(f"{s!r} quotes a band that is not the firmware's "
+                           f"({cells} cells, {flo}..{ceil} V vs {k['cells']} cells, "
+                           f"{floor:.2f}..{ceiling:.2f} V)")
+            if mi and abs(float(reading) - med) > tol:
+                ok = False
+                why.append(f"{s!r} prints {reading} V while the beats say "
+                           f"{med:.2f} V")
+        checks.append(("the console's battery sentence, if it fired, matches the meter",
+                       ok, "; ".join(why) or f"{len(sent)} sentence(s) in the window"))
+
+    # The trim's provenance. `VBAT_CAL` is a compile-time constant and this project
+    # has never earned one: inside tolerance, any trim in the source is one this
+    # run did not justify; outside it, the number to write is reported, but one
+    # point cannot say whether the fault is gain or offset, and that is said too.
+    cal = k["cal"]
+    inside = abs(err) <= tol
+    checks.append(("the trim in defaults.h is one this leg can account for",
+                   not (inside and cal != 1.00),
+                   f"VBAT_CAL={cal:.3f} in defaults.h while this point agrees within "
+                   f"{tol:.2f} V: a trim is a correction, and this run says there is "
+                   f"nothing to correct" if inside else
+                   f"VBAT_CAL={cal:.3f}, this point {err:+.3f} V off: the number a "
+                   f"trim would need is {cal * expect / med:.4f}, but that is only "
+                   f"honest for a GAIN error - --vbat-fit decides, not one point"))
+    return checks
+
+
+def vbat_point_record(label, probe, meter, beats, k, port, image=""):
+    """One metered point, as JSON, for `--vbat-fit` to join with the others.
+
+    The fit needs the pin-side pair (what the meter says is on the pin, what the
+    ADC says is on the pin). `probe == "input"` points carry the implied pin from
+    the firmware's own constants, so a mixed set is still joinable - but only when
+    the constants agree, which the fit checks.
+    """
+    rows = [r for r in (hb_battery(l) for l in beats) if r and not r["stale"]]
+    med = statistics.median([r["vbat"] for r in rows]) if rows else None
+    scale = k["ratio"] * k["cal"]
+    implied = round(med / scale * 1000, 1) if med is not None else None
+    return {
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "label": label, "probe": probe, "meter": meter, "port": port,
+        # Which firmware image produced this conversion. The ADC range is compiled
+        # in, so this is the only thing that keeps two images' points from being
+        # averaged into one line.
+        "image": image,
+        "beats": len(rows),
+        "hb_median": med,
+        # Printed by --vbat-fit rather than graded: a boot between two points is a
+        # normal thing for an operator to do, but the fit must be able to SEE it,
+        # because each boot epoch re-seeds the median filter.
+        "smp_first": rows[0]["smp"] if rows else None,
+        "smp_last": rows[-1]["smp"] if rows else None,
+        # An "input" point has NO independent pin measurement, so it carries None
+        # rather than the implied one: filling it in would hand the fit a point with
+        # a gain of exactly 1.0000, manufactured out of the fit's own equation.
+        "pin_measured_mV": round(meter * 1000, 1) if probe == "pin" else None,
+        "pin_implied_mV": implied,
+        "ratio": k["ratio"], "cal": k["cal"],
+        "floor": k["floor"], "ceiling": k["ceiling"],
+    }
+
+
+def grade_vbat_fit(points, tol=0.1, header=None):
+    """Gain or offset? The question a single point cannot answer, over two or more.
+
+    The two faults look identical at one voltage and need different fixes:
+
+      gain (implied = g x measured):  a `VBAT_CAL` trim is honest at every voltage.
+      offset (implied = measured + c): a trim is a lie at the pack end. Trimming a
+          4.6 V rail to agree makes the reading wrong at 3.4 V by roughly the same
+          absolute amount, i.e. it re-creates P1 with better tooling.
+
+    So the fit is graded, not decorative: the residual says whether a straight line
+    even describes the points, and the offset term decides whether the trim is
+    allowed.
+
+    HEADER is the firmware header whose floor the fit may rely on; it defaults to
+    None, meaning "not supplied". The fit grades the correction it finds there in
+    BOTH directions: too little absorbed and the metered fault is still live where
+    the dive decision is made; too much absorbed and the board quietly refuses packs
+    that measure fine - a fault that only ever shows up as a dive that will not
+    start.
+    """
+    usable = [p for p in points if p.get("pin_measured_mV") is not None
+              and p.get("pin_implied_mV") is not None]
+    checks = []
+    if len(usable) < 2:
+        checks.append(("two or more points with a pin-side pair", False,
+                       f"{len(usable)} usable of {len(points)}: one point cannot "
+                       f"separate a gain error from an offset error"))
+        return checks
+    k0 = (usable[0]["ratio"], usable[0]["cal"], usable[0].get("floor"))
+    if any((p["ratio"], p["cal"], p.get("floor")) != k0 for p in usable):
+        checks.append(("every point was taken against the same firmware constants",
+                       False,
+                       "the points straddle a change to VBAT_DIVIDER_RATIO, VBAT_CAL "
+                       "or the floor, so their pin numbers are not comparable: the "
+                       "floor decides where the gain term is evaluated, so a fit "
+                       "across a floor change is a fit across two questions"))
+        return checks
+    # The ADC range is a second, invisible constant: an 11 dB point and a 6 dB
+    # point carry the same ratio and cal and describe different conversions, so the
+    # image tag is what keeps a range comparison from becoming one averaged line.
+    tags = {p.get("image") for p in usable if p.get("image")}
+    untagged = [p for p in usable if not p.get("image")]
+    if len(tags) > 1:
+        checks.append(("every point comes from one image tag "
+                       f"({', '.join(sorted(tags))} seen)",
+                       False,
+                       "the points mix firmware images: the whole point of the tag "
+                       "is that a range change is COMPILED in (env:esp32_adatten), "
+                       "so points either side of that flash are different "
+                       "measurements of a different conversion"))
+        return checks
+    if tags and untagged:
+        checks.append(("untagged points are never joined with tagged ones",
+                       False,
+                       f"{len(untagged)} of {len(usable)} points carry no image tag "
+                       f"while {len(tags)} named one: the untagged points could be "
+                       "from either side of a flash, and 'could be either' is exactly "
+                       "what a fit must not average"))
+        return checks
+    same_image = len(tags) == 1
+    if not tags:
+        checks.append(("the image the points came from: NOT evaluated (no point is tagged)",
+                       True,
+                       "the numbers describe whatever image was flashed, and after an "
+                       "env:esp32_adatten flash that is not knowable: tag each run with "
+                       "--vbat-image before comparing two images"))
+    else:
+        checks.append(("the fit names the image the points came from",
+                       same_image,
+                       f"all {len(usable)} point(s) carry image tag {sorted(tags)[0]!r}"))
+    xs = [p["pin_measured_mV"] for p in usable]
+    ys = [p["pin_implied_mV"] for p in usable]
+    span = max(xs) - min(xs)
+    checks.append((f"the points span at least 80 mV at the pin (they are {span:.0f} mV apart)",
+                   span >= 80.0,
+                   "two points 5 mV apart fit a line through noise: the HB field "
+                   "resolves 10 mV, so a fit needs real separation"))
+    if span < 80.0:
+        return checks
+
+    n = len(xs)
+    sx, sy = sum(xs), sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    den = n * sxx - sx * sx
+    gain = (n * sxy - sx * sy) / den
+    offset = (sy - gain * sx) / n
+    resid = max(abs(y - (gain * x + offset)) for x, y in zip(xs, ys))
+    if n == 2:
+        # Exactly two points: a line through two points has no residual by
+        # construction, so grading one would be decoration. Say so, loudly, and name
+        # the third point that would make the line testable.
+        checks.append(("the straight line is NOT evaluated on two points (a third "
+                       "point is what tests it)",
+                       True,
+                       f"gain {gain:.4f}, offset {offset:+.1f} mV from exactly two "
+                       f"points: the residual is zero by construction, so this fit "
+                       f"is a hypothesis, not a measurement of linearity"))
+    else:
+        checks.append((f"a straight line describes the points (worst residual {resid:.1f} mV)",
+                       resid <= 25.0,
+                       f"gain {gain:.4f}, offset {offset:+.1f} mV: the ADC is not "
+                       f"describable by one line, so no single constant fixes it"))
+        if resid > 25.0:
+            checks.append(("which correction the data supports", False,
+                           "graded on the residual above"))
+            return checks
+
+    # Which term dominates, in volts AT THE PACK FLOOR - the only place the gate
+    # actually decides anything. A 1S floor of 3.40 V is 309 mV on the pin.
+    floor_pin = usable[0]["floor"] / k0[0] * 1000
+    gain_err = (gain - 1.0) * floor_pin
+    # Which term dominates is a FINDING, not a verdict: the verdict is what the
+    # branch below makes of it (a trim, or a threshold that carries the error).
+    # Grading this line red was the tool arguing with the bench instead of
+    # reporting what it measured.
+    checks.append((f"which term dominates at the pack floor: "
+                   f"{'gain' if abs(gain_err) >= abs(offset) else 'OFFSET'} "
+                   f"(gain {gain_err:+.1f} mV, offset {offset:+.1f} mV at the pin)",
+                   True,
+                   f"{n} points, {min(xs):.0f}..{max(xs):.0f} mV at the pin, "
+                   f"residual {resid:.1f} mV"
+                   + ("" if abs(gain_err) >= abs(offset) else
+                      f": a VBAT_CAL trim tuned at {max(xs):.0f} mV would still be "
+                      f"{offset:+.0f} mV wrong at the floor, which is the P1 fault "
+                      f"with a better instrument pointed at it, so no trim is "
+                      f"written on this data")))
+    if abs(gain_err) >= abs(offset):
+        checks.append(("the trim to write, and the model it assumes",
+                       True,
+                       f"VBAT_CAL -> {k0[1] / gain:.4f} (gain {gain:.4f}, offset "
+                       f"{offset:+.1f} mV, residual {resid:.1f} mV from {n} points): "
+                       f"re-run --vbat-meter after flashing and the same points must "
+                       f"land inside {tol:.2f} V"))
+        # A trim removes the GAIN term and nothing else. What survives is the
+        # offset, plus whatever the straight line could not describe: that is the
+        # error the flashed image would still carry at the floor, and the C3-c
+        # tolerance decides whether the item may be called closed on it. Grading
+        # this here, before the flash, is what stops a trim being written as if it
+        # finished the job.
+        after = (abs(offset) + resid) / 1000.0 * k0[0] * (k0[1] / gain)
+        checks.append((f"the trim alone would leave the floor inside the {tol:.2f} V "
+                       f"tolerance",
+                       after <= tol,
+                       f"a VBAT_CAL of {k0[1] / gain:.4f} corrects the gain and "
+                       f"leaves offset {offset:+.1f} mV plus {resid:.1f} mV of "
+                       f"unfitted residual at the pin: at the floor that is "
+                       f"{after:.3f} V, which is {after / tol:.1f}x the tolerance. "
+                       f"The trim is a step, not the close."))
+    else:
+        # Not a second opinion on the same question: the red above IS the verdict,
+        # and this line exists so the output cannot be read as "here is a trim,
+        # and by the way...". A constant this board does not have (an offset term)
+        # is what the data asks for, and that is a design decision, not a trim.
+        checks.append(("no VBAT_CAL is writable from this data",
+                       True,
+                       f"the offset term ({offset:+.1f} mV) dominates the gain term "
+                       f"({gain_err:+.1f} mV at the floor): the tree has no offset "
+                       f"constant, so the choices are a two-term correction, a "
+                       f"lower-impedance divider, a documented band tolerance, or a "
+                       f"threshold that carries the error - a decision to make in "
+                       f"the source, not at the bench"))
+        # An offset this tool refuses to trim has to LAND somewhere, or the metered
+        # fault is still live. On this board it lives in the floor, and the fit
+        # grades that both ways: too little absorbed and the gate is still
+        # metered-wrong where the dive decision is made; too much absorbed and the
+        # board refuses packs that measure good.
+        needed = (abs(offset) + abs(gain_err) + resid) / 1000.0 * k0[0] * k0[1]
+        if header is None:
+            checks.append(("the floor absorbs the metered error: NOT evaluated (no "
+                           "firmware header supplied)",
+                           True,
+                           f"the fit needs {needed:.2f} V at the pack; whether the "
+                           f"shipped floor carries that is a question about "
+                           f"defaults.h, and this call did not supply one"))
+        else:
+            cons = vbat_constants_from(header)
+            absorbed = cons.get("optimism", 0.0) * cons["cells"]
+            checks.append((f"the floor absorbs the metered error ({needed:.2f} V "
+                           f"needed, {absorbed:.2f} V absorbed)",
+                           absorbed + 1e-9 >= needed,
+                           f"{abs(offset) + abs(gain_err) + resid:.1f} mV at the pin "
+                           f"x {k0[0]} = {needed:.2f} V at the pack. "
+                           f"VBAT_SENSE_OPTIMISM_V is {absorbed:.2f} V"
+                           + ("" if absorbed + 1e-9 >= needed else
+                              ": the correction is smaller than the measurement, so "
+                              "the gate is still optimistic by "
+                              f"{needed - absorbed:.2f} V where the decision is "
+                              f"made")))
+            give_away = absorbed - needed
+            checks.append((f"the floor does not absorb far more than measured "
+                           f"({give_away:+.2f} V over)",
+                           give_away <= 0.06 + 1e-9,
+                           f"{needed:.2f} V measured, {absorbed:.2f} V absorbed: the "
+                           f"rounding-up slack is {give_away:+.2f} V"
+                           if give_away <= 0.06 else
+                           "a floor pushed up beyond the measurement refuses packs "
+                           f"that are measurably still good: {give_away:+.2f} V of "
+                           "dive availability gone, and nothing but this line would "
+                           "say why. 0.06 V is the slack a measured number's "
+                           "rounding is allowed"))
+    return checks
+
+
+def run_vbat_meter(port, baud, meter, probe, log, label="", window=30.0, tol=0.1,
+                   spread_max=0.05, min_beats=6, image=""):
+    """Meter one node, read the beats that describe it, and compare the two.
+
+    Deliberately NOT part of the boot phase: that phase pulses EN, which resets the
+    board, and a reset re-seeds the median filter - the reboot would move the very
+    number being metered. The window is read with the port opened passively.
+    """
+    import serial
+    k = firmware_vbat_constants()
+    al_bit = battery_alarm_bit(Path(FIRMWARE_ALARMS_H).read_text(encoding="utf-8"))
+    ser = serial.Serial(port, baud, timeout=1.0)
+    beats, console = [], []
+    t_end = time.time() + window
+    try:
+        while time.time() < t_end:
+            line = ser.readline().decode(errors="replace").strip()
+            if not line:
+                continue
+            log.append(line)
+            if line.startswith("HB "):
+                beats.append(line)
+                log.append(f"  [point {label or 'unlabelled'}] {line[:120]}")
+            elif "battery: sense" in line:
+                console.append(line)
+    finally:
+        ser.close()
+    print(f"  window {window:.0f} s on {port}: {len(beats)} HB beats, "
+          f"{len(console)} battery sentence(s)")
+    return grade_vbat_meter(beats, console, meter, probe, k, k["floor"],
+                            k["ceiling"], al_bit, tol, spread_max, min_beats), \
+        vbat_point_record(label, probe, meter, beats, k, port, image)
+
+
+def selftest_vbat_meter():
+    """The metering leg, on planted beats and planted meters. No board, no port.
+
+    Two things this must refuse to do, and the fixtures are built to prove it
+    refuses. First: pass a self-consistent wrong reading. The 2026-11-30 bench
+    pair is 4.62 V at the divider's top leg and 424 mV on the pin while HB said
+    4.97 V - six beats agreeing with each other to 0.010 V and all six wrong by
+    0.355 V. A grader that compares HB against itself is decoration. Second: let a
+    trim through on one point. A gain error and an offset error are the same number
+    at one voltage, and only one of them is fixed by `VBAT_CAL`.
+    """
+    K = {"ratio": 11.0, "cal": 1.00, "cells": 1, "cell_min": 3.40,
+         "cell_ceil": 4.60, "floor": 3.40, "ceiling": 4.60}
+    # A board that DECLARES its reading error instead of correcting it, which is what
+    # this project chose for the pack sense path (VBAT_SENSE_OPTIMISM_V).
+    KOPT = dict(K, optimism=0.25, cell_min=3.65, floor=3.65)
+    checks = []
+
+    def hb(v, batlow=0, al=0, stale=0, smp=1000):
+        return (f"HB st=0 c0=1500 c1=1500 c2=1500 fresh=111 smp={smp} i2cerr=0 "
+                f"rec=0 vbat={v} stale={stale} batlow={batlow} al=0x{al:04x}")
+
+    def bad(cs):
+        return [n for n, ok_, _ in cs if ok_ is False]
+
+    def details(cs):
+        return " | ".join(d for _, _, d in cs)
+
+    # A pass, and the failure the bench actually measured.
+    good = [hb(f"{3.60 + i * 0.01:.2f}", smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(good, [], 3.60, "input", K, 3.40, 4.60, 4)
+    checks.append(("a metered honest point passes clean", not bad(got), bad(got)))
+
+    real = [hb("4.97", batlow=1, al=0x0010, smp=29 + i * 33) for i in range(6)]
+    got = grade_vbat_meter(real, [], 4.62, "input", K, 3.40, 4.60, 4)
+    checks.append(("the 2026-11-30 bench pair reddens: six beats agreeing with each "
+                   "other and 0.35 V away from the meter",
+                   "HB's vbat and the meter agree within 0.10 V" in bad(got),
+                   bad(got)))
+    checks.append(("...and the failure says how many times over the tolerance it is",
+                   any("3.5x the C3-c tolerance" in d for _, _, d in got),
+                   details(got)))
+
+    # The marker graded against the METER. This is the safety half: the pair above
+    # is a +7.7 % error, and a soak beat of vbat=3.65 under that error is a true
+    # 3.30 V at the node - below the 3.40 V floor, reported as batlow=0. The gate
+    # that blocks a dive passed a pack the meter would have refused.
+    soak = [hb("3.65", batlow=0, al=0x0000, smp=3000 + i) for i in range(6)]
+    got = grade_vbat_meter(soak, [], 3.30, "input", K, 3.40, 4.60, 4)
+    checks.append(("a reading 0.35 V optimistic across the floor reddens the marker, "
+                   "not only the number",
+                   "the battery marker follows the metered voltage (floor 3.40 V, ceiling 4.60 V)"
+                   in bad(got)
+                   and any(n.startswith("the alarm word carries bit") for n in bad(got)),
+                   bad(got)))
+    checks.append(("...and says which floor it judged the meter against",
+                   any("3.30 V" in d and "3.40..4.60 V" in d for _, _, d in got),
+                   details(got)))
+
+    # The same node from the pin side: the divider's ratio is the firmware's own.
+    got = grade_vbat_meter(real, [], 0.424, "pin", K, 3.40, 4.60, 4)
+    checks.append(("a pin-side point is graded against the firmware's own ratio",
+                   "HB's vbat and the meter agree within 0.10 V" in bad(got),
+                   details(got)))
+    checks.append(("...and the disagreement is reported in millivolts at the pin, "
+                   "where the fault lives",
+                   any("+27.8 mV at the pin" in d for _, _, d in got),
+                   details(got)))
+
+    # A still node is a precondition, not a footnote.
+    moving = [hb(f"{3.60 + i * 0.20:.2f}", smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(moving, [], 3.90, "input", K, 3.40, 4.60, 4)
+    checks.append(("a node that moved during the window is refused, not averaged",
+                   "the node held still while it was metered" in "".join(bad(got)),
+                   bad(got)))
+    # This bench, 2026-11-30, verbatim: six beats at 4.85 and one at 4.90. A still
+    # node with one beat of ADC walk. The old max-minus-min rule reddened it on a
+    # float, and a gate that reddens still nodes teaches the bench to re-run until
+    # green.
+    walk = [hb("4.85", batlow=1, al=0x0010, smp=1000 + i) for i in range(6)] + \
+           [hb("4.90", batlow=1, al=0x0010, smp=1060)]
+    got = grade_vbat_meter(walk, [], 0.422, "pin", KOPT, 3.65, 4.60, 4)
+    checks.append(("one beat of ADC walk on a still node is not a moving node",
+                   not any("the node held still" in n and not ok_ for n, ok_, _ in got),
+                   bad(got) or details(got)))
+    # A node that STEPPED mid-window: every beat is within the limit of the median,
+    # and the median describes a voltage no beat ever had.
+    stepped = [hb("3.60", smp=1000 + i) for i in range(3)] + \
+              [hb("3.70", smp=1060 + i) for i in range(3)]
+    got = grade_vbat_meter(stepped, [], 3.65, "input", K, 3.40, 4.60, 4)
+    checks.append(("a node that stepped mid-window is refused even when the median "
+                   "sits inside the limit",
+                   any("never there" in d for _, ok_, d in got if not ok_),
+                   details(got)))
+
+    # Reboot mid-window: smp goes backwards, and the two halves are not one measurement.
+    boot = [hb("3.61", smp=2000), hb("3.60", smp=2033), hb("3.62", smp=66),
+            hb("3.61", smp=99), hb("3.60", smp=132), hb("3.61", smp=165)]
+    got = grade_vbat_meter(boot, [], 3.61, "input", K, 3.40, 4.60, 4)
+    checks.append(("a reboot inside the window is named, not medianned across",
+                   "the board did not reboot mid-window (smp= never goes back)" in bad(got),
+                   bad(got)))
+
+    # stale beats are excluded, and excluding too many is its own failure.
+    staled = [hb("3.61", stale=1, smp=1000 + i) for i in range(5)] + \
+             [hb("3.61", smp=1060 + i) for i in range(3)]
+    got = grade_vbat_meter(staled, [], 3.61, "input", K, 3.40, 4.60, 4)
+    checks.append(("stale=1 beats are not counted as a measurement",
+                   "6 clean HB beats in the window" in bad(got)
+                   and "the battery marker follows the metered voltage (floor 3.40 V, ceiling 4.60 V)"
+                   not in bad(got),
+                   bad(got)))
+
+    # In band on the meter, the battery object happy, and the alarm bit still up:
+    # on this board the rail is NOT sensed, so nothing should be raising that bit,
+    # and the failure has to say who else could.
+    inband_rail = [hb("3.85", al=0x0010, smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(inband_rail, [], 3.85, "input", K, 3.40, 4.60, 4)
+    checks.append(("an alarm bit up with a metered in-band pack is red, and names "
+                   "the other raiser",
+                   any(n.startswith("the alarm word carries bit") for n in bad(got))
+                   and any("railUntrusted is the only other raiser" in d
+                           for n, _, d in got if n.startswith("the alarm word")),
+                   bad(got) or details(got)))
+    # ...and an out-of-band node whose bit is CLEAR is a real failure: the gate
+    # that blocks the dive is not firing.
+    silent = [hb("4.97", batlow=1, al=0x0000, smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(silent, [], 4.97, "input", K, 3.40, 4.60, 4)
+    checks.append(("an out-of-band reading with the alarm word clear is red",
+                   any(n.startswith("the alarm word carries bit") for n in bad(got)),
+                   bad(got)))
+
+    # The edge sentences: seen and lying, or absent and not evaluated.
+    lie = ["battery: sense IMPLAUSIBLE: 3.12 V cannot be a 1-cell pack of this "
+           "chemistry (floor 3.40 V, ceiling 4.60 V). BATTERY stays up: an unreadable "
+           "pack is not a good pack."]
+    got = grade_vbat_meter(real, lie, 4.97, "input", K, 3.40, 4.60, 4)
+    checks.append(("a battery sentence whose printed reading contradicts the beats is red",
+                   "the console's battery sentence, if it fired, matches the meter" in bad(got),
+                   bad(got)))
+    wrong_band = ["battery: sense IMPLAUSIBLE: 4.97 V cannot be a 2-cell pack of this "
+                  "chemistry (floor 6.80 V, ceiling 9.20 V)"]
+    got = grade_vbat_meter(real, wrong_band, 4.97, "input", K, 3.40, 4.60, 4)
+    checks.append(("a battery sentence quoting a band the firmware does not use is red",
+                   "the console's battery sentence, if it fired, matches the meter" in bad(got),
+                   bad(got)))
+    got = grade_vbat_meter(real, [], 4.97, "input", K, 3.40, 4.60, 4)
+    checks.append(("no sentence in a steady window is NOT evaluated, not a red",
+                   not any("battery sentence" in n for n in bad(got))
+                   and any("not evaluated this window" in d for _, _, d in got),
+                   details(got)))
+
+    # The trim gate: a trim already in the source with a passing leg is unjustified.
+    trimmed = dict(K, cal=0.93)
+    got = grade_vbat_meter([hb("3.60", smp=1000 + i) for i in range(6)], [],
+                           3.60, "input", trimmed, 3.40, 4.60, 4)
+    checks.append(("a VBAT_CAL of 0.93 sitting in defaults.h with a passing leg is questioned",
+                   "the trim in defaults.h is one this leg can account for" in bad(got),
+                   bad(got)))
+
+    # ---- the fit: gain vs offset -------------------------------------------
+    def pt(pin_mv, implied_mv, ratio=11.0, cal=1.00, floor=3.40):
+        return {"pin_measured_mV": pin_mv, "pin_implied_mV": implied_mv,
+                "ratio": ratio, "cal": cal, "floor": floor, "label": "x"}
+
+    checks.append(("one point cannot say gain from offset",
+                   "two or more points with a pin-side pair" in
+                   bad(grade_vbat_fit([pt(424, 452)])), "single point"))
+    checks.append(("two points 6 mV apart are refused as a fit",
+                   "span at least 80 mV" in "".join(bad(grade_vbat_fit([pt(420, 440), pt(426, 446)]))),
+                   "near-duplicate points fit a line through noise"))
+    # Pure gain: every point reads 7.0 % high at the pin (424 -> 453.7 etc).
+    got = grade_vbat_fit([pt(424, 453.7), pt(323, 345.6), pt(220, 235.4)])
+    checks.append(("a pure gain error passes the straight line and names the trim",
+                   not bad(got) and any("VBAT_CAL -> 0.934" in d for _, _, d in got),
+                   bad(got) or details(got)))
+    # Pure offset: +28 mV at every point, gain exactly 1.000. A trim is refused:
+    # it would be tuned at the top point and still wrong by the offset at the floor.
+    got = grade_vbat_fit([pt(424, 452), pt(323, 351), pt(220, 248)])
+    checks.append(("a pure offset error must NOT be answered with a trim",
+                   any(n.startswith("which term dominates at the pack floor: OFFSET")
+                       for n, _, _ in got)
+                   and "no trim is written on this data" in details(got)
+                   and not any("VBAT_CAL ->" in d for _, _, d in got)
+                   and any(n == "no VBAT_CAL is writable from this data"
+                           for n, _, _ in got),
+                   bad(got) or details(got)))
+    # The dominance line reports, it does not argue: a bench that measured an
+    # offset must not see a red line for the shape of what it found.
+    checks.append(("naming an offset-dominated fit is a finding, not a failure",
+                   any(n.startswith("which term dominates at the pack floor: OFFSET")
+                       for n, _, _ in got) and not bad(got),
+                   bad(got) or details(got)))
+    # A trim corrects the gain term only. Mixed model y = 1.10x + 20 mV: gain
+    # dominates at the floor (30.9 mV vs 20 mV), so a trim IS written - and it
+    # leaves 0.200 V at the floor, 2.0x the tolerance. The fit must say the trim is
+    # a step, not the close.
+    got = grade_vbat_fit([pt(424, 486.4), pt(353, 408.3), pt(1114, 1245.4)])
+    checks.append(("a trim that fixes the gain and still misses the floor is red",
+                   "the trim alone would leave the floor inside the 0.10 V tolerance"
+                   in "".join(bad(got))
+                   and any("2.0x the tolerance" in d for _, _, d in got),
+                   bad(got) or details(got)))
+    # y = 1.05x + 5 mV: the same mixed model, but what survives the trim is 0.052 V,
+    # inside the tolerance, so this one is allowed to pass.
+    got = grade_vbat_fit([pt(424, 450.2), pt(353, 375.7), pt(1114, 1174.7)])
+    checks.append(("a trim whose residue at the floor is inside tolerance passes",
+                   "the trim alone would leave the floor inside the 0.10 V tolerance"
+                   not in "".join(bad(got)),
+                   bad(got) or details(got)))
+    # Exactly two points: a line through them has no residual by construction, and
+    # claiming the line was TESTED would be the decoration this project keeps
+    # removing.
+    got = grade_vbat_fit([pt(424, 453.7), pt(220, 235.4)])
+    checks.append(("exactly two points say the straight line was NOT evaluated",
+                   any("NOT evaluated on two points" in n for n, _, _ in got)
+                   and not any("straight line describes" in n for n, _, _ in got)
+                   and "by construction" in details(got),
+                   bad(got) or details(got)))
+    # Curvature: a line does not describe it, so no single constant is honest.
+    got = grade_vbat_fit([pt(424, 430), pt(323, 375), pt(220, 225)])
+    checks.append(("points a straight line cannot describe are refused, not fitted anyway",
+                   "describes the points" in "".join(bad(got)), bad(got)))
+    # The image tag. An ADC-range change is COMPILED in, so a point from each side of
+    # that flash has the same ratio/cal and a different conversion: without the tag
+    # guard, a range comparison silently becomes one averaged line.
+    def pti(pin_mv, implied_mv, image):
+        return dict(pt(pin_mv, implied_mv), image=image)
+    got = grade_vbat_fit([pti(424, 453.7, "11db-default"), pti(220, 236.0, "6db-adatten")])
+    checks.append(("points from two different images are never averaged into one line",
+                   "one image tag" in "".join(bad(got)), bad(got)))
+    got = grade_vbat_fit([pt(424, 453.7), pti(220, 236.0, "6db-adatten")])
+    checks.append(("an untagged point is never joined with tagged ones",
+                   "untagged points are never joined" in "".join(bad(got)), bad(got)))
+    got = grade_vbat_fit([pt(424, 453.7), pt(220, 236.0)])
+    checks.append(("untagged points name the image as NOT evaluated, not assumed",
+                   any("NOT evaluated (no point is tagged)" in n for n, _, _ in got),
+                   details(got)))
+    got = grade_vbat_fit([pti(424, 453.7, "11db-default"), pti(220, 236.0, "11db-default")])
+    checks.append(("tagged points say which image the fit describes",
+                   any("carry image tag" in d for _, _, d in got), details(got)))
+
+    # Mixed constants across points: the pin numbers are not comparable.
+    got = grade_vbat_fit([pt(424, 452), pt(220, 248, cal=0.93)])
+    checks.append(("points taken across a change to the firmware constants are not joined",
+                   "same firmware constants" in "".join(bad(got)), bad(got)))
+    # A moved FLOOR is the same class of straddle: the conversion is identical, but
+    # the fit evaluates the gain term at the floor, so a 3.40-era point and a
+    # 3.65-era point answer different questions.
+    got = grade_vbat_fit([pt(424, 452), pt(220, 248, floor=3.65)])
+    checks.append(("points taken on either side of a floor change are not joined either",
+                   "same firmware constants" in "".join(bad(got))
+                   and "two questions" in details(got),
+                   bad(got) or details(got)))
+
+    # An "input"-side point has NO independent pin measurement. If the record filled
+    # the pin pair in from the firmware's own constants, the fit would be handed a
+    # gain of exactly 1.0000 made out of the equation it is supposed to test.
+    inp = vbat_point_record("5v-rail", "input", 4.62,
+                            [hb("4.97", batlow=1, al=0x0010, smp=1000 + i)
+                             for i in range(6)], K, "/dev/ttyUSB0")
+    checks.append(("an input-side point records an implied pin, never a measured one",
+                   inp["pin_measured_mV"] is None and inp["pin_implied_mV"] is not None,
+                   inp))
+    got = grade_vbat_fit([inp, dict(inp, meter=4.10, hb_median=4.40,
+                                    pin_implied_mV=400.0)])
+    checks.append(("two input-side points are not a fit",
+                   "two or more points with a pin-side pair" in "".join(bad(got)),
+                   bad(got)))
+
+    # The correction has to LAND. y = x + 20 mV is pure offset: nothing gets trimmed,
+    # so the only honest close is a threshold that carries it - and the fit grades
+    # that in both directions, because a floor pushed up too far costs dive
+    # availability and no meter would ever notice.
+    def hdr_with(optimism):
+        return ("#define VBAT_CELLS 1\n"
+                "#define VBAT_CELL_TRUE_MIN_V 3.40f\n"
+                f"#define VBAT_SENSE_OPTIMISM_V {optimism:.2f}f\n"
+                "#define VBAT_CELL_MIN_V (VBAT_CELL_TRUE_MIN_V + VBAT_SENSE_OPTIMISM_V)\n"
+                "#define VBAT_CELL_IMPLAUSIBLE_V 4.60f\n"
+                "#define VBAT_DIVIDER_RATIO 11.0f\n"
+                "#define VBAT_CAL 1.00f\n")
+
+    off3 = [pt(424, 444.0), pt(323, 343.0), pt(220, 240.0)]
+    got = grade_vbat_fit(off3, header=hdr_with(0.25))
+    checks.append(("an offset this tool refuses to trim must be absorbed by the floor",
+                   any("the floor absorbs the metered error (0.22 V needed, 0.25 V "
+                       "absorbed)" in n for n, _, _ in got)
+                   and not any("the floor absorbs" in n and not ok_
+                               for n, ok_, _ in got),
+                   bad(got) or details(got)))
+    got = grade_vbat_fit(off3, header=hdr_with(0.05))
+    checks.append(("a floor that absorbs LESS than the metered error is red",
+                   any("smaller than the measurement" in d for _, ok_, d in got
+                       if not ok_),
+                   details(got)))
+    got = grade_vbat_fit(off3, header=hdr_with(0.60))
+    checks.append(("a floor that absorbs FAR MORE than measured is red too",
+                   any("dive availability gone" in d for _, ok_, d in got if not ok_),
+                   details(got)))
+    got = grade_vbat_fit(off3, header=hdr_with(0.00))
+    checks.append(("a board with no correction at all is measured against that, not skipped",
+                   any("0.00 V absorbed" in n for n, _, _ in got)
+                   and any("VBAT_SENSE_OPTIMISM_V is 0.00 V" in d
+                           for _, ok_, d in got if not ok_),
+                   details(got)))
+    got = grade_vbat_fit(off3)
+    checks.append(("no header supplied names the absorption check as NOT evaluated",
+                   any("NOT evaluated (no firmware header supplied)" in n
+                       for n, _, _ in got),
+                   details(got)))
+
+    # A DECLARED reading error is graded, not excused. These are this bench's real
+    # numbers: 0.424 V at the pin, HB medians 4.97 V (11 dB) and 4.86 V (6 dB).
+    beats = [hb("4.97", batlow=1, al=0x0010, smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(beats, [], 0.424, "pin", KOPT, 3.65, 4.60, 4)
+    checks.append(("a board that DECLARES its optimism is graded against that declaration",
+                   any("optimistic by the amount defaults.h declares" in n
+                       for n, _, _ in got) and not bad(got),
+                   bad(got) or details(got)))
+    drifted = [hb("5.30", batlow=1, al=0x0010, smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(drifted, [], 0.424, "pin", KOPT, 3.65, 4.60, 4)
+    checks.append(("a declared optimism that no longer matches the meter is red",
+                   any("no longer matches what this bench meters" in d
+                       for _, ok_, d in got if not ok_),
+                   details(got)))
+    got = grade_vbat_meter(beats, [], 0.424, "pin", K, 3.40, 4.60, 4)
+    checks.append(("a board that declares nothing is still held to the plain tolerance",
+                   any(n.startswith("HB's vbat and the meter agree within")
+                       for n, ok_, _ in got if not ok_)
+                   and any("declares no optimism" in d for _, ok_, d in got if not ok_),
+                   bad(got) or details(got)))
+
+    # Source-pinned joins: the leg must read the constants, never remember them.
+    hdr = Path(FIRMWARE_DEFAULTS_H).read_text(encoding="utf-8")
+    live = vbat_constants_from(hdr)
+    checks.append(("the leg's constants ARE defaults.h's constants",
+                   live["ratio"] == 11.0 and live["cal"] == 1.00
+                   and live["floor"] == live["cell_min"] and live["ceiling"] == 4.60,
+                   live))
+    # The floor is a SUM in the header now, so the tool has to add it rather than
+    # read a copy: this is what makes a metered correction that sits in a comment,
+    # or a floor that quietly drops its second term, a refusal instead of a pass.
+    checks.append(("the two-term floor is resolved by the tool, not restated",
+                   abs(live["cell_min"] - (live["cell_true_min"] + live["optimism"]))
+                   < 1e-9 and live["optimism"] > 0.0 and live["cell_true_min"] == 3.40,
+                   {k: live[k] for k in
+                    ("cell_true_min", "optimism", "cell_min", "floor")}))
+    checks.append(("...and mutating defaults.h moves the leg (the join is live)",
+                   abs(vbat_constants_from(hdr.replace(
+                       "VBAT_SENSE_OPTIMISM_V               0.25f",
+                       "VBAT_SENSE_OPTIMISM_V               0.05f"))["floor"]
+                       - 3.45) < 1e-9,
+                   "a restated floor would be a second ruler"))
+    checks.append(("a header that DEFINES the optimism but does not ADD it is refused",
+                   _raises(lambda: vbat_constants_from(re.sub(
+                       r"#define VBAT_CELL_MIN_V\s+\([^)]*\)",
+                       "#define VBAT_CELL_MIN_V                     3.40f", hdr))),
+                   "the measured correction declared and never applied"))
+    checks.append(("a floor that adds a term the header never defines is refused",
+                   _raises(lambda: vbat_constants_from(hdr.replace(
+                       "VBAT_CELL_TRUE_MIN_V + VBAT_SENSE_OPTIMISM_V",
+                       "VBAT_CELL_TRUE_MIN_V + VBAT_GUESSWORK"))),
+                   "unattributable terms"))
+    checks.append(("a floor built from two DEFINED but wrong terms is refused too",
+                   _raises(lambda: vbat_constants_from(hdr.replace(
+                       "VBAT_CELL_TRUE_MIN_V + VBAT_SENSE_OPTIMISM_V",
+                       "VBAT_CELL_TRUE_MIN_V + VBAT_CELL_TRUE_MIN_V"))),
+                   "6.80 V would pass every gate in the firmware"))
+    checks.append(("a board with no sense optimism still parses",
+                   vbat_constants_from(
+                       "#define VBAT_CELLS 1\n"
+                       "#define VBAT_CELL_MIN_V 3.40f\n"
+                       "#define VBAT_CELL_IMPLAUSIBLE_V 4.60f\n"
+                       "#define VBAT_DIVIDER_RATIO 11.0f\n"
+                       "#define VBAT_CAL 1.00f\n")["floor"] == 3.40,
+                   "the two-term form is optional, not required"))
+    checks.append(("a two-term floor with no optimism term defined is refused, not guessed",
+                   _raises(lambda: vbat_constants_from(
+                       "#define VBAT_CELLS 1\n"
+                       "#define VBAT_CELL_MIN_V (FOO + BAR)\n"
+                       "#define VBAT_CELL_IMPLAUSIBLE_V 4.60f\n"
+                       "#define VBAT_DIVIDER_RATIO 11.0f\n"
+                       "#define VBAT_CAL 1.00f\n")),
+                   "a sum this tool cannot attribute is a sum it should not believe"))
+    bit = battery_alarm_bit(Path(FIRMWARE_ALARMS_H).read_text(encoding="utf-8"))
+    checks.append(("BIT_BATTERY's index is read from alarms.h",
+                   bit == 4, bit))
+    checks.append(("...and a renamed enum member makes the tool refuse, not guess",
+                   battery_alarm_bit("BIT_BATTERY = 9") == 9
+                   and _raises(lambda: battery_alarm_bit("enum class Bit { BIT_PACK; };")),
+                   "no literal index"))
+    checks.append(("the leg reads the port without pulsing EN",
+                   "ser.setDTR" not in inspect.getsource(run_vbat_meter)
+                   and "serial.Serial(port, baud" in inspect.getsource(run_vbat_meter)
+                   and "grade_vbat_meter" in inspect.getsource(run_vbat_meter),
+                   "the boot phase pulses EN on purpose; this leg must not"))
+    return checks
+
+
+def _raises(fn):
+    try:
+        fn()
+        return False
+    except ValueError:
+        return True
+
+
 def selftest_soak_contract():
     """Pin the two copies of the HB status-line regex against each other.
 
@@ -4864,6 +5878,43 @@ def main() -> int:
                          "the verdict rows and a summary that agrees with its own "
                          "rows. Adds ~35 s and a deliberate reboot, so it is "
                          "opt-in.")
+    ap.add_argument("--vbat-meter", action="store_true",
+                    help="meter the battery sense path (docs/REVIEW.md 1 P1, "
+                         "BENCH.md C3-c): read HB beats for --vbat-window seconds "
+                         "WITHOUT resetting the board, and compare them with the "
+                         "multimeter value you pass in --meter. Standalone: it does "
+                         "not run the boot phase, because pulsing EN re-seeds the "
+                         "median filter and moves the number being metered. "
+                         "--probe says where the meter sat: `input` on the divider's "
+                         "top leg, `pin` on the ADC pin itself (then the firmware's "
+                         "number is graded against the meter times the firmware's "
+                         "own ratio). Points are appended to logs/vbat_points.jsonl "
+                         "for --vbat-fit.")
+    ap.add_argument("--meter", type=float, default=None, metavar="VOLTS",
+                    help="what the multimeter read, in volts, at --probe")
+    ap.add_argument("--probe", choices=("input", "pin"), default="input",
+                    help="where --meter was connected (default `input`: the node "
+                         "`vbat=` claims to measure)")
+    ap.add_argument("--vbat-label", default="", metavar="NAME",
+                    help="what this point was (idle, 47k-across, loaded...); it goes "
+                         "into the point record so the fit can be read later")
+    ap.add_argument("--vbat-window", type=float, default=30.0,
+                    help="HB beats to collect for one metered point (default 30 s, "
+                         "which is ~6 beats at the firmware's 5 s cadence)")
+    ap.add_argument("--vbat-image", default="", metavar="TAG",
+                    help="which firmware image produced this point (for example "
+                         "11db-default or 6db-adatten). The ADC range is compiled in, "
+                         "so --vbat-fit refuses to average points across images, and "
+                         "refuses to join untagged points with tagged ones")
+    ap.add_argument("--vbat-tol", type=float, default=0.1,
+                    help="the C3-c agreement asked for, in volts (default 0.1)")
+    ap.add_argument("--vbat-fit", nargs="?", const="logs/vbat_points.jsonl",
+                    default=None, metavar="JSONL",
+                    help="join the metered points in JSONL (default "
+                         "logs/vbat_points.jsonl) and say whether the sense path's "
+                         "error is GAIN or OFFSET: only the first is answered by a "
+                         "VBAT_CAL trim, and the second makes a trim a lie at the "
+                         "pack floor. No port is opened.")
     args = ap.parse_args()
 
     if args.selftest:
@@ -4877,6 +5928,7 @@ def main() -> int:
                                   *selftest_control_margin(),
                                   *selftest_heap(),
                                   *selftest_cal_air(),
+                                  *selftest_vbat_meter(),
                                   *selftest_soak_contract(), *selftest_stream(),
                                   *selftest_stall_budget(),
                                   *selftest_matrix_window(),
@@ -4886,6 +5938,73 @@ def main() -> int:
             print(f"  [{'PASS' if ok_ else 'FAIL'}] {name}" + ("" if ok_ else f": {detail}"))
             fails += 0 if ok_ else 1
         print(f"\n{fails} failure(s)")
+        return 1 if fails else 0
+
+    # The battery metering legs (docs/REVIEW.md 1 P1). Both are standalone and both
+    # deliberately skip the boot phase: that phase pulses EN, and a reboot re-seeds
+    # the median filter, i.e. the harness would move the number it came to measure.
+    if args.vbat_fit is not None:
+        pts, bad_lines = [], []
+        path = Path(args.vbat_fit)
+        if not path.is_file():
+            print(f"--vbat-fit: {args.vbat_fit!r} is not a readable file. Nothing "
+                  f"metered yet, so nothing can be fitted: run --vbat-meter at two "
+                  f"different pin voltages first.", file=sys.stderr)
+            return 2
+        for i, ln in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if not ln.strip():
+                continue
+            try:
+                pts.append(json.loads(ln))
+            except ValueError:
+                bad_lines.append(i)
+        print(f"joining {len(pts)} metered point(s) from {args.vbat_fit}"
+              + (f", {len(bad_lines)} unreadable line(s) at "
+                 f"{bad_lines}" if bad_lines else ""))
+        for p in pts:
+            print(f"  {p.get('at')}  {(p.get('label') or '-'):<14} probe={p.get('probe'):<5} "
+                  f"meter={p.get('meter')}  HB median={p.get('hb_median')}  "
+                  f"pin measured={p.get('pin_measured_mV')} mV  "
+                  f"pin implied={p.get('pin_implied_mV')} mV  "
+                  f"image={p.get('image') or '-'}  "
+                  f"smp {p.get('smp_first')}..{p.get('smp_last')}")
+        fails = 0
+        # The header goes in explicitly: the fit's answer is not only "what is the
+        # error" but "does the floor this image ships with carry it", and that is a
+        # question about a file, not about the points.
+        fit_hdr = Path(FIRMWARE_DEFAULTS_H).read_text(encoding="utf-8")
+        for name, ok_, detail in grade_vbat_fit(pts, args.vbat_tol, header=fit_hdr):
+            print(f"  [{'PASS' if ok_ else 'FAIL'}] {name}" + ("" if ok_ else f": {detail}"))
+            fails += 0 if ok_ else 1
+        return 1 if fails else 0
+
+    if args.vbat_meter:
+        if args.meter is None:
+            print("--vbat-meter needs --meter <volts>: this leg is a COMPARISON with a "
+                  "multimeter, and without the meter value it would grade HB against "
+                  "itself - which is the decoration 1 P1 exists to remove.",
+                  file=sys.stderr)
+            return 2
+        log = []
+        checks, rec = run_vbat_meter(args.boot_port, args.baud, args.meter,
+                                     args.probe, log, args.vbat_label,
+                                     args.vbat_window, args.vbat_tol,
+                                     image=args.vbat_image)
+        logdir = Path("logs")
+        logdir.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        (logdir / f"vbat_meter_{stamp}_console.log").write_text("\n".join(log) + "\n")
+        print("\n--- the battery sense path, metered ---")
+        fails = 0
+        for name, ok_, detail in checks:
+            print(f"  [{'PASS' if ok_ else 'FAIL'}] {name}" + ("" if ok_ else f": {detail}"))
+            fails += 0 if ok_ else 1
+        points = logdir / "vbat_points.jsonl"
+        with points.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        print(f"  point recorded: {json.dumps(rec)}")
+        print(f"  window: {logdir / f'vbat_meter_{stamp}_console.log'}, "
+              f"points joined by --vbat-fit from {points}")
         return 1 if fails else 0
 
     lines = []

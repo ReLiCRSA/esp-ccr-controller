@@ -73,7 +73,7 @@ what would close it. Nothing here is a style preference: every entry is either a
 the repo makes that it cannot yet witness, or a gap where a number that cannot be
 believed reaches a decision.
 
-### P1 — the battery sense path is not trustworthy; the firmware now refuses it, the bench has not yet metered it
+### P1 — the battery sense path: firmware refuses it (2026-11-27), bench metered it (2026-11-30); the load leg and the cell identity are what is left
 
 The bench drove the `vbat` reading to a value no pack could produce, and no check in the
 firmware noticed. It is the only open item that changes a dive-blocking decision, and
@@ -193,18 +193,80 @@ join says so by key name — and with that one doc row updated the same tree giv
 448/448 native and 896/896 across both levels with a clean `env:esp32` link. Run
 2026-11-27, in both directions — and mutating any of the three rules reddens exactly its own test leg.
 
-**Still open — the bench half:** (1) meter the divider — power off, pack input to GPIO35 should be
-~100 k and GPIO35 to GND ~10 k, an open top leg being the reliable tell; then 5.00 V at
-the pack input with a meter at GPIO35, where ~455 mV means the divider is correct and
-~3.1–3.4 V flat means there is no attenuation in the path; (3) the C3-c leg: HB `vbat=` within 0.1 V of a
-meter at three loads, and only then a `VBAT_CAL` trim (still `1.00f`, never trimmed).
-At the pack this rig actually has — one 3.7 V cell, reading ~4.9 V on the unmetered
-divider (HB `vbat=4.92 batlow=1`, 2026-11-27: `batlow=1` is the old 10.5 V floor answering
-a pack it was never meant to judge) — a correct 11.0 divider puts ~445 mV on the pin, well
-inside the 11 dB range.
-A firmware bound cannot fix a divider: `vbat=34.71` is now refused, but a
-divider that reads 20 % off still passes every check in the tree, which is what the
-metering leg is for.
+**The bench half was metered on 2026-11-30, and the fault is not the one this item
+expected.** The divider is right and the conversion is wrong by a constant.
+
+Resistances first, board powered off, at the pack input pads and the GPIO35 pad:
+**100.1 k** input→pad, **10.0 k** pad→GND, 110 k input→GND — ratio **11.01** against the
+11.0 `defaults.h` multiplies by. Then, powered, a meter at the pin while HB answered:
+4.62 V at the input and **424 mV** at the pin, which is a path ratio of 10.90. The copper
+is not the fault. (The bottom leg *is* the GPIO35 pad, so a meter on that pad and the ADC
+cannot disagree at the same instant; an earlier 422 mV reading came through a loose GPIO35
+wire and is not evidence.)
+
+Then four points, each a multimeter paired with a 30 s window of HB beats, produced by
+clipping known resistors across the divider legs so the pin lands at a known place without
+touching the supply:
+
+| clip | pin metered | pin implied by `vbat=` | error at the pin |
+|---|---|---|---|
+| 10 k across the bottom leg | 221.0 mV | 241.8 mV | +20.8 mV |
+| 47 k across the bottom leg | 353.0 mV | 374.5 mV | +21.5 mV |
+| bare divider | 422.0 mV | 440.9 mV | +18.9 mV |
+| 47 k across the top leg | 1114.0 mV | 1136.8 mV | +22.8 mV |
+
+`--vbat-fit` over those four: 893 mV of span, **worst residual 1.8 mV**, so a straight
+line describes them, and the line is **offset +19.6 mV, gain +0.9 mV at the floor**. In
+pack volts that is **+0.25 V at every voltage the pack occupies** — not a percentage. That
+single fact decides the fix, and it killed the two obvious ones:
+
+* **A `VBAT_CAL` trim is refused by the tool**, not by opinion. `--vbat-fit` prints
+  `no VBAT_CAL is writable from this data`, because a ratio tuned at 1114 mV leaves the
+  offset intact at 309 mV — the same +0.25 V, i.e. P1 re-created with a better instrument
+  pointed at it. `VBAT_CAL` stays `1.00f`, and the line in `defaults.h` now says *do not
+  trim* and why.
+* **The ADC range was never chosen.** The pin had run on the Arduino core's default 11 dB
+  since nothing ever called `analogSetPinAttenuation`. Same four clips at each range:
+  **11 dB +27.0 mV, 6 dB +19.6 mV** (12 dB→6 dB removed a third of it). So `setup()` now
+  sets the range explicitly, the boot banner prints it
+  (`sense: pack ADC on GPIO35, attenuation enum 2 (0=0dB 1=2.5dB 2=6dB 3=11dB)`), and
+  `env:esp32_adatten` restores 11 dB for A/B. A 1S pack puts 240–420 mV on this pin; 11 dB's
+  trustworthy region starts above that. 6 dB's linear region ends near 1.45 V, well above
+  the 418 mV the implausible ceiling sits at, so a divider that falls open still reads out
+  of band instead of clipping into a pass.
+
+The residue is carried by the **threshold**, and the reading is left wrong on purpose:
+`VBAT_CELL_MIN_V = VBAT_CELL_TRUE_MIN_V (3.40) + VBAT_SENSE_OPTIMISM_V (0.25) = 3.65`,
+rounded up so what is left over fails closed. The floor is two named terms in the header
+and `--vbat-fit` grades that in both directions — `the floor absorbs the metered error
+(0.25 V needed, 0.25 V absorbed)` and `the floor does not absorb far more than measured
+(+0.00 V over)`. A header that *declares* the optimism and never adds it is a refusal, not
+a pass. Consequences stated where they are read: `vbat=` is ~0.25 V optimistic, written
+into `docs/HANDSET_PROTOCOL.md` §6 so a handset that shows pack volts says so; the
+ceiling is deliberately left uncorrected, so it fires at a true 4.35 V, above what a 1S
+cell reaches. And the number that matters for a diver: before this, the 3.40 V floor let
+through a pack that was truly **3.15 V**.
+
+Still open, and both need the cell back on this node:
+
+1. **The C3-c load leg**: HB `vbat=` against a meter at idle, under injection pulses and
+   under load, with the pack on the node. This bench's node is a **5 V rail with no cell on
+   it**, which is why `vbat=4.97 batlow=1 al=0x0010` is the firmware being correct rather
+   than broken.
+2. **The cell-connection identity (L3)**: where the 1S cell actually lands on this board,
+   and whether anything (a diode, a reverse-protection element) sits between it and the
+   divider input. The metered +0.25 V is a *constant*, which is the shape a diode drop
+   would also make — this bench cannot tell them apart because no cell was ever on the node
+   while the meter was. That question is open, and until it is answered the 0.25 V is
+   attributed to the ADC range, not to the copper.
+
+The instrument that produced all of the above is graded both ways: **284 host cases, exit
+0**, and **22 of 22 mutations caught** (`logs/p1_mutation_20261130.log`), including "the
+floor declares the optimism but never adds it", "the fit stops checking that the floor
+absorbs what it measured", "the fit stops checking that the floor was not pushed up beyond
+the measurement", and "points from two firmware images get averaged into one line" — the
+last matters because the ADC range is *compiled in*, so a point from each side of a flash
+is a different conversion wearing the same constants.
 
 Note the knock-on: §1 P5 (the non-vacuous pulse witness) is blocked by *this*, not by an
 absent pack — and it was blocked by the floor itself until 2026-11-27, because 10.5 V

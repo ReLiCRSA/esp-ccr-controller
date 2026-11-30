@@ -2030,6 +2030,33 @@ void setup() {
         );
 
     g_ads.begin();
+    // The pack divider's ADC range is set HERE, explicitly, because until today
+    // nothing set it at all: the pin ran on the Arduino core's default 11 dB.
+    // Metering the sense path (docs/REVIEW.md 1 P1, 2026-11-30) found the fault is
+    // a CONSTANT at the pin with about 1 % of slope - 0.24 V in pack volts at every
+    // voltage - while the resistors themselves meter at 11.01 against the 11.0
+    // assumed. The range is part of that constant, and it was measured rather than
+    // guessed: four metered points at each range, 11 dB = +27.0 mV, 6 dB =
+    // +18.6 mV. 6 dB ships, because a 1S pack puts only 240-420 mV on this pin and
+    // 11 dB's trustworthy region starts higher than that. 6 dB's linear region ends
+    // near 1.45 V, well above the 418 mV the implausible ceiling sits at, so a
+    // divider that falls open still reads out of band and is refused instead of
+    // clipping into a pass. The correction itself lives in the threshold
+    // (VBAT_SENSE_OPTIMISM_V): a ratio cannot cancel a constant, and `--vbat-fit`
+    // reddens anyone who tries. VBAT_ADC_ATTEN_DB is the measurement knob
+    // (env:esp32_adatten restores 11 dB for A/B). NOTE for VRAIL_SENSE boards: the
+    // coil rail divider sits on 12 V, so a range chosen for the pack is not
+    // automatically right for the rail - each divider needs its own attenuation.
+#ifndef VBAT_ADC_ATTEN_DB
+#define VBAT_ADC_ATTEN_DB ADC_6db
+#endif
+    analogSetPinAttenuation(PIN_VBAT_SENSE, VBAT_ADC_ATTEN_DB);
+    // The range is compiled in, so the boot banner says which one ran: enum values
+    // 0/1/2/3 are 0/2.5/6/11 dB. Printed as the enum's number, not a second string
+    // that could disagree with the macro it describes.
+    Serial.printf("sense: pack ADC on GPIO%u, attenuation enum %u (0=0dB 1=2.5dB "
+                  "2=6dB 3=11dB)\n",
+                  (unsigned)PIN_VBAT_SENSE, (unsigned)VBAT_ADC_ATTEN_DB);
     g_battery.begin();
     g_rail.begin();
 #if PRESSURE_ENABLE

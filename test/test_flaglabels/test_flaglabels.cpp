@@ -206,6 +206,48 @@ void test_the_flashed_page_and_the_source_page_name_the_flags_alike() {
                                      "regenerate data/index.html with tools/sync_webdata.py");
 }
 
+// The dashboard shows pack volts (`$("bat")`), and on this board those volts are
+// known to be optimistic: the metered correction was deliberately put in the ALARM
+// FLOOR, not subtracted from the reading (docs/REVIEW.md §1 P1, metered 2026-11-30).
+// That decision is only honest while the page says so — a diver reading "3.90 V" and
+// concluding the pack has margin has drawn exactly the wrong conclusion from a number
+// we KNOW is high. So the sentence next to the number is a leg, not decoration: it
+// has to exist in the source page AND in the copy that is actually flashed, and the
+// page must keep showing the uncorrected reading (the correction lives in one place,
+// the firmware threshold; a second copy in JS would silently double it).
+void test_the_battery_row_names_its_own_reading_error() {
+    const std::string src = readFile("src/comms/web_page.h");
+    const std::string flashed = readFile("data/index.html");
+    TEST_ASSERT_MESSAGE(!src.empty(), "cannot read src/comms/web_page.h — run from the project root");
+    TEST_ASSERT_MESSAGE(!flashed.empty(), "cannot read data/index.html — the flashed page copy");
+
+    static const char* kSays = "what this board senses, not what the pack is";
+    TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(src.c_str(), kSays),
+                                 "the dashboard's pack-volts row no longer says the reading "
+                                 "is a sense value: the number is metered-high, and a diver "
+                                 "reading it needs to know that");
+    TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(flashed.c_str(), kSays),
+                                 "the FLASHED page copy is missing that sentence — regenerate "
+                                 "data/index.html with tools/sync_webdata.py");
+
+    // The sentence must point at the marker, because that is what the diver can act on.
+    const std::string tail = src.substr(src.find(kSays), 300);
+    TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(tail.c_str(), "BATTERY marker"),
+                                 "the caveat stops short of naming what to act on");
+    // And it must NOT restate the size of the error: a second copy of a measured
+    // constant is how a page starts disagreeing with the firmware that measured it.
+    const std::string caveat = tail.substr(0, tail.find("</div>"));
+    bool hasDigit = caveat.find_first_of("0123456789") != std::string::npos;
+    TEST_ASSERT_TRUE_MESSAGE(!hasDigit,
+                             "the caveat quotes a number: the amount belongs in "
+                             "defaults.h's VBAT_SENSE_OPTIMISM_V and nowhere else");
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(src.c_str(), "vbat.toFixed(2)"),
+                                 "the page is correcting the reading in JavaScript: the "
+                                 "correction is carried by the firmware threshold, and a "
+                                 "second one here would be applied on top of it");
+}
+
 void test_there_is_one_label_per_published_bit_and_none_is_reused() {
     const std::string decl = flagNamesLine(readFile("src/comms/web_page.h"));
     const std::vector<std::string> names = flagNames(decl);
@@ -309,6 +351,7 @@ void test_the_projection_invents_nothing_on_either_side() {
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_the_flashed_page_and_the_source_page_name_the_flags_alike);
+    RUN_TEST(test_the_battery_row_names_its_own_reading_error);
     RUN_TEST(test_there_is_one_label_per_published_bit_and_none_is_reused);
     RUN_TEST(test_the_spec_publishes_every_bit_once_and_names_its_own_keyword);
     RUN_TEST(test_every_alarm_condition_lands_where_its_documentation_says_it_does);

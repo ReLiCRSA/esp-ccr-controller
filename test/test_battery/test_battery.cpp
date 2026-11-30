@@ -1,6 +1,8 @@
 #include <unity.h>
 
 #include <cmath>
+#include <cstdio>
+#include <string>
 
 #include "sensors/battery.h"
 #include "sensors/rail.h"
@@ -278,6 +280,137 @@ void test_rail_band_follows_the_rated_voltage() {
     TEST_ASSERT_TRUE(outHi.implausible());
 }
 
+// A substring pin on a call site is only worth what its name says: a call behind
+// a `//` still contains the substring, so "the range is chosen" would survive being
+// commented out. This walks back from the call over spaces and refuses a site that
+// starts with a line comment. (Mutation-checked: deleting the call AND commenting it
+// out both redden this test.)
+static bool activeCall(const std::string& src, const std::string& call) {
+    size_t at = 0;
+    while ((at = src.find(call, at)) != std::string::npos) {
+        size_t i = at;
+        while (i > 0 && (src[i - 1] == ' ' || src[i - 1] == '\t')) --i;
+        const bool commented = (i >= 2 && src[i - 2] == '/' && src[i - 1] == '/');
+        const bool block = (i >= 2 && src[i - 2] == '*' && src[i - 1] == '/');
+        if (!commented && !block) return true;
+        at += call.size();
+    }
+    return false;
+}
+
+// The ADC range behind the pack reading, pinned by source (docs/REVIEW.md 1 P1,
+// metered 2026-11-30). Three metered points 761 mV apart at the pin fit gain
+// +1.2 % and offset +24.1 mV, worst residual 1.5 mV: the sense path is about
+// +0.27 V high at EVERY voltage, while the divider's own resistors meter at 11.01
+// against the 11.0 this class multiplies by. A constant that size, that flat, is a
+// property of the ESP32's ADC range — and the range had never been chosen: the pin
+// ran on the Arduino core's default 11 dB, whose trustworthy region starts well
+// above the 309 mV the 3.40 V floor puts on the pin. main.cpp is not compiled by
+// any host suite, so without this read, deleting the call back to "whatever the
+// core defaults to" changes no test result while putting the whole P1 finding back
+// to sleep.
+void test_the_adc_range_is_chosen_not_inherited(void) {
+    FILE* f = std::fopen("src/main.cpp", "rb");
+    TEST_ASSERT_MESSAGE(f != nullptr, "cannot read src/main.cpp - run from the "
+                                      "project root");
+    std::string src;
+    if (f) {
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) src.append(buf, n);
+        std::fclose(f);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(
+        activeCall(src, "analogSetPinAttenuation(PIN_VBAT_SENSE, VBAT_ADC_ATTEN_DB)"),
+        "the pack pin's ADC range is back to the core's default: the metered "
+        "+24 mV offset belongs to that range, so the range has to be a decision");
+    // 6 dB ships, measured: four metered points at each range, 11 dB = +27.0 mV at
+    // the pin, 6 dB = +18.6 mV. Pinning the value is what makes moving it back an
+    // act with a record, and `env:esp32_adatten` is where the old range lives.
+    TEST_ASSERT_TRUE_MESSAGE(
+        src.find("#define VBAT_ADC_ATTEN_DB ADC_6db") != std::string::npos,
+        "the default range moved without this suite learning why");
+
+    f = std::fopen("platformio.ini", "rb");
+    TEST_ASSERT_MESSAGE(f != nullptr, "cannot read platformio.ini - run from the "
+                                      "project root");
+    std::string ini;
+    if (f) {
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) ini.append(buf, n);
+        std::fclose(f);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(ini.find("-DVBAT_ADC_ATTEN_DB=") != std::string::npos,
+        "the range question is no longer answerable from a build env, so it could "
+        "only be answered by editing shipping source");
+}
+
+// The floor is two terms since 2026-11-30, and this is the leg that keeps both of
+// them load-bearing (docs/REVIEW.md §1 P1, metered that day). `vbat=` on this board
+// reads HIGH by about a quarter of a volt at every voltage the pack occupies — four
+// multimeter points at the ADC pin, fit offset +18.6 mV with 1.8 mV of residual —
+// so the DECISION carries the correction while the READING stays wrong on purpose.
+// If someone "fixes" this by moving the optimism term into a comment, or by
+// restating VBAT_CELL_MIN_V as a single number, the gate silently moves back down
+// to a voltage this board reports while the pack is already below the chemistry's
+// floor. That is the original P1 fault, rewritten as a tidy constant.
+// Re-rounding is up (0.24 measured, 0.25 absorbed), so the remainder fails
+// closed. Note what this suite does NOT guard: the SIZE of the optimism term.
+// Shrink it to 0.02 V and every assertion above still passes, because the suite
+// pins the STRUCTURE of the decision — the magnitude is graded by the bench
+// (`tools/hw_accept.py --vbat-fit` re-reads these same two terms off this header
+// and refuses a floor it cannot account for). Writing that here rather than
+// pretending otherwise is the difference between a pin and a decoration.
+void test_the_floor_carries_the_metered_sense_optimism(void) {
+    // Derived, not restated: the floor is the chemistry's floor plus the metered
+    // optimism of the sense path, and the terms are named separately precisely so
+    // this assertion can tell them apart.
+    TEST_ASSERT_FLOAT_WITHIN(0.001f,
+                             VBAT_CELL_TRUE_MIN_V + VBAT_SENSE_OPTIMISM_V,
+                             VBAT_CELL_MIN_V);
+    TEST_ASSERT_TRUE_MESSAGE(VBAT_SENSE_OPTIMISM_V > 0.0f,
+                             "the optimism term went to zero: either the sense path "
+                             "was re-metered and found honest (then say so here) or "
+                             "the correction was quietly dropped");
+
+    // The decision this encodes, in one pair of readings: a pack that READS at the
+    // chemistry's own floor is truly that much below it, and must be refused.
+    Battery readsAtTrueFloor;
+    for (int i = 0; i < 40; ++i) burst(readsAtTrueFloor, pinMv(VBAT_CELL_TRUE_MIN_V));
+    TEST_ASSERT_TRUE_MESSAGE(
+        readsAtTrueFloor.low(),
+        "a reading at the true floor is a pack already below it: the metered "
+        "optimism has to be in the threshold, not in a comment");
+
+    // And the boundary sits exactly where the two terms put it — not a volt lower,
+    // not a volt higher. Fail-closed on the remainder is the chosen direction, so
+    // the side just under the floor must refuse.
+    Battery justUnder;
+    for (int i = 0; i < 40; ++i) burst(justUnder, pinMv(VBAT_MIN_V - 0.03f));
+    TEST_ASSERT_TRUE(justUnder.low());
+    Battery justOver;
+    for (int i = 0; i < 40; ++i) burst(justOver, pinMv(VBAT_MIN_V + 0.03f));
+    TEST_ASSERT_FALSE(justOver.low());
+
+    // The ceiling deliberately does NOT carry the optimism: it fires at a reading
+    // of 4.60 V, i.e. a true 4.35 V, which is still above what a 1S cell reaches.
+    // Refusing slightly early on a voltage the chemistry cannot produce costs
+    // nothing, and moving the ceiling down with the floor would shrink the band
+    // until a full cell started tripping the fault detector.
+    TEST_ASSERT_TRUE_MESSAGE(
+        VBAT_CELL_IMPLAUSIBLE_V - VBAT_CELL_MIN_V >= 0.70f,
+        "the band between floor and ceiling got too narrow to hold a real charge: "
+        "the ceiling is a fault detector, not a charge limit");
+    Battery fullCell;
+    for (int i = 0; i < 40; ++i)
+        burst(fullCell, pinMv(VBAT_CELL_IMPLAUSIBLE_V - VBAT_SENSE_OPTIMISM_V - 0.02f));
+    TEST_ASSERT_FALSE_MESSAGE(fullCell.implausible(),
+                              "a full cell plus the metered optimism must still be a "
+                              "reading this board calls normal");
+    TEST_ASSERT_FALSE(fullCell.low());
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_divider_scaling_and_gate);
@@ -291,5 +424,7 @@ int main() {
     RUN_TEST(test_rail_high_needs_no_run_counter);
     RUN_TEST(test_rail_never_sensed_is_untrustworthy_but_not_low);
     RUN_TEST(test_rail_band_follows_the_rated_voltage);
+    RUN_TEST(test_the_adc_range_is_chosen_not_inherited);
+    RUN_TEST(test_the_floor_carries_the_metered_sense_optimism);
     return UNITY_END();
 }

@@ -66,7 +66,11 @@
 //   about whether the 12 V the solenoid needs is actually there. That gap is
 //   docs/REVIEW.md 1 P9, not a constant to tune.
 #define VBAT_DIVIDER_RATIO          11.0f   // (100k+10k)/10k
-#define VBAT_CAL                    1.00f   // trim after bench multimeter check
+// NOTE: the bench multimeter check this line promised was done on 2026-11-30 and
+// the answer is DO NOT TRIM. The resistors meter 11.01 against the 11.0 assumed;
+// the error is a constant at the ADC pin, which a ratio cannot cancel. See the
+// chemistry block below (VBAT_SENSE_OPTIMISM_V) for where the correction lives.
+#define VBAT_CAL                    1.00f
 
 // --- chemistry ------------------------------------------------------------------
 // The per-cell floor the pack must clear to start a dive. Chosen for the pack,
@@ -74,8 +78,32 @@
 // small 1S cell still has margin left, and the whole point of the gate is that
 // a dive must not begin on a pack whose next pulse can brown the board out.
 // The diver's own warning margin is the alarm, which reads the same number.
+//
+// THE FLOOR IS TWO TERMS NOW, AND BOTH ARE NAMED. `vbat=` on this board reads HIGH
+// by a metered amount, so the decision has to carry the correction:
+//
+//   2026-11-30, this bench, four points metered at the ADC pin with a multimeter
+//   (221 / 353 / 423 / 1114 mV, `tools/hw_accept.py --vbat-meter`, points kept in
+//   logs/p1_points_6db-adatten.jsonl): the conversion fits gain +1.4 mV and offset
+//   +18.6 mV at the pin with 1.8 mV of residual, so `vbat=` is
+//   (18.6 + 1.4 + 1.8) mV x 11 = 0.24 V optimistic AT EVERY VOLTAGE the pack
+//   occupies. The divider is not the fault - its resistors meter 100.1 k / 10.0 k
+//   = 11.01 against the 11.0 this file assumes - and two candidate fixes were
+//   measured and rejected: a `VBAT_CAL` trim (a ratio cannot cancel a constant, and
+//   `--vbat-fit` reddens it and says so), and the ADC range, which helped without
+//   fixing it (11 dB measured +27.0 mV, 6 dB +18.6 mV). So the correction lives in
+//   the THRESHOLD and the READING stays wrong on purpose: `vbat=` is still about a
+//   quarter of a volt high, and anything that displays it has to say so
+//   (docs/HANDSET_PROTOCOL.md 6, handset/README.md). Making the number look right
+//   instead would put this fault back to sleep.
+//
+// The rounding is UP (0.24 measured, 0.25 absorbed): what is left over fails
+// closed - a pack slightly worse than the absorbed error is refused when it
+// technically need not be, which is the safe direction, not the other way round.
 #define VBAT_CELLS                          1
-#define VBAT_CELL_MIN_V                     3.40f
+#define VBAT_CELL_TRUE_MIN_V                3.40f   // what the pack must actually be
+#define VBAT_SENSE_OPTIMISM_V               0.25f   // how much too high vbat= reads
+#define VBAT_CELL_MIN_V                     (VBAT_CELL_TRUE_MIN_V + VBAT_SENSE_OPTIMISM_V)
 #define VBAT_MIN_V                          (VBAT_CELLS * VBAT_CELL_MIN_V)
 
 // Fail closed on the reading itself, not just on it being low. The divider is
@@ -84,6 +112,11 @@
 // this bench from a pinned sense pin, and a pre-dive gate that only asks "is it
 // above the floor?" passes that. Any reading above this is a broken sense node,
 // and a broken sense node is a refusal, never a pass.
+//
+// With the optimism above this fires at a TRUE 4.60 - 0.25 = 4.35 V, still above
+// the 4.2 V a full 1S cell reaches: the upper gate refuses slightly early, never
+// late. Deliberately left uncorrected, because refusing early on a voltage the
+// chemistry cannot produce costs nothing.
 #define VBAT_CELL_IMPLAUSIBLE_V             4.60f
 #define VBAT_IMPLAUSIBLE_V                  (VBAT_CELLS * VBAT_CELL_IMPLAUSIBLE_V)
 

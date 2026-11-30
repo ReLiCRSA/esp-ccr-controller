@@ -976,7 +976,7 @@ safety (replies `OK SAFETY`).
 | ASC_RATE | F | 6.0 | 3–18 | safety |
 | ASC_RATE_SLOW | F | 1.0 | 0.5–3.0 | safety |
 | WATER_DENSITY | F | 1.025 | 0.990–1.100 | dive-lock |
-| VBAT_MIN | F | 3.40 | 2.80–4.50 | safety |
+| VBAT_MIN | F | 3.65 | 2.80–4.50 | safety |
 | AP_SSID | S | `ESP-CCR` | len 1–16 | dive-lock |
 | AP_PASS | S | `diveonly` | len 8–31 | dive-lock |
 | WIFI_IDLE_MIN | U | 10 | 0–240 (**0 = never off**) | — |
@@ -998,6 +998,24 @@ above which the *reading* is the fault (4.60 V per cell) is deliberately **not**
 a key: a writable ceiling is a knob whose only effect is to re-arm the hole it
 closes. `test_settings`' settings-table join is what keeps this paragraph and
 the registry from drifting apart again.
+
+**The default is 3.65, not 3.40, and the difference is a measurement, not a
+stricter taste.** `vbat=` on this board reads HIGH: four points metered at the
+ADC pin with a multimeter on 2026-11-30 (221 / 353 / 423 / 1114 mV) fit an
+offset of +18.6 mV at the pin with 1.8 mV of residual — about **0.25 V at the
+pack, at every voltage the pack occupies**. The divider is not at fault (its
+resistors meter 11.01 against the 11.0 assumed), a `VBAT_CAL` ratio cannot
+cancel a constant, and the ADC range only reduced the constant (+27.0 mV at
+11 dB, +18.6 mV at the 6 dB that ships now). So the correction was put in the
+THRESHOLD — `VBAT_CELL_MIN_V = VBAT_CELL_TRUE_MIN_V + VBAT_SENSE_OPTIMISM_V` —
+and **the reading is left wrong on purpose**: a handset showing `vbat=` is
+showing a number roughly a quarter of a volt more cheerful than the pack. A
+client that displays pack volts must say so. What the *gate* does is correct: a
+dive is refused when the pack is truly at 3.40 V, because the board sees 3.65.
+Rounding is up (0.24 measured, 0.25 absorbed), so the remainder fails closed.
+Re-run `tools/hw_accept.py --vbat-meter` / `--vbat-fit` on any bench that
+doubts this number; both terms in that sum are named so a re-meter moves one of
+them and nothing else.
 
 **The four `WIFI_*` keys tune one state machine** (the radio policy behind
 `GET WIFI`, §4). They are plain writable keys: `SET WIFI_IDLE_MIN=1` takes
@@ -1236,6 +1254,17 @@ dive and was rewritten afterwards.
   is planned. Clients written against the 2026-11-24 refusal must re-read: an
   `OK` for these two commands is NEW and means "request accepted", never
   "calibrated" — the verdict rule is unchanged, only the vocabulary grew.
+
+* **`vbat=` in the `T,` row is a sense reading, not the pack.** Metered on 2026-11-30
+  (`docs/REVIEW.md` §1 P1): four points at the ADC pin fit a **constant** of about
+  +0.25 V at the pack — the same at 2.4 V as at 12 V — against a divider whose resistors
+  measure 11.01 for the 11.0 the firmware multiplies by. The correction was put in the
+  **alarm floor** (`VBAT_CELL_MIN_V` = 3.40 V chemistry + 0.25 V metered optimism =
+  **3.65 V**), not in the number, so a client that shows pack volts is showing a figure
+  roughly a quarter of a volt more cheerful than the cell. Say so in the UI. Do **not**
+  subtract it client-side: the firmware's gates already carry it, and a second
+  correction on top refuses a pack that is still good. The verdict a client can act on
+  is `FLAGS` bit 4 / `batlow=`, which follows the meter, not the reading.
 
 ## 9. Building a handset
 

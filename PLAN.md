@@ -5,7 +5,8 @@ depth sensing, ZHL-16C decomputation, handset over UART, web UI over a private A
 and a PC simulator to validate the control/deco logic before hardware trust.
 
 **This file is the product definition — what the machine is and how it behaves.** What
-lives elsewhere: **`docs/REVIEW.md`** is the single source of truth for review findings
+lives elsewhere: **`README.md`** is the quick tour (pinout as fitted today, both
+dividers drawn, build traps); **`docs/REVIEW.md`** is the single source of truth for review findings
 and open items (start at its §1); **`BENCH.md`** is the acceptance and hardware checklist,
 and nothing counts as done until a bench leg watched it happen; **`docs/HANDSET_PROTOCOL.md`**
 is the wire contract a handset is built against; **`design/handset-screen/DESIGN.md`**
@@ -21,7 +22,7 @@ and those documents have to follow it.
 | ADC | ADS1115, PGA=16, continuous 16 SPS, cells on A0/A1/A2 single-ended; **bench today: 2 cells on A0/A1, A2 free** |
 | Air reference | 11 mV @ 21% O₂ nominal; per-cell calibration factors in NVS |
 | Depth sensor | **boot auto-detect, identity-gated, MS5837-30bar preferred**; **LPS28DFW (Adafruit #6067)** bench + interim wet-test fallback (removed parts are recorded in the 2026-11-23 entry below, not carried in this row) |
-| ADS1115 DRDY | Not wired on bench → timed non-blocking reads + bus recovery; driver supports DRDY later (`PIN_DRDY=-1` disables) |
+| ADS1115 DRDY | Not wired on bench → timed non-blocking reads + bus recovery; driver supports DRDY later (`PIN_ADS_DRDY=-1` disables). Not a spare-pin candidate on this board: the old idea of putting it on 18 sits on top of bus 1 SCL |
 | Cell calibration | **2-point**: air (mandatory, always applied) + high-O₂ plateau at configurable `CAL_O2_FI` (default 0.99); scripted `CAL O2` via solenoid enrichment of a sealed chamber |
 | Mid-dive cell proof | At ~10 m push setpoint to 1.10; vote group must prove >1.0, else clamp all setpoints to ≤0.90 + alarm (diver-overridable, always logged) |
 | Alarms | Low 0.18, high 1.40, injection wall 1.45, hard cutoff 1.60, CNS alarm 80% — all configurable (alarm **below** the wall: §16) |
@@ -37,65 +38,92 @@ and those documents have to follow it.
 
 ```
 espRebController/
-├── platformio.ini            # env:esp32 + env:native (unit tests) + env:sim
+├── platformio.ini            # env:esp32 (ships) + bench A/B envs (stalltest, twdtmeasure,
+│                             #   twdtmask, adatten - what each measures is its own comment)
+│                             #   + env:native / env:native_o2 (the host suite at -O0 and -O2).
+│                             #   There is no env:sim: the simulator builds inside the native
+│                             #   suite as test_sim. Handset/bridge envs live in handset/.
+├── README.md                 # the quick tour: pinout as fitted, both dividers drawn, build traps
 ├── include/config/
-│   ├── pins.h                # every GPIO in one header
-│   └── defaults.h            # all startup defaults
+│   ├── pins.h                # every GPIO in one header - the ONLY place they are defined
+│   └── defaults.h            # every judged number, with its measurement written next to it
 ├── src/
 │   ├── main.cpp              # task bootstrap, SAFE-mode boot, reset-reason log
 │   ├── sensors/
-│   │   ├── ads1115_bus.cpp   # custom hang-proof ADS1115 driver (no stock lib)
+│   │   ├── ads1115_bus.*     # custom hang-proof ADS1115 driver (no stock lib)
 │   │   ├── depth_manager.*   # boot arbitration by identity: MS5837 preferred, LPS28 fallback
 │   │   ├── ms5837.*          # dive-rated 30 bar sensor
 │   │   ├── lps28.*           # bench + wet-interim fallback (LPS28DFW)
 │   │   ├── pressure_bus.h    # the Wire1 pair both depth chips share
 │   │   ├── wire_transport.h  # bounded bus reads; the only place requestFrom is called
 │   │   ├── i2c_recovery.h    # a latched slave, not a hung one, is what this recovers from
+│   │   ├── i2c_fault.h       # every bus fault names bus/op/addr, so the bench can attribute it
 │   │   ├── depth_announce.*  # the boot line naming which chip won, and its bench leg
 │   │   ├── dividersense.*    # shared divider DSP: median-of-8 → ratio → EMA
 │   │   ├── battery.h         # pack input; chemistry band (Battery : DividerSense)
 │   │   └── rail.h            # coil rail input; two-sided band, LOW debounced by sweeps
 │   ├── control/
+│   │   ├── loop.*            # the control chain both firmware and simulator instantiate
+│   │   ├── configbox.*       # the lock-free config handoff (seqlock; docs/REVIEW.md §1 P8)
 │   │   ├── voting.cpp        # median-of-N, disagreement, health scores
 │   │   ├── setpoints.cpp     # SP table, crossovers, clamp machinery
 │   │   ├── injector.cpp      # pulse control, stuck-open detection
 │   │   ├── calibration.cpp   # 2-point cal, CAL O2 sequencer, TEST CELLS
 │   │   ├── cellproof.cpp     # mid-dive high-ppO2 validation
-│   │   └── predive.cpp       # check sequencer + AUTO lockout
+│   │   ├── cellhist.cpp      # the cell history ring behind HIST,/GET HIST
+│   │   ├── predive.cpp       # check sequencer + AUTO lockout
+│   │   └── alarms.cpp        # latching alarm words
 │   ├── deco/zhl16c.cpp       # 16 compartments, GF, NDL, schedule, CNS clock
 │   ├── comms/
 │   │   ├── settings.cpp      # ONE key/value registry → NVS (handset+web shared)
-│   │   ├── uart_proto.cpp    # handset protocol
+│   │   ├── settings_apply.*  # the one settings→config-publish path (the other configPublish is boot)
+│   │   ├── uart_proto.cpp    # handset protocol parser
+│   │   ├── cmd_router.cpp    # the command router shared by console and handset
+│   │   ├── uart_link.* / uart2_task.* # the handset UART and its task
+│   │   ├── session.*         # handset session state (ACK authority, heartbeat)
+│   │   ├── telemetry_bridge.* # §1 P12/P13 telemetry: heap, stacks, the memory story per beat
+│   │   ├── heapwatch.*       # free-heap / biggest-block sampling
+│   │   ├── wallclock.*       # RTC-carried wall clock (and what a power-down really clears)
+│   │   ├── export_lock.h     # dive-vs-export arbitration
+│   │   ├── nvs_store.cpp     # registry persistence; refuses out-of-band stored values
 │   │   └── web_server.cpp    # ESPAsyncWebServer + WebSocket; the page text is web_page.h
-│   ├── log/divelog.cpp       # dive records, events, CSV export
-│   └── hud.cpp               # 3-LED pattern engine
-├── sim/                      # PC build of the real logic + world model
-└── test/                     # native unit tests (voting, deco, setpoints, proto)
+│   ├── log/                  # dive records, events, CSV export, continuity, surface store
+│   ├── sim/                  # the PC rig: world.* (gas physics) + rig.* (bolt to ctrl::Loop)
+│   └── util/                 # numfmt, pinfuse, stackwatch, warmup, wdtfeed, depthscale
+├── test/                     # 37 native suites (test/test_<area>/), graded by exit code,
+│                             #   run at both native and native_o2
+├── tools/                    # bench instruments (hw_accept, soak_logger, pulse_witness,
+│                             #   web_probe/web_storm, fence_probe, float_audit, sync_webdata, ...)
+├── handset/                  # handset firmware (classic / S3 / C6) + bench bridge + link lib
+├── data/index.html           # generated reference copy of web_page.h (tools/sync_webdata.py)
+└── docs/ · PLAN.md · BENCH.md  # findings ledger, wire contract, product definition, bench evidence
 ```
 
-**RTOS layout**
+**RTOS layout** (what `setup()` actually creates, in creation order)
 
-| Task | Core | Job |
-|---|---|---|
-| `SensorTask` | 0, high prio | ADS1115 + depth + battery @ ~15 Hz; never blocks |
-| `ControlTask` | 1 | voting → setpoints → injector; cellproof/predive state machines |
-| `UARTTask` | — | handset line protocol, telemetry at 2 Hz |
-| `WebTask` | — | alive only when WiFi enabled (off during dive) |
-| `LogTask` | — | LittleFS writes off the critical path |
+| Task | Core / prio | Stack | Job |
+|---|---|---|---|
+| `supervisor` | 0 / 25 | 3072 | the watchdog's other half: watches the chain's heartbeat and reboots a stalled controller into SAFE (`stk=` in HB is its evidence; docs/REVIEW.md §1 M-2/P3) |
+| `sensor` | 0 / 24 | 4096 | ADS1115 + depth + battery + rail sweeps; never blocks; bounded bus reads only (`wire_transport.h`) |
+| `control` | 1 / 22 | 4096 | `ctrl::Loop`: voting → setpoints → injector; cellproof/predive/calibration state machines. Created **last**, and **not at all in SAFE mode** — so GPIO27 stays pulled down |
+| `uart2` | 1 / 12 | 6144 | the handset line protocol + 2 Hz telemetry (`comms/uart2_task.cpp`; `u2stk=` in HB — its 2026-11-23 stack overflow is why that field exists) |
+| `hud` | 1 / 10 | 4096 | 3-LED pattern engine |
+| (loopTask) | 1 | — | Arduino `loop()`: the WiFi/web session housekeeping and the radio policy tick. No dedicated `WebTask`/`LogTask`: the web stack runs off loopTask, dive/surface rows are written by the command path that owns them, and LittleFS is kept off `control`'s cycle by the export lock, not by a task boundary |
 
 ### Pin defaults (`pins.h`, all changeable in one header)
 
 | Function | GPIO | Notes |
 |---|---|---|
-| I2C bus 0 SDA / SCL | 21 / 22 | ADS1115 only (the cell chain), 100 kHz, 4.7 kΩ pull-ups |
-| I2C bus 1 SDA / SCL | 19 / 18 | depth sensors only (LPS28/MS5837), `Wire1`, 100 kHz, own pull-ups |
-| Solenoid drive | 27 | MOSFET gate; **INPUT_PULLDOWN until ControlTask alive**; monitor LED on same net |
-| HB / ERR / DECO LEDs | 2 / 4 / 5 | active-high |
-| Handset UART TX / RX | 17 / 16 | UART2, 115200 |
-| Battery sense | 35 | **ADC1 only** (ADC2 collides with WiFi); divider 100k/10k, `VBAT_CAL` trims. Top leg on the **pack** rail, so `vbat` is the cell and says nothing about the 12 V the solenoid runs on — that second number is the row below |
-| Coil rail sense | 39 | the ~12 V boost rail the valve coil actually runs on (§1 "Power architecture"). ADC1, input-only, same 100k/10k ratio as the pack so the two numbers share one metering procedure. **`VRAIL_SENSE=0` today: the divider is not fitted**, and the firmware then says so out loud at boot and in HB (`vrail=0.00 railstate=3`) instead of leaving the silence to be read as a pass. BENCH.md C3-c is the fitting-and-metering leg |
+| Console (UART0) | 1 / 3 | USB-serial: boot banners, `HB` beats. **Not** the handset protocol — the TX/RX silkscreen tempts people to type protocol at the wrong port |
+| I2C bus 0 SDA / SCL | 21 / 22 | ADS1115 only (the cell chain), 100 kHz, 4.7 kΩ pull-ups. Never raise the clock: a faster bus eats noise as ppO₂ errors |
+| I2C bus 1 SDA / SCL | 19 / 18 | depth sensors only (LPS28/MS5837), `Wire1`, 100 kHz, **own** pull-ups — the 21/22 pair does not serve this bus. The split is the point: a wet depth harness can never wedge the bus feeding ppO₂ |
+| Solenoid drive | 27 | MOSFET gate; circuit **must be gate-low = valve closed**; `INPUT_PULLDOWN` until ControlTask alive; monitor LED on same net |
+| HB / ERR / DECO LEDs | 2 / 4 / 5 | active-high, 330 Ω series |
+| Handset UART TX / RX | 17 → 16 | UART2, 115200. Free on WROOM and classic WROVER; a PSRAM-mapped module steals them (§16) |
+| Battery sense | 35 | **ADC1 only** (ADC2 collides with WiFi); divider 100k/10k, ratio 11.0 assumed / **11.01 metered**. `VBAT_CAL` is a **DO-NOT-TRIM** no-op (1.00): the conversion error is a constant at the pin and a ratio cannot cancel a constant — the correction lives in the floor (`VBAT_CELL_MIN_V` = 3.40 true + 0.25 metered optimism = 3.65/cell). Attenuation ships `ADC_6db`, chosen by measurement, printed by the boot banner. Top leg on the **pack** rail, so `vbat` says nothing about the 12 V the solenoid runs on — that second number is the row below |
+| Coil rail sense | 39 | the ~12 V boost rail the valve coil actually runs on (§1 "Power architecture"). ADC1, input-only, same 100k/10k ratio as the pack so the two numbers share one metering procedure. **`VRAIL_SENSE=0` today: the divider is not fitted**, and the firmware then says so out loud at boot and in HB (`vrail=0.00 railstate=3`) instead of leaving the silence to be read as a pass. BENCH.md C3-c is the fitting-and-metering leg; when fitted, this pin wants its **own** attenuation — a range chosen for a 3.7 V pack is not automatically right at 12 V |
 | Battery midpoint sense | 36 | series packs only, and compiled only when `VBAT_CELLS >= 2`: the pack voltage alone cannot see one dead cell (6.80 V = 4.00 + 2.80). ADC1, input-only, no internal pull; unwired is a **refusal**, not a pass |
-| ADS1115 DRDY (optional) | 18 | supported by driver; `-1` disables (bench today) |
+| ADS1115 DRDY | **not wired** | `PIN_ADS_DRDY = -1` (the old row here said GPIO 18 — that is **bus 1 SCL** now; wiring DRDY there would put the cell chain's handshake on the depth bus and is exactly the mistake this row used to invite). The driver supports DRDY if a future board dedicates a real spare pin |
 
 ### Power architecture (what feeds what — docs/REVIEW.md 1 P9)
 
@@ -123,6 +151,32 @@ publishing an unmetered number on the wire is exactly how `vbat` became P1.
 Until the divider is fitted, `VRAIL_SENSE=0`: nothing judges the rail, and boot,
 the `[RAIL]` console line and HB `vrail=0.00 railstate=3` all say so, because a
 silent absence is what got read as a pass before.
+
+Both dividers, drawn once here so nobody has to reverse-engineer them from
+`defaults.h` (README.md mirrors this):
+
+```
+ fitted — the pack (measured 2026-11-30):
+ PACK(+) ────[ 100 kΩ ]────●──── GPIO35 (ADC1) ────[ 10 kΩ ]──── GND
+                           │
+                    pin ≈ pack / 11.0        resistors meter 11.01 (100.1 k / 10.0 k)
+
+ planned — the coil rail (not fitted; VRAIL_SENSE=0 until it is, and metered):
+ BOOST(+) ───[ 100 kΩ ]────●──── GPIO39 (ADC1) ────[ 10 kΩ ]──── GND
+                            │
+                     pin ≈ rail / 11.0       (12.00 V → ~1.09 V on the pin)
+```
+
+The pack divider's metered behaviour, in one place: `vbat=` reads **~0.25 V
+optimistic at every pack voltage** (fit: offset +18.4 mV and gain +1.2 % at the
+pin, ×11), the error is a *constant* at the pin so `VBAT_CAL` is a do-not-trim
+no-op and the correction lives in the threshold (`3.40 + 0.25 = 3.65`/cell,
+rounded up so the residue fails closed); the ADC range is compiled at `ADC_6db`
+because a 1S pack only puts 240–420 mV on the pin, and 6 dB's linear end (~1.45 V)
+still sits far below what a fell-open divider produces — so the fault reads out of
+band and is refused rather than clipping into a pass. `hw_accept.py --vbat-fit` —
+the tool that joins the metered points and decides gain vs offset — reddens anyone
+who tries to absorb that constant into a ratio.
 
 ## 2. Safety skeleton (cross-cutting)
 
@@ -289,7 +343,10 @@ IDLE → WARMUP (120 s, cells)
 
 No AUTO before PASS. `CHECK` re-runs the sequence; the web checklist page mirrors
 every step with pass/fail; every step logged. `CAL AIR` stores cell scale
-factors; `CAL DEPTH` surface-tares depth.
+factors. There is no depth tare: `CAL DEPTH` was deleted from the grammar on
+2026-11-30 (P6 — its plumbing was a request bit nothing read), and the depth
+chain is proven by the pre-dive DEPTH step plus the sensor-identity check, not
+tared by hand.
 
 ## 8. Handset UART protocol (UART2 @ 115200, ASCII lines)
 
@@ -306,9 +363,15 @@ OK / ERR <why>   command replies
 
 **Uplink commands**:
 `GET *|<key>` · `SET <key>=<val>` · `CHECK` · `AUTO` · `MANUAL` · `ACK` ·
-`CAL AIR` · `CAL O2` / `CAL O2 CONFIRM` · `CAL DEPTH` · `TEST CELLS` ·
+`CAL AIR` · `CAL O2` / `CAL O2 CONFIRM` · `TEST CELLS` ·
 `CELLPROOF OVERRIDE` · `DECO` (one-shot `D,` line) ·
 `DIVE START|END` · `LOG LIST` · `LOG EXPORT <n>` · `WIFI ON|OFF`.
+
+(`CAL DEPTH` is not in the grammar: deleted 2026-11-30 with §1 P6, and it parses
+to `ERR unknown CAL target` — see `docs/HANDSET_PROTOCOL.md` §3/§8 for the
+deletion record. The command list here and that file's are the same contract; the
+`test_settings` registry join is what reddens a published row drifting from the
+build.)
 
 Display keys (resolved **after** the registry, so a real key like `D1` or
 `CAL_O2_FI` can never be shadowed): `GET T` · `GET D` · `GET CELLS` ·
@@ -452,13 +515,14 @@ and the web Settings page.
 |---|---|
 | Alarms | `ALLO_LOW` 0.18 · `ALLO_HIGH` 1.40 · `ALLO_CUTOFF` 1.60 · `CNS_ALARM` 80 |
 | Setpoints | `SP1` 0.40 · `SP2` 0.70 · `SP3` 1.00 · `SP4` 1.30 · `D1` 30 · `D2` 50 · `SP_HYST` 0.5 |
-| Injection | `INJ_PULSE_MS` 300 · `INJ_MAX_DUTY` 10 · deadbands |
-| Voting | `CELL_DRIFT_BAR` 0.05 · drift window |
-| Calibration | `CAL_O2_FI` 0.99 · `CAL_O2_TARGET` 0.95 · `CAL_O2_MAX_PPO2` 1.0 · `CAL_SLOPE_BAND` 15 · per-cell cal factors |
-| CellProof | `CELLPROOF_EN` on · `CELLPROOF_DEPTH` 10 · `CELLPROOF_SP` 1.10 · `CELLPROOF_MIN` 1.00 · `CELLPROOF_TIMEOUT` 60 · `CELLPROOF_OK_MAXSP` 0.90 |
+| Injection | `INJ_PULSE_MS` 300 · `INJ_MAX_DUTY` 10 |
+| Voting | `CELL_DRIFT_BAR` 0.05 |
+| Calibration | `CAL_O2_FI` 0.99 · `CAL_O2_TARGET` 0.95 · `CAL_O2_MAX_PPO2` 1.0 · `CAL_SLOPE_BAND` 15 (per-cell cal factors live in their own NVS blob, not as registry keys) |
+| CellProof | `CELLPROOF_EN` on · `CELLPROOF_DEPTH` 10 · `CELLPROOF_SP` 1.10 · `CELLPROOF_MIN` 1.00 · `CELLPROOF_TMO` 60 · `CELLPROOF_MAXSP` 0.90 |
 | Deco | `GF_LOW` 30 · `GF_HIGH` 85 · `ASC_RATE` 6 · `ASC_RATE_SLOW` 1 · `WATER_DENSITY` 1.025 |
-| Battery | `VBAT_MIN` (one knob; band is per-cell × `VBAT_CELLS`, 2.80…4.50 V — tightening it is also what clears a stale 10.5 V from NVS) · `VBAT_CAL`. The floor, the plausibility ceiling and the cell-spread limit are **derived from `VBAT_CELLS`** in `defaults.h`, not keys: a writable ceiling would only re-arm the hole it closes |
-| System | WiFi AP SSID/pass · telemetry rate (depth source is boot auto-detect, not a setting) |
+| Battery | `VBAT_MIN` (one knob; band is per-cell × `VBAT_CELLS`, 2.80…4.50 V — tightening it is also what clears a stale 10.5 V from NVS. The default is the two-term floor 3.65 = 3.40 true + 0.25 metered sense optimism; `VBAT_CAL` was never a key and is a compile-time do-not-trim constant (measured away — §1 "Power architecture"). The coil rail's band is **not** a writable key while `VRAIL_SENSE=0`; it comes from the coil's rated number in `defaults.h`, and publishing an unmetered rail number on the wire is deferred until the divider is metered (§1 "Power architecture") |
+| Radio | `WIFI_IDLE_MIN` 10 · `WIFI_OFF_DEPTH` 2.0 · `WIFI_ON_DEPTH` 1.0 · `WIFI_ON_HOLD_S` 60 (the policy: intent AND not held by dive/depth/idle — §16) |
+| System | `AP_SSID` · `AP_PASS` (telemetry rate is compile-time; depth source is boot auto-detect, not a setting). The floor, the plausibility ceiling and the cell-spread limit are **derived from `VBAT_CELLS`** in `defaults.h`, not keys: a writable ceiling would only re-arm the hole it closes |
 
 ## 12. HUD (3 LEDs)
 
@@ -509,13 +573,15 @@ MS5837-30bar specifics:
   fixups) — without it readings drift below ~10 °C, exactly diver territory.
 - Resolution ~0.5 mbar ≈ 5 mm at depth — ample for setpoint crossovers and
   deco ceilings.
-- Depth = f(pressure, `WATER_DENSITY` default 1.025) with `CAL DEPTH` surface
-  tare stored in NVS.
+- Depth = f(pressure, `WATER_DENSITY` default 1.025). There is **no surface tare
+  and none planned**: `CAL DEPTH` was deleted from the grammar 2026-11-30 (§1 P6 —
+  the request bit it set had no reader), and the depth chain's health is proven by
+  the pre-dive DEPTH step + the sensor-identity check, not trimmed by hand.
 - Wet-prototype practice: MS5837 must be potted (epoxy) with a vented capillary
   for pressure; the die is not directly submersible. Bench-validate the real
   driver against the LPS28 side-by-side before potting.
 
-## 14. Simulator (`sim/`, native PlatformIO target)
+## 14. Simulator (`src/sim/`, built inside the native suite — there is no `env:sim`)
 
 PC build of the **real** firmware logic — voting, setpoints, injector,
 calibration, cellproof, ZHL-16C, logging, UART protocol — with the hardware
@@ -534,7 +600,9 @@ between the modules (staleness gating the valve, the output fuse, the AUTO
 lockout, a spiked depth sample vs the bands). `test/test_divesoak/` is the M6
 exit criterion: **50 seeded dives** (7 of them pre-dive lockouts) with faults
 injected through the world only, asserting per-tick invariants rather than
-expectations. Suite total: **157 cases across 24 native suites**, plus
+expectations. Suite total, measured 2026-11-30: **1010 test cases across 37 native
+suites** (the 1010 is 505 at `native` + the same 505 at `native_o2` — the pair is
+the optimisation trap, not double counting), plus
 `pio run -e esp32` and `esp32_stalltest` building clean.
 
 The soak is checked for **sensitivity, not just greenness**: removing the
@@ -587,6 +655,13 @@ Still to do here: the `T,`/`D,`/`E,` stdout bridge and the headless web view.
 | **M6** | System sim soak + hardening: 50 scripted dives incl. faults; MS5837 swap/potting checklist; battery redundancy notes | **Sim half done:** 50-dive seeded soak green (`test_divesoak`), mutation-checked for sensitivity; it paid for itself with the CellProof 2-vs-1 starvation chain (§16). Bench half pending the port: MS5837 swap + potting checklist, mechanical inhibit bench test. Residual hardening candidate: a scheduled proof (`maxAttempts`/cooldown currently bound the cost) and the diver's own bailout as the physical backstop |
 
 ### Current work order (between milestones)
+
+> **This table is a dated record, not the open list.** Its check counts, ports and
+> "still open" clauses are what was true the day each row was last written. The
+> open list is **`docs/REVIEW.md` §1** and the unchecked legs of **`BENCH.md`** —
+> read those before scheduling anything. This table is kept because it records
+> *how* each gate got its teeth (which mutation reddened which check), which no
+> other document does.
 
 The 24 h soak ended on 2026-11-23 (owner decision after 12.49 clean hours, so the
 M1 row is closed) and the port has been free since: everything below is flashed

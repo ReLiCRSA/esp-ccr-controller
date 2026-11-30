@@ -2658,9 +2658,10 @@ now keeps.
       the midpoint divider to `PIN_VBAT_MID_SENSE` (GPIO36, ADC1, input-only) and
       the pre-dive agreement check that reads it. The check refuses when the pin is
       unwired, so a 2S build without the tap cannot dive — fail closed, on purpose.
-- [ ] Battery, the blind half, still never witnessed on metal. The firmware
+- [x] Battery, the blind half — **witnessed on metal today**, except the pre-dive
+      gate, which this rig cannot reach. The firmware
       refuses a reading this chemistry cannot produce, and the host tests cover
-      it, but no run of this image has ever produced the fault: driving the
+      it; today a run of this image produced the fault for real: driving the
       sense pad to 5 V (what produced §1 P1's `vbat=34.71`) should print
       `battery: sense IMPLAUSIBLE: <reading> V cannot be a 1-cell pack of this
       chemistry (floor 3.65 V, ceiling 4.60 V)`, take HB to `batlow=1` with
@@ -2668,27 +2669,73 @@ now keeps.
       BATTERY step refuse — then removing the drive should print the clearing
       sentence, which is a different sentence on purpose (the old single printf
       said "cannot be a 1-cell pack" on the clearing edge too).
-      **Half of this was witnessed on 2026-11-30**, on the shipping image with the
-      floor carrying the metered optimism: the node sat on a 5 V rail, the ADC pad
-      read 1114 mV, and the boot printed `battery: sense IMPLAUSIBLE: 12.52 V cannot
-      be a 1-cell pack of this chemistry (floor 3.65 V, ceiling 4.60 V)` while HB went
-      to `vbat=12.52 batlow=1 al=0x0010`
+      **Witnessed on 2026-11-30**, on the shipping image with the floor carrying the
+      metered optimism, in two stages. First the fault at rest: the node sat on a 5 V
+      rail, the ADC pad read 1114 mV, and the boot printed
+      `battery: sense IMPLAUSIBLE: 12.52 V cannot be a 1-cell pack of this chemistry
+      (floor 3.65 V, ceiling 4.60 V)` while HB went to `vbat=12.52 batlow=1 al=0x0010`
       (`logs/p1_meter_20261130_console.log`) — so the note above quoting a
       `floor 3.40 V` sentence is stale, and the number the firmware prints is now the
-      two-term floor. Still unwitnessed, and the three clauses do not need the same
-      thing. Two need only an out-of-band episode on the node: the handset's battery
-      marker, and the **clearing** sentence on the edge where the drive comes off —
-      which cannot be faked by a fresh boot, because a boot re-seeds and never has an
-      edge to print. The third, **the pre-dive BATTERY step refusing**, is not
-      witnessable on this rig as configured, and the reason is in the source rather
-      than the wiring: `src/control/predive.h` runs
-      `IDLE -> WARMUP -> AIR -> SOLENOID -> DEPTH -> BATTERY -> PASS` and "any
-      failure aborts the run", and this bench's pre-dive has always died at the
-      SOLENOID step (no pressure rig to show a ppO₂ rise — recorded above). The
-      BATTERY step is never reached, so no amount of clipping at the divider makes it
-      refuse on camera; that clause needs the gas/pressure rig, the same blocker as
-      the solenoid items. Until those are seen, the claim on this path is
-      "host-tested, sentence witnessed", not "bench-tested end to end".
+      two-term floor. Then the edges, inside ONE boot, with the console and the
+      handset's `GET T` line recorded together by
+      `tools/bench_blindhalf_episode.py` (that tool is what this item's verdict means
+      now: it requires the out-of-band HB state, `FLAGS0x10` on the published wire row,
+      both sentences, and NO restart marker or `smp=` rewind between them, and it
+      writes its own verdict into the log file; `--selftest` runs 9 fixtures that each
+      remove one of those requirements, and a 6-mutation battery against the grader is
+      caught 6/6 with the tool restored byte-identical
+      (`logs/p1_blindhalf_20261130_mutation.log`, exit 0)):
+
+      ```
+      tools/bench_blindhalf_episode.py --seconds 300
+        -> logs/p1_blindhalf_20261130_episode2.log  exit 0: witnessed end to end
+      ```
+
+      One boot, smp 16297 -> 18049, no restart. Two full episodes, because the clip
+      moved twice:
+
+      | HB smp | HB `vbat=` | state | the published row a handset reads |
+      |---|---|---|---|
+      | 17157 | 2.60 | `batlow=1 al=0x0010` | (cell off the node, pad floating — the LOW side trips too) |
+      | 17190 | 4.20 | `batlow=0 al=0x0000` | `FLAGS0x00` batt 4.20 |
+      | — | — | `battery: sense IMPLAUSIBLE: 4.62 V ... (floor 3.65 V, ceiling 4.60 V)` | |
+      | 17223 | 4.73 | `batlow=1 al=0x0010` | `FLAGS0x10` batt 4.62 -> 4.96 |
+      | — | — | `battery: sense is back inside the plausible band ...` | |
+      | 17290 | 4.41 | `batlow=0 al=0x0000` | `FLAGS0x00` batt 4.41 |
+      | — | — | `battery: sense IMPLAUSIBLE: 6.95 V ...` (47 k across the top leg, cell off) | |
+      | 17356 | 12.28 | `batlow=1 al=0x0010` | `FLAGS0x10` batt up to 12.49, 116 rows carrying bit 4 |
+      | — | — | `battery: sense is back inside the plausible band ...` (cell back on, no reset) | |
+      | 17587 | 3.96 | `batlow=0 al=0x0000` | `FLAGS0x00` batt 4.07, settled |
+
+      So: the handset's battery marker is no longer a paper claim — bit 4 appears on
+      the row the handset actually parses, and disappears when the reading returns, in
+      the same boot. The clearing sentence is a different sentence from the fault
+      sentence, in the firmware's own words, and the pair is bracketed by the
+      HB/alarm states on both sides, which is what stops the pair being a coincidence
+      of two independent prints. The 12.45 V plateau is also the metered optimism
+      visible from the other side: with nothing on the node at all, the 47 k bottom
+      clip pushes the reading ABOVE the ceiling rather than below the floor, and the
+      firmware calls that implausible instead of calling it a flat battery.
+
+      What this item does NOT close, and cannot close on this rig: **the pre-dive
+      BATTERY step refusing**. `src/control/predive.h` runs
+      `IDLE -> WARMUP -> AIR -> SOLENOID -> DEPTH -> BATTERY -> PASS` and "any failure
+      aborts the run", and this bench's pre-dive has always died at the SOLENOID step
+      (no pressure rig to show a ppO₂ rise — recorded above). The BATTERY step is
+      never reached, so no amount of clipping at the divider makes it refuse on camera;
+      that clause needs the gas/pressure rig, the same blocker as the solenoid items.
+      The claim on this path is therefore "host-tested, and bench-witnessed from the
+      reading to the handset wire", with the pre-dive gate still host-tested only.
+- [ ] Battery, the gate this rig cannot reach — the pre-dive **BATTERY step refusing**
+      on an out-of-band reading. Witnessed nowhere on metal, and it is not a wiring gap:
+      `src/control/predive.h` runs `IDLE -> WARMUP -> AIR -> SOLENOID -> DEPTH ->
+      BATTERY -> PASS` and "any failure aborts the run", and this bench's pre-dive has
+      always died at the SOLENOID step (no pressure rig to show a ppO₂ rise, recorded
+      above), so the BATTERY step is never reached. Clipping the divider cannot put it
+      on camera. Needs the gas/pressure rig — the same blocker as the solenoid items —
+      and the run to watch is `TEST PRE-DIVE` with the 47 k clip on: expect the BATTERY
+      step to refuse and `PRE,` to carry the failure at its field position
+      (`handset/handset_link.h` `parsePre`).
 - [x] Rail, first half — **today's truth, no build change**: boot the flashed image
       and the console must contain `rail: coil rail NOT SENSED (VRAIL_SENSE=0, no
       divider fitted): no check here has looked at the 12 V the valve runs on`, and

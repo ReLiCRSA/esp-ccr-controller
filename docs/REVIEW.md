@@ -298,6 +298,21 @@ range is *compiled in*, so a point from each side of a flash is a different conv
 wearing the same constants), "the sense-path bracket is dropped (a diode becomes invisible
 to the fit)", and "the path check stops pairing by node".
 
+**What the floor does when the reading leaves the band is now witnessed on metal, in one
+boot.** `tools/bench_blindhalf_episode.py` records the console and the handset's `GET T`
+row in the same window and refuses to call the item witnessed unless ONE log holds: HB
+out of band with `batlow=1 al=0x0010`, a published `T,` row carrying `FLAGS0x10`, the
+`battery: sense IMPLAUSIBLE: …` sentence, the different `back inside the plausible band`
+sentence, and no restart marker or `smp=` rewind between the two sentences. That log
+exists — `logs/p1_blindhalf_20261130_episode2.log`, boot epoch smp 16297→18049, 116 wire
+rows at bit 4, 517 without — and the tool exits 0 on it. The grader itself is graded: 9
+fixtures each deleting one requirement, and 6 of 6 mutations of the grader caught
+(`logs/p1_blindhalf_20261130_mutation.log`, exit 0). The
+clause that stays host-tested only is the **pre-dive BATTERY step refusing**, and the
+reason is structural, not a missing wire: `predive.h` aborts on the first failure and
+this bench's pre-dive always dies at the SOLENOID step, so the BATTERY step never runs.
+BENCH.md's battery item carries the table and the same carve-out.
+
 Note the knock-on: §1 P5 (the non-vacuous pulse witness) is blocked by *this*, not by an
 absent pack — and it was blocked by the floor itself until 2026-11-27, because 10.5 V
 refused every pre-dive on a 3.7 V pack whether the sense path worked or not.

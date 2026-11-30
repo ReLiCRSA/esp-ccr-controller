@@ -2675,12 +2675,20 @@ now keeps.
       to `vbat=12.52 batlow=1 al=0x0010`
       (`logs/p1_meter_20261130_console.log`) — so the note above quoting a
       `floor 3.40 V` sentence is stale, and the number the firmware prints is now the
-      two-term floor. Still unwitnessed, and all three need the out-of-band state
-      back on the node: the handset's battery marker, the pre-dive BATTERY step
-      refusing, and the **clearing** sentence on the edge where the drive comes off —
+      two-term floor. Still unwitnessed, and the three clauses do not need the same
+      thing. Two need only an out-of-band episode on the node: the handset's battery
+      marker, and the **clearing** sentence on the edge where the drive comes off —
       which cannot be faked by a fresh boot, because a boot re-seeds and never has an
-      edge to print. Until those are seen, the claim on this path is "host-tested,
-      sentence witnessed", not "bench-tested end to end".
+      edge to print. The third, **the pre-dive BATTERY step refusing**, is not
+      witnessable on this rig as configured, and the reason is in the source rather
+      than the wiring: `src/control/predive.h` runs
+      `IDLE -> WARMUP -> AIR -> SOLENOID -> DEPTH -> BATTERY -> PASS` and "any
+      failure aborts the run", and this bench's pre-dive has always died at the
+      SOLENOID step (no pressure rig to show a ppO₂ rise — recorded above). The
+      BATTERY step is never reached, so no amount of clipping at the divider makes it
+      refuse on camera; that clause needs the gas/pressure rig, the same blocker as
+      the solenoid items. Until those are seen, the claim on this path is
+      "host-tested, sentence witnessed", not "bench-tested end to end".
 - [x] Rail, first half — **today's truth, no build change**: boot the flashed image
       and the console must contain `rail: coil rail NOT SENSED (VRAIL_SENSE=0, no
       divider fitted): no check here has looked at the 12 V the valve runs on`, and

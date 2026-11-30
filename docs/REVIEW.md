@@ -313,6 +313,19 @@ reason is structural, not a missing wire: `predive.h` aborts on the first failur
 this bench's pre-dive always dies at the SOLENOID step, so the BATTERY step never runs.
 BENCH.md's battery item carries the table and the same carve-out.
 
+**The same day, re-witnessing the chemistry item's at-2 leg caught this item's failure
+class inside a test.** The claim "`pio test` green at `VBAT_CELLS` 1 and 2" was true on
+2026-11-27/28 and no longer true on the tree the optimism term landed into:
+`test_the_floor_carries_the_metered_sense_optimism` fed **cell** volts into `pinMv()`,
+which takes **pack** volts — identical scales at one cell, so the fixture was silently
+1S-only, and at 2S its "full cell plus optimism" is a nearly-dead pack below a 7.30 V
+floor. Fixed `× VBAT_CELLS` (numerically identical at 1), and the leg now reads: at 2,
+the only cases that move are the two `test_settings` legs grading the published
+`HANDSET_PROTOCOL.md` §6 `VBAT_MIN` row — which is the point, since the row is a pack
+number for the build that ships it. Re-witnessed in both directions: 505/505 native +
+505/505 native_o2 at 2 with the §6 row re-published for that build, 1010/1010 at 1.
+BENCH.md's chemistry item carries the four-row witness table.
+
 Note the knock-on: §1 P5 (the non-vacuous pulse witness) is blocked by *this*, not by an
 absent pack — and it was blocked by the floor itself until 2026-11-27, because 10.5 V
 refused every pre-dive on a 3.7 V pack whether the sense path worked or not.
@@ -695,10 +708,11 @@ These need hands and parts, not code. They are listed here so they cannot be los
 number in the log rather than a tick.
 
 
-### P8 — the config box's 284-byte payload
+### P8 — the config box's 284-byte payload — **closed as decided, 2026-11-30**
 
 Batch C's open item. Round E item 7 measured it and deliberately left it **not done**,
-decision recorded there. `sizeof(ctrl::Config) = 284`, published as it is; the cost today
+decision recorded there. `sizeof(ctrl::Config) = 284` *as measured on that tree*, published
+as it is; the cost today
 is one published copy (284 B) plus three per-task snapshots (852 B) ≈ **1.1 KB of 327 KB**
 DRAM and ~0 flash, and `stk=` is unaffected because those copies have been statics since
 Round C's copy-placement finding. Narrowing the three snapshots would recover roughly 850 B
@@ -714,6 +728,33 @@ Round E item 7 records the measured per-reader field lists and three shapes.
 `test_settings`'s `test_every_key_reaches_its_own_declared_bounds` is what keeps a key from
 drifting out of the box's coverage. A narrower snapshot needs a test that fails when a
 consumer reads a field the snapshot no longer carries.
+
+**Closed 2026-11-30, as decided: shape three of the three Round E wrote up — leave it
+wide, keep measuring, stop spending thought on it.** The decision is taken with fresh
+numbers, because the old number rotted, and the rot is itself the evidence for the shape:
+
+| number | measured 2026-11-30 |
+|---|---|
+| `sizeof(ctrl::Config)` | **352 B**, not 284 — the box grew 68 B as the rail sense block, the chemistry split and the calibration sequencer joined it, and **none of those joins touched a publish path**. A new knob was a field, not a new way to publish: that is the wide shape paying for itself, three times. Probed twice: a host compile against `src/control/configbox.h` gives 352, and the shipping xtensa object agrees — `nm --print-size .pio/build/esp32/src/control/configbox.cpp.o` lists the published copy `g_current` at `0x160` = 352. |
+| the box's statics | one published copy + three per-task snapshots = 4 × 352 = **1408 B ≈ 1.4 KB of 327,680 B = 0.43 % of DRAM** |
+| whole-image RAM | `pio run -e esp32`: **59,684 B / 327,680 = 18.2 %** (flash 80.6 %) |
+| runtime | HB `heap=185360 heapbig=110580` at idle — with §1 P12/P13 telemetry on the wire, this cost is observable per beat, not estimated per release |
+
+The narrow-snapshot alternative stays rejected, on the record: it recovers ~1 KB of a DRAM
+that has not bound anything in any log this repo owns (the constraint that has bitten is
+the supervisor's **stack**, and `stk=` is untouched either way — the copies are statics),
+and it buys a permanent new anchor plus a field list re-listed in `configbox.h`, which is
+exactly the duplication batch C avoided. The failure mode every narrow shape shares — a
+later reader quietly reaching back for `g_ctrlCfg` — is already anchored in the wide shape,
+and the anchors were **re-witnessed today rather than quoted from 2026-11-27**: adding a
+third publisher (`ctrl::configPublish(ctrl::Config{})` inside the `ACK` case of
+`src/comms/cmd_router.cpp`) reddened exactly
+`test_only_the_boot_and_the_settings_path_publish`, with the message that tells the new
+writer what to do instead, and the run exited 1 (`logs/p8_anchor_mutation_20261130.log`);
+`cmd_router.cpp` was then restored byte-identical. So the "cost is reviewability rather
+than size" line is now a decision with a current measurement and a live anchor behind it:
+1.4 KB, 0.43 % of DRAM, two writers, a banned global, and a suite that says so.
+
 
 
 ### P9 — the rail the solenoid actually runs on is never sensed, by anything
@@ -1506,7 +1547,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | `LOG EXPORT` dive-lock policy undecided (batch B open 5) | the policy was open | **closed as a policy, on both transports** (the web route was locked on 2026-11-28; §1 P2) | refused mid-dive, with the refusal witnessed on the handset; `/dive/N.csv` now refuses the same way — `409` with the same words, graded by `test/test_exportlock`. The mid-dive web request is answered only inside ~0.3 s of the dive edge, before the radio teardown lands, and `web_probe --export-lock` grades that window (`logs/webprobe_exportlock_20261128_run4.log`); the same narrowness is why the `worst=` number this item asked for cannot be produced on purpose (§4.3) | §E3 |
 | the warm-up gate had no native coverage (batch A residual) | a safety-relevant gate tested only by reading it | **closed** | `util::WarmupGate` is host-tested, and reading it found a second bug (§5) | §A, §E4 |
 | are the seqlock fences load-bearing? (batch A residual) | a claim with no measurement either way | **measured at both ends; necessity still open, §1 P4** | `env:native_o2` gate + `tools/fence_probe.cpp` counterfactual | §E5 |
-| the config box's payload size (batch C open item) | unmeasured size, undecided shape | **open by decision (§1 P8)** | measured: 284 B, ~1.1 KB for the box; three shapes and the recommendation recorded | §E7 |
+| the config box's payload size (batch C open item) | unmeasured size, undecided shape | **closed as decided, 2026-11-30 (§1 P8)** | shape chosen: wide and measured. Re-measured the same day it closed: `sizeof(ctrl::Config)` is **352 B, not 284** — the box grew 68 B as rail/chemistry/calibration joined without touching a publish path, which is the shape's argument; 1408 B of statics = 0.43 % DRAM; anchors re-witnessed (a third publisher reddened the count test, exit 1) | §E7 |
 | the three dead `eraseAll()` functions (a nitpick) | dead code in a safety-relevant store | **closed** | deleted, with the reasoning recorded | §A |
 | this bench, 2026-11-27 | `vbat=34.71` on a 5 V feed, and no bound anywhere to notice | **firmware half closed (2026-11-27); the metering half open, §1 P1** | `VBAT_IMPLAUSIBLE_V` + `Battery::implausible()` raise `BIT_BATTERY`, refuse the pre-dive BATTERY step and print which fault it is; `tools/pulse_witness.py` refuses above the ceiling too (7 captures, `--selftest`). What is NOT closed: no acceptance leg compares `vbat=` to a meter, and `VBAT_CAL` has never been trimmed | new |
 | the pack chemistry was frozen into six places, and one of them was wrong | a 12 V-style `VBAT_MIN` 10.5 V sat in `defaults.h` while the rig ran a single 3.7 V cell: it refused the pre-dive BATTERY step permanently (HB `vbat=4.92 batlow=1` on a charged pack), so `AUTO` could never unlock, and the same 10.5 was copied into `predive.h`, `alarms.h`, the settings default/range, the test fixtures and `pulse_witness.py` | **closed** (2026-11-27) | one number — `VBAT_CELLS` in `include/config/defaults.h` — derives the floor, the ceiling, the settings band and the sim rail; witnesses: `VBAT_CELLS` 1 → 2 reddens only the published-band legs, and with `docs/HANDSET_PROTOCOL.md` §6's one row updated gives 448/448 native, 896/896 both levels and a clean `env:esp32` link; a new settings-table join (`test_the_published_settings_table_matches_the_registry_it_documents`) now grades all 36 keys of §6 against the registry in both directions, and the tightened band is what clears the stale 10.5 out of NVS on load without a schema bump | new |

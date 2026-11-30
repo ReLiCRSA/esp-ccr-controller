@@ -2600,10 +2600,13 @@ now keeps.
       power resistor until the parts arrive. §1 P1 of `docs/REVIEW.md` has the
       resistance procedure, why `vbat=34.71` was a pinned pad rather than a
       measurement, and the load leg written as an open item rather than an assumed one.
-- [ ] Battery, second half — the chemistry matches the machine: `VBAT_CELLS` in
-      `include/config/defaults.h` says **1** and the pack on the bench must be one
+- [x] Battery, the chemistry matches the machine — `VBAT_CELLS` in
+      `include/config/defaults.h` says **1** and the pack on the bench is one
       3.7 V Li-ion. Everything else is derived from it — the alarm floor
-      (3.40 V), the pre-dive floor, the plausibility ceiling (4.60 V), and the
+      (3.65 V: the two-term floor landed on 2026-11-30, so the 3.40 this item
+      used to quote is now `VBAT_CELL_TRUE_MIN_V` alone — see the divider item
+      above for why the extra 0.25 V is in the threshold and not in the number),
+      the pre-dive floor, the plausibility ceiling (4.60 V), and the
       writable `VBAT_MIN` band (2.80…4.50 V per cell, which is also what clears a
       stale 10.5 V out of NVS on the next boot without a schema bump). If the pack
       becomes two cells in series, `VBAT_CELLS` is the only line to change: witness
@@ -2611,7 +2614,32 @@ now keeps.
       settings — 2026-11-27, and again 2026-11-28 when the published band joined
       landed; at 2 the only legs that move are the two grading
       `docs/HANDSET_PROTOCOL.md` §6's `VBAT_MIN` row, which is the point) and by
-      wiring the midpoint tap. Witnessed on metal 2026-11-28 at **1**: the board
+      wiring the midpoint tap. **That witness was re-run 2026-11-30 — seeded
+      `VBAT_CELLS=2`, reverted the same day, never committed, same rule as the
+      4.30 f NVS seed — and it had rotted, which is what the leg is for.** At 2
+      the run was 6 red, and only four of them were the expected pair:
+
+      | 2026-11-30 run | result |
+      |---|---|
+      | at 2, tree as committed | 6 red (`logs/p1_battery_20261130_at2.log`): the two §6-doc legs ×2 envs — expected, those are the legs that move — **plus `test_the_floor_carries_the_metered_sense_optimism` ×2 envs, which was not expected and was a real bug** |
+      | at 2, fixture fixed, doc row untouched | only the two §6-doc legs remain (`logs/p1_battery_20261130_at2_fixedfixture.log`) — exactly what the claim above says moves at 2 |
+      | at 2, fixture fixed, §6 row re-published for the 2S build (`7.30 \| 5.60–9.00`) | **505/505 native + 505/505 native_o2** (`logs/p1_battery_20261130_at2_docmoved_native*.log`) — the doc↔registry join goes green in the moving direction too |
+      | at 1, shipping config, fixture fixed | **1010/1010 across both envs** (`logs/p1_battery_20261130_at1_fixedfixture.log`) |
+
+      The unexpected red was P1's own failure class wearing a test instead of a
+      sense path: `test_the_floor_carries_the_metered_sense_optimism` landed
+      2026-11-30 with the two-term floor and fed **cell** volts into `pinMv()`,
+      which takes **pack** volts — the two scales are numerically identical at
+      one cell, so the fixture was silently 1S-only. At 2S its "full cell plus
+      the metered optimism" (4.33 V) is a nearly-dead pack sitting below a 7.30 V
+      floor: the assertion went red for the boring reason, not the reason the
+      test asserts. Fixed by scaling the fixtures `× VBAT_CELLS`, which is
+      numerically identical at 1 — the two at-1 runs above bracket that (same
+      1010 green before and after). The §6 table row is likewise a pack number
+      for the build that ships it: a 2S build must re-publish it, and the
+      test_settings join is what forces it in both directions rather than
+      letting the published contract drift.
+      Witnessed on metal 2026-11-28 at **1**: the board
       reports the migration itself — `settings: NVS VBAT_MIN="10.500" refused
       (out of range) - the registry default for that key is used instead` — and
       the battery verdict changed: before the change the same bench printed

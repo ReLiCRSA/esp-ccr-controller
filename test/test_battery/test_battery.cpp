@@ -376,8 +376,18 @@ void test_the_floor_carries_the_metered_sense_optimism(void) {
 
     // The decision this encodes, in one pair of readings: a pack that READS at the
     // chemistry's own floor is truly that much below it, and must be refused.
+    //
+    // `pinMv` takes PACK volts, so every cell-scale fixture here is multiplied by
+    // VBAT_CELLS. At 1 cell the two scales are numerically identical — which is
+    // precisely how a cell-scale fixture can sit in this file, green, while
+    // secretly meaning "1S only". The 2026-11-30 at-2 rebuild caught exactly that:
+    // this fixture read 3.40 V into a 2S gate whose floor is 7.30, which is low
+    // for a boring reason (an absurd reading) and not the reason the test says.
+    // If a future edit re-drops a `× VBAT_CELLS` here, the at-2 leg of
+    // BENCH.md's chemistry item goes red — that leg is what keeps this honest.
     Battery readsAtTrueFloor;
-    for (int i = 0; i < 40; ++i) burst(readsAtTrueFloor, pinMv(VBAT_CELL_TRUE_MIN_V));
+    for (int i = 0; i < 40; ++i)
+        burst(readsAtTrueFloor, pinMv(VBAT_CELLS * VBAT_CELL_TRUE_MIN_V));
     TEST_ASSERT_TRUE_MESSAGE(
         readsAtTrueFloor.low(),
         "a reading at the true floor is a pack already below it: the metered "
@@ -404,7 +414,8 @@ void test_the_floor_carries_the_metered_sense_optimism(void) {
         "the ceiling is a fault detector, not a charge limit");
     Battery fullCell;
     for (int i = 0; i < 40; ++i)
-        burst(fullCell, pinMv(VBAT_CELL_IMPLAUSIBLE_V - VBAT_SENSE_OPTIMISM_V - 0.02f));
+        burst(fullCell, pinMv(VBAT_CELLS *
+                              (VBAT_CELL_IMPLAUSIBLE_V - VBAT_SENSE_OPTIMISM_V - 0.02f)));
     TEST_ASSERT_FALSE_MESSAGE(fullCell.implausible(),
                               "a full cell plus the metered optimism must still be a "
                               "reading this board calls normal");

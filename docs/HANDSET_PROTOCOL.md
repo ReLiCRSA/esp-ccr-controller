@@ -176,9 +176,9 @@ Refusals are honest `ERR` lines — a handset should display them, not hide them
 |---|---|
 | `CAL AIR` | `OK CAL AIR` / `ERR cal locked in dive` — **a receipt, not a verdict**: it starts (or queues) a ~12 s sampling window (1 Hz × 12, each cell judged stable against its own trend — see the rule under the codes below). Read the outcome with `GET CALAIR` or from the `E,<t>,7,<code>` event |
 | `GET CALAIR` | `CALAIR,<code>,<age_s>,<samples>,<spread>,<raw0>,<raw1>,<raw2>,<warmup_left_s>` |
-| `CAL O2` | `ERR not implemented` |
-| `CAL O2 CONFIRM` | `ERR not implemented` |
-| `CAL DEPTH` | `ERR not implemented` |
+| `CAL O2` | `OK CAL O2 ARMED` / `ERR cal locked in dive` — **a receipt, not a verdict** (wired 2026-11-30): it asks the control task to arm the span sequencer. The arm itself can still be refused there (code 4: no air point this power-up). Read the outcome with `GET CALO2` or from the `E,<t>,8,<code>` event |
+| `CAL O2 CONFIRM` | `OK CAL O2` / `ERR cal locked in dive` — **a receipt**: it starts the enrichment. Whether anything was armed, and how the run ended, is `GET CALO2` / `E,<t>,8,<code>` |
+| `GET CALO2` | `CALO2,<code>,<age_s>,<pass>,<fail>,<raw0>,<raw1>,<raw2>` — `<pass>`/`<fail>` are octal cell masks (the `CELLS,` convention), `<raw0..2>` the per-cell raw counts at the O2 point (0 where the cell was refused a point). `CAL DEPTH` no longer exists: it was deleted from the grammar 2026-11-30 and answers `ERR unknown CAL target` |
 
 **`OK CAL AIR` means the request was accepted.** The warm-up gate (cells must
 polarise for 120 s after power-on) and the sampling result live in the control
@@ -218,16 +218,46 @@ and an unrecognised code means "a verdict this client has no name for", not an
 error. A client that renders code 0 as "no calibration since power-up" is telling
 the truth; one that renders it as a green tick is not.
 
-`CAL O2` and `CAL DEPTH` are **refused, not acked**, because nothing on the board
-performs them: the O2 sequencer (`cal::O2Sequencer`) is implemented and
-host-tested but has never been instantiated in the firmware, and there is no
-depth-offset trim in the depth chain (depth is the smoothed sensor reading, taken
-as-is). Until 2026-11-24 they answered `OK CAL O2 ARMED` and `OK CAL DEPTH`,
-implying work that had not happened — on a rebreather that is a false all-clear,
-and a client has no way to tell it from the real thing. The commands stay in the
-grammar so no client has to change when the work lands; a handset must show the
-refusal. There is no two-step arm to cancel any more: `CAL O2 CONFIRM` is refused
-outright.
+**`CAL O2` — the bench span point, wired 2026-11-30.** The two commands are arm
+and confirm, and BOTH replies are receipts, exactly like `CAL AIR`. The arm's
+real gate (an air point must exist for this power-up), the enrichment (the
+control task paces the valve through the injector's own non-AUTO pulse path —
+high wall, cutoff, duty and gap all enforced there, never re-implemented at the
+call site) and the per-cell solver verdicts (`CAL_SLOPE_BAND`) all arrive as
+the verdict, two ways:
+
+* **unprompted**: `E,<t>,8,<code>` the moment it ends (see the event table in §4);
+* **on request**: `CALO2,<code>,<age_s>,<pass>,<fail>,<raw0>,<raw1>,<raw2>`
+  — the last verdict since this power-up and its age in seconds.
+
+| `<code>` | meaning | sent as an `E,` id 8 value |
+|---|---|---|
+| 0 | no `CAL O2` since this power-up (all other fields 0) | never |
+| 1 | armed, waiting for `CAL O2 CONFIRM` | never |
+| 2 | running: enriching or settling | never |
+| 3 | done: sampled and solved; the per-cell verdicts are in `<pass>`/`<fail>` | yes |
+| 4 | refused at arm: no air point this power-up (run `CAL AIR`) | yes |
+| 5 | refused at confirm: nothing was armed | yes |
+| 6 | aborted: a dive started mid-run (CAL O2 is a bench act) | yes |
+| 7 | aborted: ppO2 crossed `CAL_O2_MAX_PPO2` | yes |
+| 8 | aborted: the loop never reached `CAL_O2_TARGET` in time | yes |
+
+A cell in `<fail>` **keeps its old calibration**: the solver refuses a slope
+outside `CAL_SLOPE_BAND` of the previous one, and a cell that barely rose
+between the two points, because a lying calibration is worse than an old one.
+`<rawN>` for a refused cell reads 0 — no O2 point was stored for it. The codes
+are append-only, same rule as the CAL AIR table above.
+
+`CAL DEPTH` was **deleted from the grammar** 2026-11-30 and answers
+`ERR unknown CAL target`: no depth trim was ever built and none is planned —
+the bench runs the depth chain accurately as-is, and the pre-dive DEPTH step is
+what proves the sensor healthy (a health check, not a calibration). Following
+the `PULSE` precedent (§8), a verb with no consumer and no plan gets deleted
+rather than left parsing. The paragraph this one replaces — the 2026-11-24 rule
+that both commands were refused, not acked, because nothing consumed them — is
+kept in the changelog below as recorded; it still holds for `CAL DEPTH`, whose
+replacement answer is a syntax error, and it is the reason the two new action
+bits are 13/14 and never the retired 5/6.
 
 ### Dive lifecycle
 
@@ -252,6 +282,7 @@ outright.
 | `GET WIFI` | `WIFI,<on>,<held_by>,<idle_left_s>,<stations>` — whether the radio is up, who is holding it down, and how many stations are on it (see §4) |
 | `GET HIST` | 3 × `HIST,` lines / `ERR no histogram` |
 | `GET CALAIR` | `CALAIR,<code>,<age_s>,<samples>,<spread>,<raw0>,<raw1>,<raw2>,<warmup_left_s>` — the air calibration's verdict (§3) |
+| `GET CALO2` | `CALO2,<code>,<age_s>,<pass>,<fail>,<raw0>,<raw1>,<raw2>` — the span calibration's verdict; masks octal (§3) |
 | `GET TIME` | `TIME,<epoch>,<source>,<age_s>` — wall clock (see Wall clock below) |
 | `GET HEAP` | `HEAP,<free>,<min>,<big>,<refusals>,<aborts>` — the memory the web exports live or die by, how many of them it has refused this boot, and (appended 2026-11-29, §1 P15) how many download streams it cut mid-flight (see §4) |
 | `GET SCHEMA` | one `K,` line per settings key |
@@ -451,7 +482,7 @@ the split: only the marked ids are actually published by today's firmware.
 | 5 | cell excluded from vote | channel 0..2 | yes |
 | 6 | cell rejoined the vote | channel 0..2 | yes |
 | 7 | air calibration verdict | the `CALAIR,` status code (2 OK, 3 warm-up, 4 diving, 5 unsettled, 6 no cells) | yes: one row per verdict, never one per sample |
-| 8 | CAL O2 done | — | **no** (reserved — and `CAL O2` itself is refused as unimplemented, §3) |
+| 8 | CAL O2 verdict (wired 2026-11-30) | the `CALO2,` status code (1 armed, 2 running, 3 done, 4 no air point, 5 not armed, 6 diving, 7 ceiling, 8 timeout — §3) | yes: one row per verdict, never one per tick (1 and 2 are not verdicts) |
 | 9 | cellproof PASS | unproven-high mask (bit per cell) | yes |
 | 10 | cellproof FAIL | 0 | yes |
 | 11 | setpoint clamp ON (cellproof FAIL capped the setpoints) | 0 | yes (edge: once per clamp, not once per cycle) |
@@ -605,6 +636,7 @@ one line per cell (3 lines). 38 bins of 0.05 bar covering 0.00–1.90 bar
 L,<slot>,<epoch>,<seq>    dive directory entry (slot 1..10, seq 0 = unknown/pre-2026-11-24)
 TIME,<epoch>,<source>,<age_s>  wall clock answer (GET TIME); epoch 0 = no clock, source 0 unset / 1 set / 2 carried across a reset
 CALAIR,<code>,<age_s>,<samples>,<spread>,<raw0>,<raw1>,<raw2>,<warmup_left_s>  air calibration verdict (GET CALAIR); codes in §3, counts raw
+CALO2,<code>,<age_s>,<pass>,<fail>,<raw0>,<raw1>,<raw2>                         span calibration verdict (GET CALO2); codes in §3, masks octal, counts raw
 K,<key>,<T>,<min>,<max>,<flags>,<default>   settings schema; T ∈ F I U B S (STRING defaults are text)
 HEAP,<free>,<min>,<big>,<refusals>,<aborts>  memory answer (GET HEAP): free bytes now, the lowest free seen since this boot, the biggest CONTIGUOUS free block, the web exports refused this boot, and — appended 2026-11-29 (§1 P15) — the export streams cut after their 200
 <KEY>=<value>             settings GET answer
@@ -897,8 +929,8 @@ R,<seq>,<epoch>,<iso_utc>,<id>,<name>,<value>,<raw0>,<raw1>,<raw2>,<spread>,<sam
 | `count`, `seq_lo`, `seq_hi` | records delivered, and the sequence range on the log. `seq_hi - seq_lo + 1 > count` **means history was shed** by capacity: the log admits the gap instead of presenting a short list as the whole story |
 | `seq` | 1, 2, 3 … monotonic across reboots, derived from the log itself (this board has no clock to order records with). A compaction never renumbers |
 | `epoch`, `iso_utc` | wall clock at the record; `0` and `clock-unset` when nothing had set one. `flags` bit 0 says the clock was carried across a reset, i.e. not verified since |
-| `id`, `name` | the same event ids as §4 (`7` cal air, `13` pre-dive pass, `16` pre-dive fail) with a stable name beside them; an id this build cannot name is written `id<n>`, never dropped |
-| `value` | id-specific: for 7, the `CALAIR,` code (§3); for 16, the failing step in `PRE,` order |
+| `id`, `name` | the same event ids as §4 (`7` cal air, `8` cal o2, `13` pre-dive pass, `16` pre-dive fail) with a stable name beside them; an id this build cannot name is written `id<n>`, never dropped |
+| `value` | id-specific: for 7, the `CALAIR,` code (§3); for 8, the `CALO2,` code (§3); for 16, the failing step in `PRE,` order |
 | `raw0..2`, `spread`, `samples` | raw ADC counts, worst per-cell spread, samples in the window — the numbers that tell a dead cell from a fouled one. Zero for records that are not about the cells. They are integers because the protocol already publishes them as integers |
 | `flags` | bit 0 = clock carried across a reset. Append-only like every other column |
 
@@ -1192,6 +1224,18 @@ dive and was rewritten afterwards.
   `ERR unknown command`, truthfully — the controller has no manual pulse path
   at all. A handset must not offer the button; if one was built against the
   older line, delete it rather than working around the refusal.
+
+* **`CAL O2` is wired; `CAL DEPTH` is deleted** (2026-11-30, the §1 P6 decision).
+  `CAL O2` / `CAL O2 CONFIRM` now reach a real sequencer on the control core:
+  two receipts, and the verdict travels as `GET CALO2` and `E,<t>,8,<code>`
+  (§3) plus a surface-log record (id 8). The four settings keys `CAL_O2_FI`,
+  `CAL_O2_TARGET`, `CAL_O2_MAX_PPO2`, `CAL_SLOPE_BAND` gained a consumer and a
+  cross-key clamp (`CALO2_ORDER`, the new bit 7 of the id-19 mask). `CAL DEPTH`
+  no longer parses — `ERR unknown CAL target` — and the handset library dropped
+  its builder, per the `PULSE` precedent above: no depth trim exists and none
+  is planned. Clients written against the 2026-11-24 refusal must re-read: an
+  `OK` for these two commands is NEW and means "request accepted", never
+  "calibrated" — the verdict rule is unchanged, only the vocabulary grew.
 
 ## 9. Building a handset
 

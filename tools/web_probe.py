@@ -168,16 +168,29 @@ MATRIX = [
     # opinions — the thing this whole section exists to catch.
     ("GET WIFI", "is the radio up, and who is holding it down",
      "identical-except-age"),
-    # Calibration honesty. `CAL O2` and `CAL DEPTH` are in the grammar but have no
-    # consumer on the board, so they must be REFUSED — and refused the same way on
-    # both transports, or a handset has a calibration the phone does not (and vice
-    # versa). `GET CALAIR` is the verdict of the one calibration that does run:
-    # code 0 (nothing asked since this power-up) is deterministic here because this
-    # probe never asks for one, so the two transports have to agree byte for byte.
-    ("CAL DEPTH", "depth tare refused: nothing consumes it", "identical"),
-    ("CAL O2", "O2 calibration refused: no sequencer on the board", "identical"),
-    ("CAL O2 CONFIRM", "no phantom two-step arm to confirm", "identical"),
+    # Calibration honesty. `CAL O2` is wired since the 2026-11-30 P6 decision —
+    # its two replies are receipts, and a receipt that differs between the web
+    # and the handset is the same two-surfaces-one-opinion fault the older
+    # entries were written to catch, so they stay byte-compared. `CAL DEPTH`
+    # was DELETED from the grammar that same day: it does not parse, and both
+    # transports must answer the syntax error with the same words. `GET
+    # CALAIR` is the verdict of the one calibration this probe never starts;
+    # `GET CALO2` is the verdict of the arm the matrix DOES raise, and its age
+    # field is the one number that may differ ~0.4 s apart — the code is not.
+    ("CAL DEPTH", "the deleted verb does not parse on either transport", "identical"),
+    ("CAL O2", "arm is a receipt, not a verdict", "identical"),
+    # The confirm step is SAFE to send here and is sent ON PURPOSE: the arm is
+    # refused at the control core inside the 120 s warm-up gate (no air point
+    # this power-up — the same gate `hw_accept.py` relies on), so confirm finds
+    # nothing armed and cannot open the valve. The point of the row is the lie
+    # it exposes: an `OK CAL O2` on one transport and a refusal on the other
+    # would be two command surfaces with two opinions about the two-step arm.
+    # The gas-opening case is graded on the rig, in BENCH.md, never from here.
+    ("CAL O2 CONFIRM", "the receipt is the same words even when the arm was refused",
+     "identical"),
     ("GET CALAIR", "the air calibration's real verdict", "identical"),
+    ("GET CALO2", "the arm's real verdict (age excepted, code compared)",
+     "identical-except-age"),
     ("SET SP2=0.70", "surface write lands", "identical"),
     ("GET SP2", "and reads back", "identical"),
     # The over-long case now agrees on both transports byte for byte, which is
@@ -371,6 +384,35 @@ def grade_page(page: str):
                    "the S, parse's setpoint/alarm indices do not match the v1 "
                    "grammar (sp=f[7], alarms=f[8]): an alarm word drawn as a "
                    "setpoint, or CNS drawn as an alarm"))
+
+    # ---- the calibration controls (2026-11-30: `CAL O2` is wired) ------------
+    # A button is a promise. The page may not offer a command the controller
+    # does not parse: `CAL DEPTH` was deleted from the grammar on 2026-11-30,
+    # so a button for it would be a control that answers a syntax error on a
+    # machine that dives. `CAL O2`'s buttons are legitimate now — the
+    # sequencer runs — but only alongside the control that READS the verdict:
+    # both replies are receipts, so a page with arm/confirm and no GET CALO2
+    # promises a calibration it cannot report. The same rule CALAIR already
+    # lives by.
+    ghost = [c for c in ('data-c="CAL DEPTH"',) if c in page]
+    checks.append(("page offers no button for a command the controller does not parse",
+                   not ghost,
+                   f"still offered: {ghost} — the firmware answers `ERR unknown CAL target`"))
+    arm = re.search(r'data-c="CAL O2"', page)
+    conf = re.search(r'data-c="CAL O2 CONFIRM"', page)
+    checks.append(("page can arm and confirm the span calibration",
+                   bool(arm) and bool(conf),
+                   "no CAL O2 / CAL O2 CONFIRM button: the wired sequencer has no control"))
+    calo2 = re.search(r'"GET CALO2"', page)
+    checks.append(("page can read the span calibration's verdict", bool(calo2),
+                   calo2.group(0) if calo2 else
+                   "no GET CALO2: the page can arm and start the span calibration "
+                   "and then says nothing about how it ended"))
+    renders2 = re.search(r'CALO2\[1\]', page)
+    checks.append(("page reads the span verdict code and has wording for it", bool(renders2),
+                   renders2.group(0) if renders2 else
+                   "the CALO2 status field is never read: the page would show a "
+                   "number, or nothing, where a diver needs words"))
     return checks
 
 
@@ -408,6 +450,22 @@ def selftest_page():
         ("dive sp/al read one column right — the historical slip restored",
          'sp:+f[7],al:+f[8]', 'sp:+f[8],al:+f[9]',
          "dive view reads S, setpoint/alarm at the v1 column indices"),
+        # CAL O2, wired 2026-11-30: the three checks the wiring added are only
+        # real if they redden when the wiring is taken back out.
+        ("span calibration loses its verdict read (GET CALO2 deleted)",
+         '<button class="act" data-c="GET CALO2">CAL O2 status</button>',
+         '<button class="act" data-c="GET CALAIR">CAL AIR status</button>',
+         "page can read the span calibration's verdict"),
+        ("span calibration loses its controls (arm button deleted)",
+         '<button class="act" data-c="CAL O2">CAL O2 (arm)</button>', '',
+         "page can arm and confirm the span calibration"),
+        ("span calibration verdict read as a raw number (words deleted)",
+         'var c2=+CALO2[1];', 'var c2=0;',
+         "page reads the span verdict code and has wording for it"),
+        ("the deleted CAL DEPTH verb comes back as a button",
+         '<button class="act" data-c="CAL AIR">CAL AIR</button>',
+         '<button class="act" data-c="CAL AIR">CAL AIR</button><button class="act" data-c="CAL DEPTH">CAL DEPTH</button>',
+         "page offers no button for a command the controller does not parse"),
     ]
     for label, needle, lie, expect_red in LIES:
         if needle not in page:
@@ -525,16 +583,13 @@ def http_probe(host, out):
     checks.append(("page shows the controller's clock state", bool(reads),
                    reads.group(0) if reads else "no GET TIME: the page cannot "
                                                 "say whether the clock landed"))
-    # A button is a promise. The page may not offer a command the controller
-    # refuses: `CAL O2`/`CAL DEPTH` are refused as unimplemented, so a button for
-    # one would be a control that does nothing on a machine that dives. (And the
-    # refusal is what the page must be able to show instead.)
-    ghost = [c for c in ('data-c="CAL DEPTH"', 'data-c="CAL O2"', 'data-c="CAL O2 CONFIRM"')
-             if c in page]
-    checks.append(("page offers no button for a command the controller refuses", not ghost,
-                   f"still offered: {ghost} — the firmware answers `ERR not implemented`"))
-    # ...and it must be able to ask for the verdict of the calibration that DOES
-    # run: `CAL AIR`'s reply is only a receipt, so the page has to read CALAIR.
+    # A button is a promise: the page may not offer a command the controller
+    # does not parse, and the span calibration's three controls — arm, confirm,
+    # and the `GET CALO2` verdict read — are graded in grade_page, where the
+    # mutations can redden them without a board.
+    # ...and it must be able to ask for the verdict of the calibration it can
+    # start without gas: `CAL AIR`'s reply is only a receipt, so the page has
+    # to read CALAIR.
     calair = re.search(r'"GET CALAIR"', page)
     checks.append(("page can read the air calibration's verdict", bool(calair),
                    calair.group(0) if calair else
@@ -856,7 +911,7 @@ def grade_transport_pair(web, marker, note, uart, uart_end, mode,
         return (web == uart and bool(web)), (
             f"web {web[:2]} | uart {uart[:2]} | marker {marker}")
     if mode == "identical-except-age":
-        got = [l for l in web if l.startswith(("DS,", "WIFI,"))]
+        got = [l for l in web if l.startswith(("DS,", "WIFI,", "CALO2,"))]
         same = scrub_timing(web) == scrub_timing(uart) and bool(got)
         return same, (f"web {web[:2]} | uart {uart[:2]} | marker {marker} — "
                       f"age field excepted (the sends are ~0.4 s apart)")
@@ -996,8 +1051,11 @@ def scrub_timing(lines):
     a different opinion about the radio would sail through. DS idx 4 is the age
     of the last good sensor read; WIFI idx 3 is the idle countdown and idx 4
     the station count — both can move between two sends 0.4 s apart (a phone
-    does not schedule its joins around the probe). isdigit() is a check, not a
-    convenience: an answer whose timing field is not a number is not that
+    does not schedule its joins around the probe). CALO2 idx 2 (added with the
+    wired arm, 2026-11-30) is the same kind of number: seconds since the last
+    verdict, sampled between the two sends. Its CODE (idx 1) is never excepted.
+    isdigit() is a check, not a convenience: an answer whose timing field is
+    not a number is not that
     answer, and gets compared byte for byte like everything else.
     """
     out = []
@@ -1009,6 +1067,8 @@ def scrub_timing(lines):
             f[3] = "<left>"
         if len(f) >= 5 and f[0] == "WIFI" and f[4].isdigit():
             f[4] = "<stations>"
+        if len(f) >= 3 and f[0] == "CALO2" and f[2].isdigit():
+            f[2] = "<age>"
         out.append(",".join(f))
     return out
 
@@ -1641,6 +1701,20 @@ def selftest_compare():
                                       "identical-except-age")
     check("DS four seconds of age apart still agrees", ok, True, detail)
 
+    # CALO2 (the wired arm, 2026-11-30): the age may move between the two
+    # sends, the verdict code may not. The second case is the loophole check —
+    # if the scrubber blanked the wrong index, a web answering a different
+    # code than the handset would pass.
+    ok, detail = grade_transport_pair(["CALO2,1,0,000,000,0,0,0"], "#1", "",
+                                      ["CALO2,1,3,000,000,0,0,0"], "complete",
+                                      "identical-except-age")
+    check("CALO2 three seconds of age apart still agrees", ok, True, detail)
+
+    ok, detail = grade_transport_pair(["CALO2,1,0,000,000,0,0,0"], "#1", "",
+                                      ["CALO2,4,0,000,000,0,0,0"], "complete",
+                                      "identical-except-age")
+    check("CALO2 disagreeing on the arm's verdict code is red", ok, False, detail)
+
     ok, detail = grade_transport_pair(["DS,1,1,1,0,LPS28DFW @0x5D"], "#1", "",
                                       ["DS,1,0,1,0,LPS28DFW @0x5D"], "complete",
                                       "identical-except-age")
@@ -1702,6 +1776,12 @@ def selftest_compare():
             # shape and the fact that both transports answer from one owner.
             web_ans[cmd], uart_ans[cmd] = (["HEAP,181234,96000,70000,0,0"],
                                            ["HEAP,178000,94000,66000,0,0"])
+        elif cmd == "GET CALO2":
+            # The arm's verdict, sampled ~0.4 s apart: age may move, code may
+            # not (the scripted pair says ARMED on both, as the wired arm does
+            # after a passed gate).
+            web_ans[cmd], uart_ans[cmd] = (["CALO2,1,0,000,000,0,0,0"],
+                                           ["CALO2,1,1,000,000,0,0,0"])
         else:
             web_ans[cmd], uart_ans[cmd] = [f"A {cmd}"], [f"A {cmd}"]
     n = len(MATRIX)

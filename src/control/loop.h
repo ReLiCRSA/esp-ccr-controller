@@ -41,6 +41,13 @@ struct Config {
     deco::Config deco;
     predive::Config predive;
     cal::PulseTest::Cfg pulseTest;
+    // The CAL O2 span procedure's parameters (CAL_O2_FI / CAL_O2_TARGET /
+    // CAL_O2_MAX_PPO2 / CAL_SLOPE_BAND in the settings registry). Carried in
+    // the same Config as everything else so the command path, the firmware
+    // and the simulator read one generation of the same numbers; the
+    // sequencer itself is consumed by main.cpp's ControlTask (2026-11-30),
+    // which is what makes these keys more than decoration for the first time.
+    cal::Config calO2;
 };
 
 /// What the drivers measured this tick. The firmware fills this from the
@@ -270,6 +277,15 @@ public:
     /// just a gate flip — the test itself always runs inside cycle().
     void requestCellTest() { cellTest_ = true; }
     bool cellTestRequested() const { return cellTest_; }
+    /// Bench CAL O2 enrichment: paced valve pulses through the injector's
+    /// non-AUTO path — the same route `TEST CELLS` uses, walls, high/cutoff,
+    /// duty and gap all still enforced there. Control-thread only (the same
+    /// rule as the other raw injector helpers): the CALLER is ControlTask's
+    /// CAL O2 block, which asks once per tick while the sequencer wants gas
+    /// and calls cancel when the run ends, so pulses that never got to fire
+    /// do not sit queued and inject minutes later.
+    void requestEnrichPulses(uint8_t n = 1) { injector_.requestTestPulse(n); }
+    void cancelEnrichPulses() { injector_.cancelTestPulse(); }
     float cellBar(uint8_t ch) const { return cellBar_[ch]; }  // calibrated, pre-vote
     /// Last pack voltage seen by the chain. Telemetry reads it here rather
     /// than reaching into SensorData, so no client invents its own number.

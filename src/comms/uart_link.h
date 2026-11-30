@@ -55,6 +55,12 @@ public:
                                void* ctx) = nullptr;
         bool (*saveSettings)(void* ctx) = nullptr;
         void (*onCalAir)(void* ctx) = nullptr;
+        // CAL O2 arm/confirm (2026-11-30): the router raises the action bits,
+        // the hook flips the ControlTask flags — same split as onCalAir, and
+        // for the same reason: the valve and the raw cells belong to the
+        // control core, never to the task that answers a client.
+        void (*onCalO2Arm)(void* ctx) = nullptr;
+        void (*onCalO2Confirm)(void* ctx) = nullptr;
         int (*listDives)(int* slots, uint32_t* mtimes, uint32_t* seqs, int max,
                          void* ctx) = nullptr;
         int (*exportDive)(int slot, Sink sink, void* ctx) = nullptr;  // CSV lines

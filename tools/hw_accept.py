@@ -249,18 +249,22 @@ PROTOCOL_CHECKS = [
      "read again, so 'did the refusal keep the value?' is answerable"),
     # The clock goes up before the matrix's own dive, so THAT dive is stamped
     # with a real epoch too, and every later phase sees dated logs.
-    # Calibration honesty (PLAN 16: `OK` meant "the parser accepted it"). CAL O2
-    # armed a two-step handshake whose consumer (cal::O2Sequencer) has never been
-    # instantiated on the board, and CAL DEPTH raised a request flag nothing ever
-    # read; both used to answer OK, which on a rebreather reads as "tared" or
-    # "calibrated". They are refused now, and the air calibration's real verdict
-    # is readable instead of console-only — see the CALAIR entries below and
-    # BENCH.md "Calibration honesty".
+    # Calibration honesty (PLAN 16: `OK` meant "the parser accepted it"). Since
+    # the 2026-11-30 P6 decision `CAL O2` is wired — arm and confirm are real
+    # requests to the control core — so their `OK` replies must be graded as the
+    # receipts they are, with the verdict on `GET CALO2`/`E,*,8,`. This matrix
+    # asks NOTHING that moves gas: it arms, reads the ARMED verdict back, and
+    # never sends `CAL O2 CONFIRM` (that starts enrichment; its leg is the gas
+    # rig in BENCH.md). `CAL DEPTH` was deleted from the grammar the same day:
+    # it does not parse, so the answer is a syntax error, not a refusal.
     ("GET CALAIR", r"^CALAIR,0,0,0,0,0,0,0,0$",
      "nothing calibrated yet: code 0, not a result invented out of a zero"),
-    ("CAL DEPTH", r"^ERR not implemented$", "depth tare refused: nothing consumes it"),
-    ("CAL O2", r"^ERR not implemented$", "O2 calibration refused: no sequencer on the board"),
-    ("CAL O2 CONFIRM", r"^ERR not implemented$", "no phantom two-step arm to confirm"),
+    ("CAL DEPTH", r"^ERR unknown CAL target$",
+     "the deleted verb does not even parse: no dead door kept open"),
+    ("CAL O2", r"^OK CAL O2 ARMED$",
+     "a receipt — armed on the request core; whether the arm passed is a verdict", "dwell:1.5"),
+    ("GET CALO2", r"^CALO2,[14],\d+,000,000,0,0,0$",
+     "the arm's real verdict: 1 armed, or 4 no air point this power-up — never read off the OK"),
     # The warm-up gate is the interesting case: the reply to `CAL AIR` is the same
     # `OK CAL AIR` whether the cells are sampled or refused, so the verdict has to
     # arrive on its own. Under 120 s of uptime the gate refuses, and that refusal
@@ -2567,13 +2571,30 @@ def grade_stream(stream):
                        mask == 0x20,
                        f"mask {mask} names {named or 'nothing'}, want exactly "
                        f"[GF_ORDER]: the matrix inverts the GF pair and nothing else"))
+
+    # CAL O2 on the wire (P6 wired 2026-11-30). The matrix ARMS and never
+    # confirms — no gas rig, no business opening the valve — so the honest
+    # stream carries either no id-8 row at all (arm passed, ARMED is not a
+    # verdict) or exactly one `E,<t>,8,4` (arm refused: no air point). Any
+    # other id-8 value claims an outcome the matrix never asked for: `8,3`
+    # says a span calibration completed on a bench that never opened the
+    # valve, and that is the same ack-with-no-work shape the whole section
+    # exists to catch.
+    o2_rows = [l for l in stream if re.match(r"^E,\d+,8,\d+$", l)]
+    bad = [l for l in o2_rows if l.split(",")[3] != "4"]
+    checks.append(("CAL O2 streamed only arm-refusal verdicts (id 8, value 4)",
+                   len(o2_rows) <= 1 and not bad,
+                   f"id-8 rows {o2_rows[:4]} — the matrix arms once and never "
+                   f"confirms: want none, or one `E,*,8,4`; a DONE/RUNNING row "
+                   f"is a verdict for a run that never happened"))
     return checks
 
 
 # ApplyClamp's bits, in one place: the grader and its lying captures both
 # read this, so a mask named here and a mask printed there cannot drift.
 CLAMP_BITS = [(1, "ALLO_HIGH"), (2, "CUTOFF"), (4, "PULSE_MS"), (8, "DUTY"),
-              (16, "SP_ORDER"), (32, "GF_ORDER"), (64, "BAND_ORDER")]
+              (16, "SP_ORDER"), (32, "GF_ORDER"), (64, "BAND_ORDER"),
+              (128, "CALO2_ORDER")]
 
 
 def selftest_stream():
@@ -2610,6 +2631,20 @@ def selftest_stream():
     # The mask lying quietly: GF_ORDER plus a bit the applier never set.
     res = grade_stream(["E,12,7,3", "E,31,19,33"])
     out.append(("a clamp row with an extra invented bit is refused",
+                any(not ok for _, ok, _ in res), ""))
+
+    # CAL O2 id 8 (2026-11-30). Both directions, graded: an arm refused for
+    # want of an air point is honest and must PASS; a DONE row for a run the
+    # matrix never confirmed must FAIL. The second also proves the row count
+    # is graded, not just the values.
+    res = grade_stream(["E,12,7,3", "E,31,19,32", "E,22,8,4"])
+    out.append(("an honest CAL O2 arm-refusal row passes",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
+    res = grade_stream(["E,12,7,3", "E,31,19,32", "E,40,8,3"])
+    out.append(("a CAL O2 DONE row for a run that was never confirmed is refused",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_stream(["E,12,7,3", "E,31,19,32", "E,40,8,4", "E,52,8,4"])
+    out.append(("two CAL O2 verdict rows for one arm are refused",
                 any(not ok for _, ok, _ in res), ""))
     return out
 

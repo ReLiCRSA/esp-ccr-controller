@@ -227,26 +227,35 @@ void test_diver_intent_survives_across_transports() {
 // cal::O2Sequencer, has never been instantiated on the board), so what has to be
 // shared is the REFUSAL — a handset must not find a working calibration where the
 // phone found none, and neither must find a different wording.
-void test_unimplemented_calibrations_refuse_alike_on_both_transports() {
+void test_cal_family_shared_across_both_transports() {
     std::vector<std::string> out;
     g_out = &out;
     Fix f;
 
+    // CAL O2 is real on both transports (2026-11-30): identical replies, and
+    // the two steps are distinct commands on either side.
     f.web("CAL O2");
-    TEST_ASSERT_TRUE(saw("W:ERR not implemented"));
+    TEST_ASSERT_TRUE(saw("W:OK CAL O2 ARMED"));
+    out.clear();
+    f.handset("CAL O2");
+    TEST_ASSERT_TRUE(saw("H:OK CAL O2 ARMED"));
     out.clear();
     f.handset("CAL O2 CONFIRM");
-    TEST_ASSERT_TRUE(saw("H:ERR not implemented"));
+    TEST_ASSERT_TRUE(saw("H:OK CAL O2"));
+    out.clear();
+    f.web("CAL O2 CONFIRM");
+    TEST_ASSERT_TRUE(saw("W:OK CAL O2"));
+
+    // CAL DEPTH was deleted from the grammar: a syntax error, the same on
+    // both transports — one command surface, one answer.
     out.clear();
     f.handset("CAL DEPTH");
-    TEST_ASSERT_TRUE(saw("H:ERR not implemented"));
+    TEST_ASSERT_TRUE(saw("H:ERR unknown CAL target"));
     out.clear();
     f.web("CAL DEPTH");
-    TEST_ASSERT_TRUE(saw("W:ERR not implemented"));
+    TEST_ASSERT_TRUE(saw("W:ERR unknown CAL target"));
 
-    // The calibration that DOES have a consumer is accepted on both, with the
-    // same reply — the refusal above is a statement about those two commands,
-    // not a blanket "calibration unavailable".
+    // CAL AIR is untouched by all of this.
     out.clear();
     f.web("CAL AIR");
     TEST_ASSERT_TRUE(saw("W:OK CAL AIR"));
@@ -378,7 +387,7 @@ int main() {
     RUN_TEST(test_safe_mode_is_visible_on_the_downlink);
     RUN_TEST(test_the_web_gets_identical_refusals);
     RUN_TEST(test_diver_intent_survives_across_transports);
-    RUN_TEST(test_unimplemented_calibrations_refuse_alike_on_both_transports);
+    RUN_TEST(test_cal_family_shared_across_both_transports);
     RUN_TEST(test_actions_run_inside_the_session_lock);
     RUN_TEST(test_a_web_command_never_steals_the_handset_events);
     RUN_TEST(test_the_histogram_reaches_both_clients_identically);

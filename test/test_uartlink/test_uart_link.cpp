@@ -47,7 +47,7 @@ bool hasLineStarting(const char* prefix) {
 }
 
 struct Hooks {
-    int wifi = 0, calAir = 0, settings = 0, snaps = 0;
+    int wifi = 0, calAir = 0, calO2Arm = 0, calO2Confirm = 0, settings = 0, snaps = 0;
     bool wifiLast = false, saveFails = false, openFails = false;
     int closes = 0, opens = 0;
     // What the dive file was handed, in call order: "E<t>,<id>,<value>" for an
@@ -165,6 +165,8 @@ struct Fixture {
         };
         h.saveSettings = [](void*) { return g_fix && !g_fix->hooks.saveFails; };
         h.onCalAir = [](void*) { if (g_fix) g_fix->hooks.calAir++; };
+        h.onCalO2Arm = [](void*) { if (g_fix) g_fix->hooks.calO2Arm++; };
+        h.onCalO2Confirm = [](void*) { if (g_fix) g_fix->hooks.calO2Confirm++; };
         h.onSettings = [](void*) { if (g_fix) g_fix->hooks.settings++; };
         h.listDives = [](int* slots, uint32_t* mt, uint32_t* seq, int max, void*) {
             if (!g_fix) return 0;
@@ -241,13 +243,27 @@ void test_command_replies_and_hooks_fire() {
     f.send("CAL AIR");
     TEST_ASSERT_EQUAL(1, f.hooks.calAir);
 
-    // CAL DEPTH asks for a depth offset capture nothing performs, so it is
-    // refused and, crucially, no hook fires: a client must not be able to set
-    // in motion a calibration that has no consumer.
+    // CAL O2 is a two-step request (2026-11-30): each step raises exactly its
+    // own hook — the arm flag and the confirm flag are separate on purpose, so
+    // a client that only armed cannot start an enrichment, and the arm gate
+    // (an air point must exist) is decided on the control core, not here.
+    out.clear();
+    f.send("CAL O2");
+    TEST_ASSERT_TRUE(hasLineStarting("OK CAL O2 ARMED"));
+    TEST_ASSERT_EQUAL(1, f.hooks.calO2Arm);
+    TEST_ASSERT_EQUAL(0, f.hooks.calO2Confirm);
+    out.clear();
+    f.send("CAL O2 CONFIRM");
+    TEST_ASSERT_TRUE(hasLineStarting("OK CAL O2"));
+    TEST_ASSERT_EQUAL(1, f.hooks.calO2Confirm);
+
+    // CAL DEPTH no longer parses at all: no hook fires, because there is no
+    // longer anything for a hook to mean.
     out.clear();
     f.send("CAL DEPTH");
-    TEST_ASSERT_TRUE(hasLineStarting("ERR not implemented"));
-    TEST_ASSERT_EQUAL(1, f.hooks.calAir);   // unchanged: no hook fired for it
+    TEST_ASSERT_TRUE(hasLineStarting("ERR unknown CAL target"));
+    TEST_ASSERT_EQUAL(1, f.hooks.calO2Arm);        // unchanged: nothing fired
+    TEST_ASSERT_EQUAL(1, f.hooks.calAir);          // unchanged either
 
     out.clear();
     f.send("auto");

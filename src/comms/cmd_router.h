@@ -74,12 +74,19 @@ public:
         // next action bit added is 1 << 13, never a recycled number: a hook
         // that means something different from what the sender thought is exactly
         // the class of bug the protocol's append-only rule exists to prevent.
+        // 2026-11-30: the O2 half of that decision was reversed by the project
+        // owner — CAL O2 is wired for real, but with NEW bits (13/14) rather
+        // than recycled 5/6. CAL DEPTH is deleted outright: it no longer parses.
         ACT_LOG_LIST = 1 << 9,     // transport streams the dive directory
         ACT_LOG_EXPORT = 1 << 10,  // ...or one dive, logExportIndex()
         ACT_SAFE_ACK = 1 << 11,    // SAFE-mode ACK: the transport restarts
                                    // the controller clean (see setSafeLockout)
         ACT_CLOCK_SET = 1 << 12,   // TIME SET arrived: the transport writes the
                                    // wall clock (this class does not own one)
+        ACT_CAL_O2_ARM = 1 << 13,  // `CAL O2`: arm the span sequencer (ControlTask
+                                   // owns it; the arm can still be refused there
+                                   // for want of an air point — see CalO2Code)
+        ACT_CAL_O2_CONFIRM = 1 << 14,// `CAL O2 CONFIRM`: start the enrichment
     };
 
 
@@ -205,6 +212,9 @@ public:
     /// sampler). Null is allowed and answers `CALAIR,0,...` — "no calibration
     /// since this power-up" — rather than inventing a result.
     void setCalAir(const bridge::CalAir* c) { calAir_ = c; }
+    /// The last CAL O2 verdict, published by ControlTask (see bridge::CalO2):
+    /// `GET CALO2` answers from it over either transport.
+    void setCalO2(const bridge::CalO2* c) { calO2_ = c; }
 
     /// The controller's wall clock, published by whoever owns it (the session).
     /// Null is allowed and reads as "no clock", so a transport that has not
@@ -256,6 +266,7 @@ private:
     void getSpecial(Response& r, const char* key);
     void buildCellsLine(Response& r);
     void buildCalAirLine(Response& r);
+    void buildCalO2Line(Response& r);
     void buildDepthSourceLine(Response& r);
     void buildWifiLine(Response& r);
 
@@ -279,6 +290,7 @@ private:
     uint32_t clockEpoch_ = 0;
     const cellhist::Hist* hist_ = nullptr;
     const bridge::CalAir* calAir_ = nullptr;
+    const bridge::CalO2* calO2_ = nullptr;
     const bridge::DepthSource* depthSrc_ = nullptr;
     uint16_t logExportIdx_ = 0;
 };

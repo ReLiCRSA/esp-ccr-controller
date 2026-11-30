@@ -165,6 +165,53 @@ void test_cross_key_combos_are_clamped_and_reported() {
         TEST_ASSERT_FLOAT_WITHIN(0.001f, 15.0f, cfg.sp.deep1M);
         TEST_ASSERT_FLOAT_WITHIN(0.001f, 40.0f, cfg.sp.deep2M);
     }
+    {   // CAL O2: a target above the abort ceiling would sample at a ppO2 the
+        // run itself calls unacceptable. The target follows the ceiling down.
+        // (These four keys gained their consumer on 2026-11-30; before that a
+        // crossed pair was harmless because nothing read them. Now it is not.)
+        Registry reg = freshReg();
+        set(reg, "CAL_O2_TARGET", "1.00");
+        set(reg, "CAL_O2_MAX_PPO2", "0.90");
+        ctrl::Config cfg = defaultCfg();
+        const uint8_t c = applySettings(reg, cfg);
+        TEST_ASSERT_TRUE(c & comms::CLAMP_CALO2_ORDER);
+        TEST_ASSERT_TRUE_MESSAGE(cfg.calO2.o2TargetBar <= cfg.calO2.o2CeilingBar,
+                                 "CAL O2 run order still crossed after the applier");
+    }
+    {   // CAL O2: a ceiling at or above the injection wall means the injector
+        // will not START pulses before the sequencer's own abort can fire, so
+        // the loop stalls below target and the run dies only on its timeout.
+        // The ceiling is pulled under the wall, the margin the high alarm uses.
+        // The wall is a compile-time constant, not a key — today's registry
+        // ranges make this pair unreachable through SET alone (the ceiling key
+        // stops at 1.10, the wall sits at 1.45), which is worth pinning itself;
+        // the clamp is here for the day either number moves, and the mutated
+        // cfg below is how a moved wall gets graded without waiting for one.
+        Registry reg = freshReg();
+        set(reg, "CAL_O2_MAX_PPO2", "1.10");   // the key's own maximum
+        ctrl::Config cfg = defaultCfg();
+        TEST_ASSERT_TRUE(cfg.calO2.o2CeilingBar < cfg.inj.highWallBar);
+        TEST_ASSERT_EQUAL_UINT8(comms::CLAMP_NONE, applySettings(reg, cfg));
+
+        cfg = defaultCfg();
+        cfg.inj.highWallBar = 1.05f;           // a wall under the ceiling
+        reg = freshReg();
+        set(reg, "CAL_O2_MAX_PPO2", "1.10");
+        const uint8_t c = applySettings(reg, cfg);
+        TEST_ASSERT_TRUE(c & comms::CLAMP_CALO2_ORDER);
+        TEST_ASSERT_TRUE(cfg.calO2.o2CeilingBar < cfg.inj.highWallBar);
+        TEST_ASSERT_TRUE(cfg.calO2.o2TargetBar <= cfg.calO2.o2CeilingBar);
+    }
+    {   // the CAL O2 defaults, the right way round, are not a clamp and land
+        // whole: the first time these keys have ever been read by anything.
+        Registry reg = freshReg();
+        ctrl::Config cfg = defaultCfg();
+        TEST_ASSERT_EQUAL_UINT8(comms::CLAMP_NONE, applySettings(reg, cfg));
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.99f, cfg.calO2.o2Fi);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.95f, cfg.calO2.o2TargetBar);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.00f, cfg.calO2.o2CeilingBar);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 15.0f, cfg.calO2.slopeBandPct);
+    }
 }
 
 void test_mid_dive_setconfig_keeps_the_chains_memory() {
@@ -250,7 +297,7 @@ void test_clamp_verdict_is_readable() {
     static const uint8_t kBits[] = {comms::CLAMP_HIGH_ALARM, comms::CLAMP_CUTOFF,
                                     comms::CLAMP_PULSE_MS, comms::CLAMP_DUTY,
                                     comms::CLAMP_SP_ORDER, comms::CLAMP_GF_ORDER,
-                                    comms::CLAMP_BAND_ORDER};
+                                    comms::CLAMP_BAND_ORDER, comms::CLAMP_CALO2_ORDER};
     for (size_t i = 0; i < sizeof(kBits); i++) {
         const char* n = comms::clampName(kBits[i]);
         TEST_ASSERT_NOT_NULL_MESSAGE(n, "a clamp bit has no name");
@@ -260,9 +307,11 @@ void test_clamp_verdict_is_readable() {
         TEST_ASSERT_NULL(std::strchr(n, ','));
         TEST_ASSERT_NULL(std::strchr(n, ' '));
     }
-    // 1<<7 is not a clamp. An unknown bit must not borrow somebody else's name:
-    // a verdict that names the wrong refusal is worse than one that says nothing.
-    TEST_ASSERT_NULL(comms::clampName(1 << 7));
+    // 1<<8 is not a clamp (1<<7 became one on 2026-11-30 — CALO2_ORDER — which
+    // is why this probes the next free bit, not a frozen one). An unknown bit
+    // must not borrow somebody else's name: a verdict that names the wrong
+    // refusal is worse than one that says nothing.
+    TEST_ASSERT_NULL(comms::clampName(1 << 8));
 
     char line[64];
     TEST_ASSERT_EQUAL_UINT(0u, comms::clampList(comms::CLAMP_NONE, line, sizeof line));

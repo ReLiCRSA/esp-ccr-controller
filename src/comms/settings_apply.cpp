@@ -149,6 +149,33 @@ uint8_t applySettings(const settings::Registry& reg, ctrl::Config& cfg) {
     cfg.deco.ascentRateSlowM = f("ASC_RATE_SLOW");
     cfg.deco.waterDensity = f("WATER_DENSITY");
 
+    // CAL O2 span procedure (2026-11-30: the sequencer gained its consumer, so
+    // these four keys stopped being registry decoration). The per-key ranges
+    // live in the registry; what lives here is the ORDER between them, because
+    // a run that samples below its target or whose ceiling sits above the
+    // injector wall cannot produce an honest second point.
+    cfg.calO2.airRefBar = CAL_AIR_REF_BAR;    // compile-time fact, not a knob
+    cfg.calO2.o2Fi = f("CAL_O2_FI");
+    cfg.calO2.o2TargetBar = f("CAL_O2_TARGET");
+    cfg.calO2.o2CeilingBar = f("CAL_O2_MAX_PPO2");
+    cfg.calO2.slopeBandPct = f("CAL_SLOPE_BAND");
+    if (cfg.calO2.o2TargetBar > cfg.calO2.o2CeilingBar) {
+        // The run would stop sampling at a ppO2 the abort bound already calls
+        // unacceptable: the target follows the ceiling down.
+        cfg.calO2.o2TargetBar = cfg.calO2.o2CeilingBar;
+        clamps |= CLAMP_CALO2_ORDER;
+    }
+    if (cfg.calO2.o2CeilingBar >= cfg.inj.highWallBar) {
+        // Above the injection wall the injector will not START any pulse, so a
+        // ceiling past it means the loop stalls below target and the run only
+        // dies on its timeout. The sequencer's own abort must fire first; same
+        // margin as the high alarm against the wall.
+        cfg.calO2.o2CeilingBar = cfg.inj.highWallBar - 0.05f;
+        clamps |= CLAMP_CALO2_ORDER;
+        if (cfg.calO2.o2TargetBar > cfg.calO2.o2CeilingBar)
+            cfg.calO2.o2TargetBar = cfg.calO2.o2CeilingBar;
+    }
+
     return clamps;
 }
 
@@ -164,6 +191,7 @@ const char* clampName(uint8_t bit) {
         // needs to see that his gradient schedule was the thing refused.
         case CLAMP_GF_ORDER:   return "GF_ORDER";
         case CLAMP_BAND_ORDER: return "BAND_ORDER";
+        case CLAMP_CALO2_ORDER: return "CALO2_ORDER";
         default:               return nullptr;
     }
 }

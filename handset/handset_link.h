@@ -131,6 +131,48 @@ inline const char* calAirText(int code) {
     }
 }
 
+// `CALO2,<code>,<age_s>,<pass>,<fail>,<raw0>,<raw1>,<raw2>` — the span
+// calibration's verdict (added with the 2026-11-30 wiring). Same receipt/verdict
+// split as CalAir: `OK CAL O2 ARMED` and `OK CAL O2` only say the requests
+// landed; the arm gate, the enrichment and the per-cell solver outcomes all
+// arrive here (or as the live `E,<t>,8,<code>` event, whose value is this same
+// `Code` enumeration). `<pass>`/`<fail>` are octal cell masks — the `CELLS,`
+// convention. A cell in `<fail>` kept its OLD calibration: the run ended, but
+// that cell's slope was refused. Codes are append-only.
+struct CalO2 {
+    enum Code {
+        NONE = 0,        // no CAL O2 since this power-up
+        ARMED = 1,       // waiting for `CAL O2 CONFIRM`
+        RUNNING = 2,     // enriching or settling; not a verdict
+        DONE = 3,        // sampled and solved; per-cell verdicts in the masks
+        NOAIR = 4,       // refused at arm: run CAL AIR first
+        NOTARMED = 5,    // refused at confirm: nothing was armed
+        DIVING = 6,      // aborted: a dive started mid-run (bench-only)
+        CEILING = 7,     // aborted: ppO2 passed CAL_O2_MAX_PPO2
+        TIMEOUT = 8,     // aborted: the loop never reached the target
+    };
+    int code;
+    uint32_t ageS;
+    uint8_t passMask;    // bit set = cell's new span point accepted
+    uint8_t failMask;    // bit set = cell kept its old calibration
+    float rawAvg[3];     // raw ADC counts at the O2 point (0: no stored point)
+};
+
+inline const char* calO2Text(int code) {
+    switch (code) {
+        case CalO2::NONE:     return "no span calibration since power-up";
+        case CalO2::ARMED:    return "armed - send CAL O2 CONFIRM";
+        case CalO2::RUNNING:  return "enriching / settling";
+        case CalO2::DONE:     return "span point accepted";
+        case CalO2::NOAIR:    return "refused: no air point (run CAL AIR first)";
+        case CalO2::NOTARMED: return "refused: nothing was armed";
+        case CalO2::DIVING:   return "aborted: a dive started";
+        case CalO2::CEILING:  return "aborted: ppO2 passed the ceiling";
+        case CalO2::TIMEOUT:  return "aborted: the loop never reached the target";
+        default:              return "unknown verdict";
+    }
+}
+
 // `DS,<locked>,<used>,<healthy>,<age_s>,<identity>` — which chip is producing the
 // metres, and whether the control path is taking them from it right now. Ask with
 // `getDepthSource()`; the same facts appear once on the controller's console at
@@ -331,6 +373,7 @@ struct Handlers {
     void (*onDepthSource)(const DepthSource&, void*) = nullptr;
     void (*onWifiState)(const WifiState&, void*) = nullptr;
     void (*onCalAir)(const CalAir&, void*) = nullptr;
+    void (*onCalO2)(const CalO2&, void*) = nullptr;
     // Everything else: CSV export rows (S,/M,), HIST, lines, WebSocket '#'
     // markers, and any line a future controller adds. Observing is optional;
     // ignoring is always safe.
@@ -473,6 +516,22 @@ inline bool parseCalAir(const char* line, CalAir& c) {
     for (int i = 0; i < 3; i++)
         c.rawAvg[i] = n >= 6 + i ? std::strtof(f[5 + i], nullptr) : 0.0f;
     c.warmupLeftS = n >= 9 ? static_cast<uint32_t>(pl(f[8])) : 0u;
+    return true;
+}
+
+inline bool parseCalO2(const char* line, CalO2& c) {
+    if (!starts(line, "CALO2,")) return false;
+    char buf[96];
+    std::strncpy(buf, line, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+    char* f[8];
+    const int n = split(buf, f, 8);
+    if (n < 2) return false;
+    c.code = static_cast<int>(pl(f[1]));
+    c.ageS = n >= 3 ? static_cast<uint32_t>(pl(f[2])) : 0u;
+    c.passMask = n >= 4 ? static_cast<uint8_t>(pmask(f[3])) : 0u;
+    c.failMask = n >= 5 ? static_cast<uint8_t>(pmask(f[4])) : 0u;
+    for (int i = 0; i < 3; i++)
+        c.rawAvg[i] = n >= 6 + i ? std::strtof(f[5 + i], nullptr) : 0.0f;
     return true;
 }
 
@@ -681,6 +740,7 @@ public:
     bool getProof()            { return send("GET PROOF"); }
     bool getFault()            { return send("GET FAULT"); }
     bool getCalAir()           { return send("GET CALAIR"); }
+    bool getCalO2()            { return send("GET CALO2"); }
     bool getHist()             { return send("GET HIST"); }
     bool getSchema()           { return send("GET SCHEMA"); }
     bool set(const char* key, const char* value) {
@@ -697,15 +757,16 @@ public:
     // CAL AIR: the reply is a receipt, not a verdict. Read the outcome with
     // getCalAir(), or watch the live `E,<t>,7,<code>` event.
     bool calAir()              { return send("CAL AIR"); }
-    // Refused by the controller as things stand — `ERR not implemented` — because
-    // nothing on the board performs them: the O2 sequencer has never been
-    // instantiated, and no depth-offset trim exists. The commands stay in the
-    // grammar (so no client has to change when the work lands) and the builders
-    // stay for the same reason, but a handset must NOT draw a green tick from
-    // these replies: show the refusal. There is no two-step arm to cancel.
+    // CAL O2 (wired 2026-11-30): two steps, and the replies are receipts like
+    // CAL AIR's. `CAL O2` asks for the ARM (it can still be refused there for
+    // want of an air point); `CAL O2 CONFIRM` starts the enrichment. Read the
+    // outcome with getCalO2() (`CALO2,...`), or watch `E,<t>,8,<code>`.
     bool calO2Arm()            { return send("CAL O2"); }
     bool calO2Confirm()        { return send("CAL O2 CONFIRM"); }
-    bool calDepth()            { return send("CAL DEPTH"); }
+    // `calDepth()` was deleted 2026-11-30 along with the grammar: no depth
+    // trim exists, none is planned, and the verb no longer parses — the
+    // controller answers `ERR unknown CAL target`. A handset must not grow a
+    // button for it.
     bool testCells()           { return send("TEST CELLS"); }
     bool cellproofOverride()   { return send("CELLPROOF OVERRIDE"); }
     bool diveStart()           { return send("DIVE START"); }
@@ -760,6 +821,8 @@ private:
             Proof p; if (parseProof(line, p)) { callS<Proof>(h_.onProof, p); return; }
         } else if (starts(line, "CALAIR,")) {
             CalAir c; if (parseCalAir(line, c)) { callS<CalAir>(h_.onCalAir, c); return; }
+        } else if (starts(line, "CALO2,")) {
+            CalO2 c; if (parseCalO2(line, c)) { callS<CalO2>(h_.onCalO2, c); return; }
         } else if (starts(line, "FAULT,")) {
             Fault f; if (parseFault(line, f)) { callS<Fault>(h_.onFault, f); return; }
         } else if (starts(line, "L,")) {

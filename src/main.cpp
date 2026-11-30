@@ -170,6 +170,20 @@ static cal::AirCal g_airCal{cal::AirCal::Cfg{
     CAL_AIR_SPREAD_MAX, CAL_AIR_DRIFT_MAX_PS, CAL_AIR_OUTLIER_MAX,
     CAL_AIR_TIMEOUT_MS}};
 
+// CAL O2 span sequencer (cal::O2Sequencer) — the §1 P6 decision, wired
+// 2026-11-30: the same split as AirCal above. The command path only raises a
+// request flag; the arm gate, the enrichment, the ceiling and the solver all
+// run here, in ControlTask, which owns the raw snapshot, the dive state and
+// the valve. Parameters arrive through the applied ctrl::Config (the four
+// CAL_O2_* settings keys, clamped in order by settings_apply). The valve
+// enrichment rides the injector's non-AUTO pulse path — the one the pre-dive
+// solenoid step and `TEST CELLS` already use — so walls, cutoff, duty and gap
+// are enforced where they live, not re-implemented here.
+static cal::O2Sequencer g_o2Seq{cal::Config{}};
+// "no numbers for that verdict": refusals carry no raw point (the record must
+// state the refusal, not invent counts).
+static const float kCalO2NoRaw[3] = {0.0f, 0.0f, 0.0f};
+
 #if PRESSURE_ENABLE
 // Depth lives on its own hardware I2C port (Wire1, pins.h): a wet-harness
 // fault or a latched depth chip can never wedge the bus feeding ppO2, and
@@ -199,6 +213,8 @@ bridge::DiveTotals g_bridgeTotals;
 // for `GET CALAIR`; the terminal verdicts also go out as `E,<t>,7,<code>`.
 // Until 2026-11-24 this fact existed only as console text.
 bridge::CalAir g_calAirStatus;
+// The last CAL O2 verdict, same single-writer discipline (bridge::CalO2).
+bridge::CalO2 g_calO2Status;
 // Which chip owns depth, published by SensorTask (it owns the arbiter and the
 // drivers) and read by `GET DS` on either transport. A copy, not a pointer into
 // the driver: `identity()` is a char array the driver rewrites with snprintf each
@@ -215,6 +231,11 @@ cellhist::Hist g_cellHist;
 // Settings + command surface (referenced by comms/uart2_task.cpp).
 settings::Registry g_settings;
 volatile bool g_calAirRequest = false;
+// CAL O2 request flags (2026-11-30): the command task raises, ControlTask
+// reads/clears — the g_calAirRequest discipline, declared volatile for the
+// same cross-task reason (see session_wiring.cpp).
+volatile bool g_calO2ArmRequest = false;
+volatile bool g_calO2ConfirmRequest = false;
 
 static void setSystemState(HudState s) {
     if (g_systemState == s) return;
@@ -774,6 +795,30 @@ static void surfaceCalAir(uint8_t code, const cal::AirCalOutput& a) {
                       (unsigned long)r.seq, static_cast<unsigned>(code));
 }
 
+static void surfaceCalO2(uint8_t code, const float raw[3]) {
+    logfmt::SurfaceRecord r{};
+    r.id = logfmt::EVT_CAL_O2;
+    // The code, not a boolean, for the same reason as id 7: warm-up-style
+    // refusals, a dive that started under the run, a ceiling breach and a
+    // timeout each call for a different reaction from whoever reads this back.
+    r.value = code;
+    int16_t ir[3] = {0, 0, 0};
+    bool nums = true;
+    for (int i = 0; i < 3; i++)
+        nums = logfmt::countsFromFloat(raw[i], ir[i]) && nums;
+    if (nums)
+        for (int i = 0; i < 3; i++) r.raw[i] = ir[i];
+    // Bounded wait, one pending slot, HB `surfskip=` — identical H2 discipline
+    // to surfaceCalAir above; this writer is the same task.
+    const bool ok = comms::surfaceLogAppendBounded(r) == comms::SURF_WRITTEN;
+    if (!ok)
+        Serial.println("surface: record DEFERRED - store busy (pending retried; "
+                       "a lost record shows as surfskip= on HB)");
+    else
+        Serial.printf("surface: record %lu id 8 value %u\n",
+                      (unsigned long)r.seq, static_cast<unsigned>(code));
+}
+
 static void surfacePredive(bool passed, uint16_t failedStep) {
     logfmt::SurfaceRecord r{};
     r.id = passed ? logfmt::EVT_PREPASS : logfmt::EVT_PREFAIL;
@@ -1166,6 +1211,117 @@ static void controlTask(void*) {
                               (unsigned)a.samples);
             } else if (a.failed) {
                 Serial.printf("cal air: FAILED (%s)\n", a.why);
+            }
+        }
+
+        // CAL O2: the bench span calibration (P6 decision, wired 2026-11-30).
+        // Same split as CAL AIR — the router only raised a request flag; the
+        // arm gate, the enrichment and the per-cell solver run here. The
+        // receipt the client got (`OK CAL O2 ARMED`) can only be honest if
+        // every outcome below reaches the wire too: `GET CALO2` for the
+        // current state, `E,<t>,8,<code>` per verdict, and the surface record.
+        if (g_calO2ArmRequest) {
+            g_calO2ArmRequest = false;
+            g_o2Seq.setConfig(g_controlRules.calO2);  // one generation, at arm
+            g_o2Seq.setAirCal(g_cellCal);             // the arm gate: an air point must exist
+            if (g_o2Seq.arm()) {
+                Serial.println("cal o2: ARMED - send `CAL O2 CONFIRM` to start enrichment");
+                bridge::publishCalO2(g_calO2Status, bridge::CALO2_ARMED, 0, 0,
+                                     nullptr, now, calTSec, g_bridgeEvents);
+            } else {
+                Serial.println("cal o2: REFUSED at arm - no air point this power-up (run CAL AIR)");
+                bridge::publishCalO2(g_calO2Status, bridge::CALO2_NOAIR, 0, 0,
+                                     nullptr, now, calTSec, g_bridgeEvents);
+                surfaceCalO2(bridge::CALO2_NOAIR, kCalO2NoRaw);
+            }
+        }
+        if (g_calO2ConfirmRequest) {
+            g_calO2ConfirmRequest = false;
+            if (g_o2Seq.confirm(now)) {
+                Serial.println("cal o2: enriching - valve paced by the injector's own walls, "
+                               "aborts at CAL_O2_MAX_PPO2 or the clock");
+                bridge::publishCalO2(g_calO2Status, bridge::CALO2_RUNNING, 0, 0,
+                                     nullptr, now, calTSec, g_bridgeEvents);
+            } else {
+                Serial.println("cal o2: REFUSED at confirm - nothing armed");
+                bridge::publishCalO2(g_calO2Status, bridge::CALO2_NOTARMED, 0, 0,
+                                     nullptr, now, calTSec, g_bridgeEvents);
+                surfaceCalO2(bridge::CALO2_NOTARMED, kCalO2NoRaw);
+            }
+        }
+        if (g_o2Seq.state() == cal::O2State::ENRICHING ||
+            g_o2Seq.state() == cal::O2State::SETTLING) {
+            // The air-cal rule applies to the span point too: a stale ADC must
+            // not advance the window, and a tick with no fresh cells pauses
+            // both the sampling AND the gas. The sequencer's wall-clock
+            // patience is unaffected — it measures against in.nowMs, which
+            // keeps running across the skipped ticks.
+            if (sd.cellsFresh) {
+                cal::O2Input oi;
+                oi.diveActive = st.diveActive;
+                // The RAW vote (0.0f when the vote failed) — O2Input's own
+                // contract: a held display value would end the enrich at a
+                // target the loop never reached.
+                oi.votedBar = g_loop->vote().votedPpo2;
+                for (int i = 0; i < 3; i++)
+                    oi.cellsRaw[i] = static_cast<float>(g_ads.raw(i));
+                oi.nowMs = now;
+                const cal::O2Output oo = g_o2Seq.update(oi);
+                if (oo.requestEnrich) g_loop->requestEnrichPulses(1);
+                if (oo.state == cal::O2State::DONE ||
+                    oo.state == cal::O2State::FAILED) {
+                    // A decision is in: any pulse still queued must not fire
+                    // minutes after it (injector.h: cancel, not let-pending).
+                    g_loop->cancelEnrichPulses();
+                    uint8_t code;
+                    // The three FAILED reasons, re-derived from the SAME
+                    // inputs update() saw on this tick, in update()'s own
+                    // interlock order (dive, ceiling, clock) — so the wire
+                    // code and the sequencer's abortReason cannot disagree.
+                    if (oo.state == cal::O2State::DONE)      code = bridge::CALO2_DONE;
+                    else if (oi.diveActive)                  code = bridge::CALO2_DIVING;
+                    else if (oi.votedBar > g_controlRules.calO2.o2CeilingBar)
+                                                             code = bridge::CALO2_CEILING;
+                    else                                     code = bridge::CALO2_TIMEOUT;
+                    uint8_t passMask = 0, failMask = 0;
+                    float rawO2[3] = {0.0f, 0.0f, 0.0f};
+                    if (code == bridge::CALO2_DONE) {
+                        const cal::Cal* solved = g_o2Seq.cal();
+                        for (int i = 0; i < 3; i++)
+                            if (g_controlRules.presentMask & (1u << i)) {
+                                // A cell outside the sanity band KEEPS its old
+                                // calibration (the solver left its entry
+                                // untouched) and is reported bad — a lying
+                                // calibration is worse than an old one.
+                                if (oo.result.verdict[i] == cal::CV_OK) {
+                                    g_cellCal[i] = solved[i];
+                                    passMask |= static_cast<uint8_t>(1u << i);
+                                    rawO2[i] = solved[i].rawO2;
+                                } else {
+                                    failMask |= static_cast<uint8_t>(1u << i);
+                                }
+                            }
+                    }
+                    bridge::publishCalO2(g_calO2Status, code, passMask, failMask,
+                                         rawO2, now, calTSec, g_bridgeEvents);
+                    surfaceCalO2(code, rawO2);
+                    if (code == bridge::CALO2_DONE) {
+                        char p0[16], p1[16], p2[16];
+                        Serial.printf("cal o2: DONE  raw@O2 cell0=%s cell1=%s cell2=%s"
+                                      "  pass 0%03o fail 0%03o (0 = refused cell: no stored point)\n",
+                                      numfmt::fixed(p0, sizeof(p0), rawO2[0], 0),
+                                      numfmt::fixed(p1, sizeof(p1), rawO2[1], 0),
+                                      numfmt::fixed(p2, sizeof(p2), rawO2[2], 0),
+                                      static_cast<unsigned>(passMask),
+                                      static_cast<unsigned>(failMask));
+                    } else {
+                        Serial.printf("cal o2: ABORTED code %u "
+                                      "(dive / ceiling / clock - see CALO2 codes)\n",
+                                      static_cast<unsigned>(code));
+                    }
+                } else if (oo.state == cal::O2State::SETTLING) {
+                    Serial.println("cal o2: at target - settling before the sample");
+                }
             }
         }
 
@@ -1988,6 +2144,7 @@ void setup() {
             if (comms::initSession(*g_loop, g_settings, g_bridgeTel, g_bridgeEvents)) {
                 comms::session().setHist(&g_cellHist);
                 comms::session().setCalAir(&g_calAirStatus);
+                comms::session().setCalO2(&g_calO2Status);
                 comms::session().setDepthSource(&g_depthSrc);
                 comms::session().setSafeLockout(true);
                 if (!comms::startUart2Task())
@@ -2005,6 +2162,7 @@ void setup() {
     } else {
         comms::session().setHist(&g_cellHist);   // GET HIST over either client
         comms::session().setCalAir(&g_calAirStatus);   // GET CALAIR: ControlTask's verdict
+        comms::session().setCalO2(&g_calO2Status);     // GET CALO2: the same, for the span point
         comms::session().setDepthSource(&g_depthSrc);  // GET DS: SensorTask owns the slot
         if (!comms::startUart2Task())
             Serial.println("** uart2 session NOT started (task create failed)");

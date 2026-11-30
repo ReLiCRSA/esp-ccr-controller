@@ -143,7 +143,8 @@ canvas{width:100%;height:180px;background:#0e141b;border:1px solid var(--line);b
 </section>
 <section id="v-check">
   <div class="card"><div id="pre"></div><div class="hint" id="cellline"></div>
-    <div class="hint" id="calline"></div></div>
+    <div class="hint" id="calline"></div>
+    <div class="hint" id="o2line"></div></div>
   <div class="card">
     <button class="act big" data-c="CHECK">Run pre-dive checks</button>
     <button class="act" data-c="TEST CELLS">Test cells</button>
@@ -160,12 +161,20 @@ canvas{width:100%;height:180px;background:#0e141b;border:1px solid var(--line);b
   <div class="card"><fieldset><legend>Calibration</legend>
     <div class="hint">Air is mandatory and runs on the board: press CAL AIR, then read the
       verdict below &#8212; it says whether the cells were sampled, refused while still
-      warming up, or failed, and with what raw numbers. The O&#8322; point (a sealed loop
-      enriched to <span id="o2fi">0.99</span>) and the depth tare are <b>not implemented in
-      this firmware</b>: asking them answers &#8220;not implemented&#8221;, so no button here
-      pretends otherwise.</div>
+      warming up, or failed, and with what raw numbers. The O&#8322; span point is a
+      two-step bench procedure: arm it with CAL O2, then start it with CAL O2 CONFIRM.
+      The board paces the valve (its own walls, cutoff and duty apply) until the loop
+      reaches CAL_O2_TARGET, samples the raw cells there against the known feed gas
+      CAL_O2_FI, and reports each cell: accepted, or refused and <b>kept on its old
+      calibration</b> when its slope lands outside the sanity band. There is no depth
+      tare and no CAL DEPTH command: the depth chain is proven by the pre-dive DEPTH
+      health step and needs no trim, so the verb was deleted from the grammar rather
+      than left refusing.</div>
     <button class="act" data-c="CAL AIR">CAL AIR</button>
     <button class="act" data-c="GET CALAIR">CAL AIR status</button>
+    <button class="act" data-c="CAL O2">CAL O2 (arm)</button>
+    <button class="act" data-c="CAL O2 CONFIRM">CAL O2 CONFIRM</button>
+    <button class="act" data-c="GET CALO2">CAL O2 status</button>
   </fieldset></div>
 </section>
 <section id="v-hist">
@@ -204,7 +213,7 @@ canvas{width:100%;height:180px;background:#0e141b;border:1px solid var(--line);b
 "use strict";
 var $=function(id){return document.getElementById(id)};
 var view="status", sock=null, outq=[], busy=null, lastRx=0, bootMs=0, tries=0;
-var T=null, D=null, CELLS=null, PROOF=null, PRE=null, FAULT=null, CALAIR=null, WIFI=null;
+var T=null, D=null, CELLS=null, PROOF=null, PRE=null, FAULT=null, CALAIR=null, CALO2=null, WIFI=null;
 var SCHEMA=[], VALS={}, diveActive=false;
 
 function toast(msg,kind){
@@ -320,6 +329,7 @@ function connect(){
     else if(f[0]==="PROOF") { PROOF=f; state(); }
     else if(f[0]==="PRE") { PRE=f; check(); }
     else if(f[0]==="CALAIR") { CALAIR=f; check(); }
+    else if(f[0]==="CALO2") { CALO2=f; check(); }
     else if(f[0]==="FAULT") { FAULT=f; state(); }
     else if(f[0]==="WIFI") { WIFI=f; state(); }
     else if(f[0]==="E") {
@@ -336,9 +346,13 @@ function eventName(id,val){
   if(id===7){var ca=["no calibration yet","sampling","calibrated","refused: cells still warming up",
                      "aborted: a dive started","failed: cells never settled","failed: no cells fitted"];
              return "CAL AIR: "+(ca[val]||("code "+val));}
+  if(id===8){var co=["no span calibration yet","armed","running",
+                     "span point accepted","refused: no air point","refused: nothing armed",
+                     "aborted: a dive started","aborted: ppO2 ceiling","aborted: timeout"];
+             return "CAL O2: "+(co[val]||("code "+val));}
   if(id===19){var c=["alarm over wall","cutoff margin","pulse width","duty window",
-                     "setpoint order","GF order","band order"];
-              var s=[];for(var b=0;b<7;b++)if(val&(1<<b))s.push(c[b]);
+                     "setpoint order","GF order","band order","calo2 order"];
+              var s=[];for(var b=0;b<8;b++)if(val&(1<<b))s.push(c[b]);
               return "settings clamped: "+(s.length?s.join(", "):("mask "+val));}
   var n={3:"mode",4:"setpoint",5:"cell excluded",6:"cell rejoin",7:"CAL AIR",8:"CAL O2",
          9:"cell proof PASS",10:"cell proof FAIL",11:"clamp ON",12:"clamp OFF",
@@ -464,7 +478,28 @@ function check(){
     $("calline").innerHTML='<span class="pill'+(kind?" on "+kind:"")+'">air cal: '+st+
                            '</span><span class="hint">'+det+'</span>';
   } else $("calline").innerHTML='<span class="hint">air calibration: no answer from the controller yet</span>';
+  // The span calibration's verdict, same reason: the button replies only say the
+  // request landed. Octal masks are cell bits (0..2), the same convention as the
+  // cell-test line; a refused cell keeps its old calibration and is named here.
+  if(CALO2){
+    var c2=+CALO2[1];
+    var st2=CALO2W[c2]||("code "+c2);
+    var kind2=c2===3?"ok":(c2===0||c2===1||c2===2)?"":"bad";
+    if(c2===3&&+CALO2[4]) kind2="warn";   // accepted, but some cell was refused
+    var det2="";
+    if(c2===3) det2=" raw at point "+CALO2[5]+"/"+CALO2[6]+"/"+CALO2[7]+
+                    "  accepted "+CALO2[3]+"  refused "+CALO2[4]+
+                    "  &#8212; "+CALO2[2]+"s ago";
+    else if(c2!==0&&c2!==1&&c2!==2) det2=" &#8212; "+CALO2[2]+"s ago";
+    $("o2line").innerHTML='<span class="pill'+(kind2?" on "+kind2:"")+'">o2 cal: '+st2+
+                          '</span><span class="hint">'+det2+'</span>';
+  } else $("o2line").innerHTML='<span class="hint">o2 span calibration: no answer from the controller yet</span>';
 }
+var CALO2W=["no span calibration since power-up","armed &#8212; press CAL O2 CONFIRM",
+            "enriching / settling","span point accepted",
+            "refused: no air point this power-up (run CAL AIR first)",
+            "refused: nothing was armed","aborted: a dive started mid-run",
+            "aborted: ppO2 passed CAL_O2_MAX_PPO2","aborted: the loop never reached the target"];
 
 // ---- settings -------------------------------------------------------------
 function buildSettings(){

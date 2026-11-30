@@ -132,7 +132,11 @@ tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ru
                                  # shape has no dive edge, and that a five-field `HEAP,` answer
                                  # is refused where the six-field published shape is asked,
                                  # air-calibration fixtures that plant the stale-refusal
-                                 # window
+                                 # window, and since the 2026-11-30 `CAL O2` wiring the
+                                 # id-8 stream fixtures (an arm-refusal row passes; a
+                                 # DONE row for a run that was never confirmed, and two
+                                 # verdict rows for one arm, are refused). Re-counted
+                                 # 2026-11-30: 230 cases.
 tools/.../python tools/web_probe.py --handset /dev/ttyACM1 --dive-cycle --export-lock
                                  # 83 checks (2026-11-28). 4 failures, all of them the
                                  # transport-comparison desync recorded as docs/REVIEW.md
@@ -170,8 +174,13 @@ tools/.../python tools/web_probe.py --handset /dev/ttyACM1
                                   # logs/p12_webprobe_pairing_b_20261129.log
  tools/.../python tools/web_probe.py --selftest  # dive-identity + scrub + page +
                                   # surface-log + export-lock + transport-comparison +
-                                  # memory graders, no board: 126 cases (was 121
-                                  # before §1 P15). The
+                                  # memory graders, no board: 136 cases (126 before the
+                                  # 2026-11-30 `CAL O2` wiring: three page lies — arm
+                                  # button gone, `GET CALO2` gone, verdict rendered as a
+                                  # bare number — the deleted `CAL DEPTH` verb coming
+                                  # back as a button, and the scrubber's CALO2 age
+                                  # exception proved narrow: age apart agrees, a
+                                  # different verdict code is red). The
                                   # transport cases drive the whole phase against a
                                   # scripted board that answers per client and can be
                                   # told to answer late or to hand a window the
@@ -1520,20 +1529,29 @@ convention the browser page already follows; it changes no control state.
 ### Calibration honesty: the reply is a receipt, so the verdict is its own row
 
 `hw_accept.py` asks the calibration questions on the handset link and fails if the
-machine implies work it did not do:
+machine implies work it did not do. The 2026-11-30 P6 decision changed the
+vocabulary here — `CAL O2` is wired and `CAL DEPTH` no longer parses — so the
+matrix now reads:
 
 ```
 GET CALAIR        -> CALAIR,0,0,0,0,0,0,0,0     (nothing asked: code 0, not a result)
-CAL DEPTH         -> ERR not implemented        (no consumer, so refused)
-CAL O2            -> ERR not implemented
-CAL O2 CONFIRM    -> ERR not implemented        (no two-step arm to confirm)
+CAL DEPTH         -> ERR unknown CAL target     (deleted from the grammar: it does not parse)
+CAL O2            -> OK CAL O2 ARMED            (a receipt: the arm's gate is on the control core)
+GET CALO2         -> CALO2,1,<age>,000,000,0,0,0   (armed)  or
+                     CALO2,4,<age>,000,000,0,0,0   (refused: no air point this power-up)
 CAL AIR           -> OK CAL AIR                 (a receipt: nothing is claimed here)
 GET CALAIR        -> CALAIR,3,<age>,0,0,0,0,0,<left>   (refused: still warming up)
 ```
 
 plus two checks over the **whole** handset stream rather than one reply: an
 unsolicited `E,<t>,7,3` row must have arrived, and no `E,<t>,7,2` (which would
-claim a calibration that was refused). The console watch adds the counterpart —
+claim a calibration that was refused). And since 2026-11-30 the id-8 rule: the
+matrix arms `CAL O2` but never confirms it — no gas rig, no business opening
+the valve — so the stream may carry no id-8 row at all (ARMED is not a verdict)
+or exactly one `E,<t>,8,4` (arm refused: no air point). A `CALO2` `DONE` row
+for a run that was never confirmed reddens the run; `--selftest` plants that
+lie and three near-misses (`E,*,8,3`, and two verdict rows for one arm).
+The console watch adds the counterpart —
 `cal air: REFUSED` must appear there too, and `cal air: sampling` must not follow
 the refused request. Two records of one event that cannot disagree is the whole
 point of the change.
@@ -1571,12 +1589,56 @@ verdict rather than inferred from the verdict's own code. `--selftest`'s calibra
 fixtures plant that exact stale sequence; the fix is C1 in
 `logs/p12_mutation_20261129.log`, which reddens again when the stale break comes back.
 
-`web_probe.py` compares the refusals and `GET CALAIR` across the two transports
-byte for byte, and it fails the run if the served page still offers a button for
-`CAL O2` or `CAL DEPTH`: a control that does nothing on a machine that dives is a
-fault, so the page carries `CAL AIR` plus `CAL AIR status` and shows the verdict
-in words. It leaves the cells calibrated until the next reset, which changes what
+`web_probe.py` compares the calibration grammar across the two transports byte
+for byte — `CAL DEPTH`'s syntax error, `CAL O2`'s and `CAL O2 CONFIRM`'s
+receipts, `GET CALAIR`'s verdict, and `GET CALO2` with its one age field
+excepted — and it fails the run if the served page offers the deleted
+`CAL DEPTH` verb, or offers `CAL O2` arm/confirm without a `GET CALO2` read, or
+reads the span verdict code without words for it. It leaves the cells
+calibrated until the next reset, which changes what
 the pre-dive list says — expect that, do not chase it.
+
+### The span calibration's own leg (`CAL O2`, owed — needs the gas rig)
+
+Wired on 2026-11-30 (§4.6): the arm, the enrichment through the injector's own
+non-AUTO pulse path, the settling window, the ceiling abort and the per-cell
+slope solver all run on the control core, and every one of them is host-tested.
+What is NOT tested is the physics: no bench leg has yet put 99 % O2 past a live
+cell and graded the solved slope. That leg needs the solenoid/gas rig, and it
+is the reason §1's P6 closed into §4.6 rather than staying open: the code half
+is done and graded, the gas half is a bench item with parts owed (P7 family).
+
+The leg, when the rig is back:
+
+1. Warm the cells out (≥120 s), run `CAL AIR` to a `CALAIR,2,0,12,…` verdict —
+   the arm gate refuses without an air point (`CALO2,4`), and that refusal is
+   itself graded, by `hw_accept.py`'s matrix.
+2. `CAL O2` → `OK CAL O2 ARMED`, then `GET CALO2` → `CALO2,1,…`. The receipt
+   is never the evidence; the verdict row is.
+3. `CAL O2 CONFIRM` → `OK CAL O2`, open the gas. The console says
+   `cal o2: enriching`; the watch must see the ppO2 climbing with the injector
+   staying inside its own walls (duty, cutoff, `INJ_HIGH_WALL_BAR`) — this is
+   the pulse path `test_loop`'s `test_enrich_pulses_run_outside_auto_and_cancel_drains`
+   pins on the host, seen on metal.
+4. The verdict must arrive unprompted as `E,<t>,8,3` and as
+   `CALO2,3,0,<pass>,<fail>,<raw0>,<raw1>,<raw2>` with the raws at the O2
+   point, and the same numbers on the console, and a `SURFACE` record (id 8)
+   readable through `GET /surface.csv`.
+5. Acceptance bands are the firmware's, not the bench's improvisation: each
+   cell's new slope must sit within `CAL_SLOPE_BAND` (15 %) of the old one and
+   the cell must have risen at least 30 % between the air and O2 points, or the
+   solver refuses it — `<fail>` names it, its old calibration survives, and its
+   `<rawN>` reads 0. A run whose loop ppO2 crossed `CAL_O2_MAX_PPO2` must
+   return `CALO2,7`, not `CALO2,3` with numbers: an abort that reports numbers
+   is the ack-with-no-work shape again.
+6. Refuse it on purpose once: swap one cell out mid-run and expect `CALO2,3`
+   with one bit in `<fail>` and that cell keeping its OLD calibration — the
+   half-committed commit is the point of the per-cell masks, and nothing else
+   on the bench proves it.
+
+Until that leg has been run, the honest statement about `CAL O2` on this bench
+is "wired and host-tested, gas-unproven" — the same sentence style the depth
+legs used before C3-a, and for the same reason.
 
 ### The surface log: a verdict that outlives the moment (`--predive`, `--selftest`)
 
@@ -2072,14 +2134,18 @@ Wiring:
       surface, depth is 0.04 m whether the port is open to the room or taped
       shut. Do it over the handset, not by eye: `/tmp`-style observers aside,
       the check is that `T,` depth moves AND the setpoint tier follows it.
-- [ ] Then `CAL DEPTH` (surface tare) and re-check the pre-dive list.
-      **The tare belongs to sensor+package**: after any sensor swap, re-tare.
-      It still answers `ERR not implemented` — now that a sensor exists, the
-      tare has a consumer and lands with one. The offset it must remove is
-      measured, not guessed: `SURFACE_PRESSURE_BAR` is a fixed 1013.0 hPa while
-      this bench sits at 1016.7 hPa, so a correct build reads **0.04 m at the
-      surface** (it was 0.04 m on the wire all through the squeeze test). Any
-      surface check needs a tolerance (±0.5 m), not "exactly zero".
+- [x] ~~Then `CAL DEPTH` (surface tare) and re-check the pre-dive list.~~
+      **Deleted 2026-11-30 (§1 P6, §4.6 of REVIEW.md): no depth trim was ever
+      built and none is planned.** The depth chain is proven healthy by the
+      pre-dive DEPTH step and by the squeeze test above — neither needs an
+      offset. If an offset ever earns a consumer, it arrives as a NEW verb with
+      new action bits: `CAL DEPTH` is gone from the grammar (`ERR unknown
+      CAL target`) and its old bits 5..8 stay retired, so the name cannot come
+      back meaning something else. The observation under the old item stays
+      true and worth knowing: `SURFACE_PRESSURE_BAR` is a fixed 1013.0 hPa
+      while this bench sits at 1016.7 hPa, so a correct build reads **0.04 m
+      at the surface** — every surface depth check needs a tolerance (±0.5 m),
+      not "exactly zero".
 
 **Depth was overstated 1000×, and the sensor fitting is what exposed it
 (fixed 2026-11-24).** The day the LPS28DFW first went live, the handset read

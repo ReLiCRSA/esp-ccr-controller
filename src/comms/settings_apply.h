@@ -41,6 +41,8 @@ enum ApplyClamp : uint8_t {
     CLAMP_SP_ORDER = 1 << 4,    // setpoints re-sorted shallow -> deep
     CLAMP_GF_ORDER = 1 << 5,    // GF_LOW above GF_HIGH: gradient schedule inverted
     CLAMP_BAND_ORDER = 1 << 6,  // D1 above D2: the ladder's depth bands crossed
+    CLAMP_CALO2_ORDER = 1 << 7, // CAL O2 run order: target/ceiling crossed, or
+                                // the ceiling not below the injection wall
 };
 
 uint8_t applySettings(const settings::Registry& reg, ctrl::Config& cfg);

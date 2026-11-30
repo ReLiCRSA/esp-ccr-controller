@@ -167,6 +167,23 @@ void publishCalAirRefused(CalAir& out, uint8_t code, uint32_t warmupLeftS,
     if (!ring.push({tSec, logfmt::EVT_CAL_AIR, code})) ring.noteDropped();
 }
 
+void publishCalO2(CalO2& out, uint8_t code, uint8_t passMask, uint8_t failMask,
+                  const float rawAvg[3], uint32_t nowMs, uint32_t tSec,
+                  EventRing& ring) {
+    if (rawAvg)
+        for (int i = 0; i < 3; ++i) out.rawAvg[i] = rawAvg[i];
+    else
+        for (int i = 0; i < 3; ++i) out.rawAvg[i] = 0.0f;
+    out.passMask = passMask;
+    out.failMask = failMask;
+    out.atMs = nowMs;
+    out.code = code;   // last: a reader that sees the verdict sees its numbers
+    const bool verdict = code != CALO2_ARMED && code != CALO2_RUNNING;
+    if (verdict) {
+        if (!ring.push({tSec, logfmt::EVT_CAL_O2, code})) ring.noteDropped();
+    }
+}
+
 void publishClampVerdict(uint16_t mask, uint32_t tSec, EventRing& ring) {
     // Zero means "the applier changed nothing", which is not an event; the
     // latch and this function agree that no row is written for it.

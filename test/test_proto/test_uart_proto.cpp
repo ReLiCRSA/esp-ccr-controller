@@ -61,6 +61,15 @@ void test_two_step_cal_confirm() {
     TEST_ASSERT_EQUAL_UINT8(CalAction::O2, c.cal);
     c = parsed("CAL O2 CONFIRM");       // execute step
     TEST_ASSERT_EQUAL_UINT8(CalAction::O2_CONFIRM, c.cal);
+
+    // `CAL DEPTH` was dropped from the grammar 2026-11-30 (P6: the depth trim
+    // was never built and none is planned): it does not parse at all, so the
+    // controller answers a syntax error rather than keeping a dead door open.
+    Command bad;
+    const char* err = nullptr;
+    TEST_ASSERT_FALSE(proto::parseCommand("CAL DEPTH", bad, &err));
+    TEST_ASSERT_NOT_NULL(err);
+    TEST_ASSERT_EQUAL_STRING("unknown CAL target", err);
 }
 
 void test_compound_commands() {

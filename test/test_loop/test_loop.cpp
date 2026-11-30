@@ -119,6 +119,54 @@ struct Plant {
 
 }  // namespace
 
+// The CAL O2 enrichment path ControlTask uses (2026-11-30): the valve must
+// answer OUTSIDE AUTO — this is a bench procedure run before any dive exists —
+// through the injector's own test-pulse rules, and cancel must genuinely
+// drain: a pulse queued at the verdict must not fire a minute later.
+void test_enrich_pulses_run_outside_auto_and_cancel_drains() {
+    Config cfg = benchCfg();
+    Loop loop{cfg};
+    uint32_t now = 0;
+
+    // No dive, no AUTO: the normal-control path must be injecting nothing.
+    feed(loop, now, 0.21f, 0.0f, 2.0f);
+    const uint32_t before = loop.pulseCount();
+
+    // One request per control tick, as ControlTask's CAL O2 block does.
+    for (int i = 0; i < 30; i++) {
+        loop.requestEnrichPulses(1);
+        feed(loop, now, 0.21f, 0.0f, 0.1f);
+    }
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(before, loop.pulseCount(),
+        "CAL O2 enrichment asked for gas outside AUTO and the valve stayed shut");
+
+    // The walls still own it: at a ppO2 past the high wall the queued pulses
+    // must not fire (this is the same interlock that governs TEST CELLS).
+    Config cfg2 = benchCfg();
+    Loop hi{cfg2};
+    uint32_t now2 = 0;
+    feed(hi, now2, 1.50f, 0.0f, 2.0f);
+    const uint32_t hiBefore = hi.pulseCount();
+    for (int i = 0; i < 10; i++) {
+        hi.requestEnrichPulses(1);
+        feed(hi, now2, 1.50f, 0.0f, 0.1f);
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(hiBefore, hi.pulseCount(),
+        "enrichment pulses fired at/above the injection high wall");
+
+    // Cancel at the verdict: queue a batch, cancel it, and no pulse from that
+    // batch may appear later.
+    Config cfg3 = benchCfg();
+    Loop c{cfg3};
+    uint32_t now3 = 0;
+    feed(c, now3, 0.21f, 0.0f, 2.0f);
+    const uint32_t b3 = c.pulseCount();
+    c.requestEnrichPulses(4);
+    c.cancelEnrichPulses();
+    feed(c, now3, 0.21f, 0.0f, 10.0f);
+    TEST_ASSERT_EQUAL_UINT32(b3, c.pulseCount());
+}
+
 // Safety rule the ControlTask relies on: a vote built from frozen samples is
 // not a measurement, and the valve must stay shut on it.
 void test_stale_sensors_stop_injection() {
@@ -911,6 +959,7 @@ void test_the_row_written_in_a_failed_vote_holds_the_number_and_marks_it() {
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_stale_sensors_stop_injection);
+    RUN_TEST(test_enrich_pulses_run_outside_auto_and_cancel_drains);
     RUN_TEST(test_output_fuse_cuts_a_valve_that_will_not_close);
     RUN_TEST(test_auto_refused_until_pre_dive_passes);
     RUN_TEST(test_unresponsive_cell_fails_the_cell_test);

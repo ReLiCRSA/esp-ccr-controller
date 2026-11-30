@@ -462,18 +462,47 @@ SOLENOID step (no pressure source to show a rise), which keeps `AUTO` refused by
 the witness now waits on the pressure rig, not on power.
 
 
-### P6 — calibration sequencers: implemented, tested, and unreachable
+### P6 — calibration sequencers: implemented, tested, and unreachable — **closed, 2026-11-30 (the gas leg is owed, in BENCH.md)**
 
-`cal::O2Sequencer` is instantiated nowhere (confirmed by grep over `src/main.cpp` and
-`src/comms/`), `CAL O2` and `CAL DEPTH` answer `ERR not implemented`
-(`src/comms/cmd_router.cpp`), and `test_designwire` now pins that the design sheet shows
-the refusal rather than a success — so no UI can be built against a promise the firmware
-does not keep. This is a feature decision, not a defect: it stays open because the code
-exists, is host-tested, and does nothing.
+The decision, taken 2026-11-30 and executed the same day: **wire `CAL O2` as
+it stands, delete `CAL DEPTH`.** The finding above — a host-tested `cal::O2Sequencer`
+instantiated nowhere, and two commands answering `ERR not implemented` — is
+gone, and both halves were settled rather than half-fixed:
 
-**To close it:** decide — instantiate it behind a real command with its own acceptance
-leg, or delete the driver. Either way update `test_designwire`, which currently asserts
-the refusal.
+* `CAL O2` / `CAL O2 CONFIRM` reach `g_o2Seq` in ControlTask (`src/main.cpp`,
+  the AirCal pattern: the router raises a request flag, the control core owns
+  the arm gate, the enrichment and the solver). The verdict travels three ways
+  — `GET CALO2` (`CALO2,<code>,<age_s>,<pass>,<fail>,<raw0>,<raw1>,<raw2>`,
+  masks octal like `CELLS,`), the `E,<t>,8,<code>` event (id 8, previously
+  documented reserved), and a `SURFACE` record with id 8. The four settings
+  keys `CAL_O2_FI`, `CAL_O2_TARGET`, `CAL_O2_MAX_PPO2`, `CAL_SLOPE_BAND`
+  stopped being registry decoration: `settings_apply` reads them and owns a
+  new cross-key clamp, `CALO2_ORDER` (bit 7 of the id-19 mask — target ≤
+  ceiling < injection wall − 0.05, graded in `test_apply`). Enrichment rides
+  the injector's own non-AUTO test-pulse path, walls/cutoff/duty/gap enforced
+  there, pinned by `test_loop`'s
+  `test_enrich_pulses_run_outside_auto_and_cancel_drains`.
+* `CAL DEPTH` is deleted: enumerator, handset builder, grammar case and docs.
+  It now answers `ERR unknown CAL target` — the `PULSE` precedent (§8 of the
+  protocol spec): a verb with no consumer and no plan does not keep a door
+  open. The depth chain's health is proven by the pre-dive DEPTH step, which
+  is a sensor-health check and was never this command.
+* The wire stayed append-only: action bits 13/14, never the retired 5/6 (the
+  2026-11-24 refusal, recorded in §4.6 and the spec's changelog, is why those
+  are burnt); event id 8 existed already and flipped from reserved to live;
+  `design/handset-screen/` traded its `cal-unsupported` panel for `cal-o2-ok`
+  and `test_designwire` flipped from "the mock must show the refusal" to "the
+  mock must show the real grammar, and no panel may show `CAL DEPTH`".
+
+**What this does NOT claim:** no bench has ever put 99 % O2 past a live cell
+and graded the solved slope. That leg — six steps, written down — is in
+BENCH.md, "The span calibration's own leg", and it belongs to the P7 family:
+parts, not code. The honest sentence about `CAL O2` on this bench is *wired and
+host-tested, gas-unproven*. Anchors: `test_router`, `test_proto`,
+`test_uartlink`, `test_session`, `test_handset`, `test_designwire`,
+`test_apply`, `test_loop` (all green 2026-11-30, native and native_o2, 502
+cases), plus `hw_accept.py --selftest` and `web_probe.py --selftest`, which
+grade the new grammar in both directions.
 
 
 ### P7 — C3 bench items, never done
@@ -2897,12 +2926,34 @@ untrustworthy (§1 P1). Trimming a divider ratio to make a saturated ADC look pl
 would destroy the only evidence there is about which side of the divider the 5 V is on.
 The knob is untouched until BENCH.md C3-c is done with a meter.
 
-### 4.6 `CAL O2` / `CAL DEPTH` — the refusal is the feature for now (Round D item 5)
+### 4.6 `CAL O2` / `CAL DEPTH` — the refusal was the feature for now, and "now" ended 2026-11-30 (Round D item 5)
 
-`test_designwire` was made to assert that the design sheet shows `ERR not implemented`.
-That is a decision: a graded mock wire line that shows a refusal cannot be mistaken for a
-promise. Implementing the sequencer is a feature decision, open as §1 P6, and whichever way
-it goes, `test_designwire` has to change with it.
+Two decisions live here, and the older one is kept on purpose because it is
+why the wire looks the way it does.
+
+**2026-11-24 — refuse, do not ack.** `CAL O2` and `CAL DEPTH` had answered
+`OK CAL O2 ARMED` / `OK CAL DEPTH` while nothing on the board performed them:
+the sequencer was host-tested and never instantiated, and the depth command
+raised a request flag no code read. On a rebreather an `OK` there reads as
+"calibrated", so both were changed to `ERR not implemented`, and
+`test_designwire` was made to assert that the design sheet shows the refusal —
+a graded mock line that shows a refusal cannot be mistaken for a promise. That
+is why the retired action bits 5..8 are burnt and the 2026-11-30 arm/confirm
+bits are 13/14: a client that once saw `OK` for those commands must not be
+able to see it again for a different meaning.
+
+**2026-11-30 — wire one, delete the other (§1 P6).** `CAL O2` is instantiated
+in ControlTask and answers with real receipts and real verdicts
+(`GET CALO2`, `E,<t>,8,<code>`, a surface record), the four `CAL_O2_*`/
+`CAL_SLOPE_BAND` keys gained a consumer and a clamp, and the design sheet now
+shows the working grammar (`cal-o2-ok`; `cal-unsupported` was deleted, not
+repainted — a panel whose subject no longer parses should not survive as a
+file). `CAL DEPTH` stays refused, one step further: it no longer parses at all
+(`ERR unknown CAL target`), because no depth trim was ever built and none is
+planned — the pre-dive DEPTH step is the health check, and the depth chain runs
+uncalibrated by design. Both halves, the anchors, and the one thing still not
+witnessed (the gas: nine lines in BENCH.md's "The span calibration's own leg")
+are under §1 P6's closed entry.
 
 ### 4.7 Human-readable labels in the web Settings page — investigated, **not doing it**
 

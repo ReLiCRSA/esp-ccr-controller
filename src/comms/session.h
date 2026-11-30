@@ -77,6 +77,8 @@ public:
     /// `GET CALAIR` answers from it over either transport. Null answers code 0,
     /// "no calibration since this power-up".
     void setCalAir(const bridge::CalAir* c) { if (router_) router_->setCalAir(c); }
+    /// The last CAL O2 verdict (see bridge::CalO2): `GET CALO2` answers from it.
+    void setCalO2(const bridge::CalO2* c) { if (router_) router_->setCalO2(c); }
 
     /// Wall clock source for `GET TIME` (see comms/wallclock.h). Optional: with
     /// no clock wired up the answer is epoch 0, meaning "there is no clock",

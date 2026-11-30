@@ -173,10 +173,29 @@ Those raw ADC counts are the useful part: they tell an installer whether a cell
 is dead (no counts), fouled (counts but huge spread) or fine. `hs::CalAir::OK` is
 the only code that means the ppO2 readings on the display can be trusted.
 
-`CAL O2` and `CAL DEPTH` are refused by the controller (`ERR not implemented`)
-because nothing on the board performs them yet; the builders exist so your code
-keeps compiling when it does. A button for either must show the refusal — a
-"calibrated" tick from `onOk` would be a lie about the machine.
+`CAL O2` is wired since 2026-11-30, and its two replies are receipts exactly
+like `CAL AIR`'s — `OK CAL O2 ARMED` and `OK CAL O2` only say a request landed.
+The verdict is the `CALO2,` line or the `E,<t>,8,<code>` event, and a
+`DONE` verdict can still be half a lie to draw green: `passMask`/`failMask` say
+which cells accepted the new span point and which **kept their old
+calibration**, and a refused cell's `rawAvg` reads 0.
+
+```cpp
+h.onCalO2 = [](const hs::CalO2& c, void*) {
+    show(hs::calO2Text(c.code));                 // words, not a bare code
+    if (c.code == hs::CalO2::DONE && c.failMask)
+        show("some cells refused - they kept their old calibration");
+};
+hsLink.calO2Arm();        // receipt only — the arm can still be refused (code 4)
+hsLink.calO2Confirm();    // receipt only — this is the step that opens the valve
+hsLink.getCalO2();        // the verdict, on demand; the E, row brings it unprompted
+```
+
+`CAL DEPTH` no longer exists: the verb was deleted from the grammar on
+2026-11-30 (no depth trim was ever built and none is planned), the library
+dropped its builder, and the controller answers `ERR unknown CAL target`. A
+handset built against the old refusal must re-read: an `OK` for the two
+`CAL O2` commands is NEW and means "request accepted", never "calibrated".
 
 
 ### Depth: which chip produced it, and whether it is being used

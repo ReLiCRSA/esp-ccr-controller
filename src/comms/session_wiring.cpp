@@ -67,6 +67,11 @@ extern bridge::DiveTotals g_bridgeTotals;
 // that drops the qualifier lets the compiler treat a flag as loop-invariant, and
 // the linker cannot see the disagreement.
 extern volatile bool g_calAirRequest;
+// CAL O2 arm/confirm requests (2026-11-30): same command-task-to-ControlTask
+// flag discipline as g_calAirRequest. The sequencer itself lives in main.cpp;
+// these flags only say "a client asked".
+extern volatile bool g_calO2ArmRequest;
+extern volatile bool g_calO2ConfirmRequest;
 // Settings clamps that still owe the wire an `E,19` verdict row. Set with
 // fetch_or by the command task (handset and web can both SET), consumed by
 // ControlTask's exchange — the ring is SPSC, so only ControlTask may push
@@ -375,6 +380,8 @@ void hookSettings(void*) {
 }
 
 void hookCalAir(void*) { g_calAirRequest = true; }
+void hookCalO2Arm(void*) { g_calO2ArmRequest = true; }
+void hookCalO2Confirm(void*) { g_calO2ConfirmRequest = true; }
 
 // ---- log reads (handset LOG LIST / LOG EXPORT) ----------------------------
 
@@ -415,6 +422,8 @@ UartLink::Hardware makeHardware() {
     hw.saveSettings = hookSave;
     hw.onSettings = hookSettings;
     hw.onCalAir = hookCalAir;
+    hw.onCalO2Arm = hookCalO2Arm;
+    hw.onCalO2Confirm = hookCalO2Confirm;
     hw.onSafeAck = hookSafeAck;
     hw.listDives = hookListDives;
     hw.exportDive = hookExport;

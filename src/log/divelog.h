@@ -418,11 +418,11 @@ constexpr int SURFACE_MAX_RECORDS = 256;
 struct SurfaceRecord {
     uint32_t epoch;    // wall clock at the record; 0 = no clock, renders kNoClock
     uint32_t seq;      // 1..SEQ_MAX, monotonic across boots, derived from the file
-    uint16_t id;       // logfmt::EventId (7 cal air, 13 pre-dive pass, 16 fail,
-                       // 17 continuity restored, 18 continuity lost)
-    uint16_t value;    // id-specific: 7 = bridge::CalAirCode, 16 = failing Step,
-                       // 17 = surface interval credited (s, saturated),
-                       // 18 = logfmt::ContLoss reason
+    uint16_t id;       // logfmt::EventId (7 cal air, 8 cal o2, 13 pre-dive pass,
+                       // 16 fail, 17 continuity restored, 18 continuity lost)
+    uint16_t value;    // id-specific: 7 = bridge::CalAirCode, 8 = bridge::CalO2Code,
+                       // 16 = failing Step, 17 = surface interval credited (s,
+                       // saturated), 18 = logfmt::ContLoss reason
     // Raw ADC counts, the numbers that tell a dead cell from a fouled one. They
     // are integers here because the protocol already publishes them as integers
     // (`CALAIR,` prints 0 decimals); storing a float would imply a precision the

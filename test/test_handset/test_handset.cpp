@@ -19,7 +19,7 @@ Link link;
 struct Captured {
     int telemetry = 0, deco = 0, events = 0, ok = 0, err = 0;
     int settings = 0, schema = 0, pre = 0, cells = 0, proof = 0, fault = 0;
-    int logList = 0, diveHeader = 0, clock = 0, calAir = 0, depthSrc = 0, wifiState = 0,
+    int logList = 0, diveHeader = 0, clock = 0, calAir = 0, calO2 = 0, depthSrc = 0, wifiState = 0,
         raw = 0, linkDown = 0, linkUp = 0;
     Telemetry t{};
     Deco d{};
@@ -34,6 +34,7 @@ struct Captured {
     DiveHeader dh{};
     Clock ck{};
     CalAir ca{};
+    CalO2 co{};
     DepthSource ds{};
     WifiState wf{};
     char okNote[64] = {0}, errReason[64] = {0}, rawLine[1200] = {0};
@@ -56,6 +57,7 @@ void hLog(const LogEntry& l, void*) { cap.le = l; cap.logList++; }
 void hDive(const DiveHeader& h, void*) { cap.dh = h; cap.diveHeader++; }
 void hClock(const Clock& c, void*) { cap.ck = c; cap.clock++; }
 void hCalAir(const CalAir& c, void*) { cap.ca = c; cap.calAir++; }
+void hCalO2(const CalO2& c, void*) { cap.co = c; cap.calO2++; }
 void hDepthSource(const DepthSource& d, void*) { cap.ds = d; cap.depthSrc++; }
 void hWifiState(const WifiState& w, void*) { cap.wf = w; cap.wifiState++; }
 void hRaw(const char* l, void*) { std::strncpy(cap.rawLine, l, 1199); cap.raw++; }
@@ -74,7 +76,7 @@ void reset() {
     h.onOk = hOk; h.onErr = hErr; h.onSetting = hSet; h.onSchema = hSc;
     h.onPre = hPre; h.onCells = hCells; h.onProof = hProof; h.onFault = hFault;
     h.onLogList = hLog; h.onDiveHeader = hDive; h.onClock = hClock;
-    h.onCalAir = hCalAir; h.onLine = hRaw;
+    h.onCalAir = hCalAir; h.onCalO2 = hCalO2; h.onLine = hRaw;
     h.onDepthSource = hDepthSource;
     h.onWifiState = hWifiState;
     h.onLinkDown = hDown; h.onLinkUp = hUp;
@@ -399,35 +401,35 @@ void test_line_assembly_crlf_and_overflow() {
     TEST_ASSERT_EQUAL_INT(1, cap.ok);
 }
 
-// Two of the three calibration commands are refused by the controller because
-// nothing on the board performs them. The builders stay (the grammar is unchanged,
-// so a client keeps compiling when the work lands) and the refusal string is part
-// of the contract, so it is pinned here: a handset that never sees `OK` for these
-// cannot accidentally draw a green tick from one.
-void test_unimplemented_calibrations_refuse_with_one_string() {
-    TEST_ASSERT_TRUE(link.calDepth());
-    TEST_ASSERT_EQUAL_STRING("CAL DEPTH", sent);
-    link.feedText("ERR not implemented\n");
-    TEST_ASSERT_EQUAL_STRING("not implemented", cap.errReason);
-
-    reset();
+// CAL O2 is real since 2026-11-30: two builders, exact strings, and the
+// replies are receipts — the verdict arrives as `CALO2,` / `E,*,8,`. A handset
+// must still not draw "calibrated" from `OK CAL O2 ARMED`. And CAL DEPTH is
+// gone: the library no longer offers a builder for a verb the controller does
+// not parse — the compile itself is the pin, so there is no test to write.
+void test_cal_o2_builders_and_calo2_line() {
     TEST_ASSERT_TRUE(link.calO2Arm());
     TEST_ASSERT_EQUAL_STRING("CAL O2", sent);
-    link.feedText("ERR not implemented\n");
-    TEST_ASSERT_EQUAL_STRING("not implemented", cap.errReason);
+    link.feedText("OK CAL O2 ARMED\n");   // a receipt: the arm can still be refused later
+    TEST_ASSERT_EQUAL(0, cap.err);
 
     reset();
     TEST_ASSERT_TRUE(link.calO2Confirm());
     TEST_ASSERT_EQUAL_STRING("CAL O2 CONFIRM", sent);
-    link.feedText("ERR not implemented\n");
-    TEST_ASSERT_EQUAL_STRING("not implemented", cap.errReason);
+    link.feedText("OK CAL O2\n");
+    TEST_ASSERT_EQUAL(0, cap.err);
 
-    // Asked twice, it is refused twice: there is no arm for a handset to manage,
-    // so no client-side "armed" state can be right.
+    // The `CALO2,` verdict line parses into the client's struct: code, age,
+    // octal masks, raw point. One cell refused (bit 2) and has no stored point.
     reset();
-    link.feedText("ERR not implemented\n");
-    link.feedText("ERR not implemented\n");
-    TEST_ASSERT_EQUAL(2, cap.err);
+    link.feedText("CALO2,3,12,003,004,6900,7100,0\n");
+    TEST_ASSERT_EQUAL(1, cap.calO2);
+    TEST_ASSERT_EQUAL(3, cap.co.code);
+    TEST_ASSERT_EQUAL(12u, cap.co.ageS);
+    TEST_ASSERT_EQUAL(0b011, cap.co.passMask);
+    TEST_ASSERT_EQUAL(0b100, cap.co.failMask);
+    TEST_ASSERT_EQUAL_INT(6900, static_cast<int>(cap.co.rawAvg[0]));
+    TEST_ASSERT_EQUAL_INT(7100, static_cast<int>(cap.co.rawAvg[1]));
+    TEST_ASSERT_EQUAL_INT(0, static_cast<int>(cap.co.rawAvg[2]));
 }
 
 void test_command_builders_exact_strings() {
@@ -651,7 +653,7 @@ int main() {
     RUN_TEST(test_dive_header_dated_and_legacy);
     RUN_TEST(test_clock_commands_exact_strings);
     RUN_TEST(test_parse_calair_verdicts);
-    RUN_TEST(test_unimplemented_calibrations_refuse_with_one_string);
+    RUN_TEST(test_cal_o2_builders_and_calo2_line);
     RUN_TEST(test_event_lines);
     RUN_TEST(test_unknown_lines_counted_not_fatal);
     RUN_TEST(test_line_assembly_crlf_and_overflow);

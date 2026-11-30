@@ -129,7 +129,10 @@ bool parseCommand(const char* line, Command& out, const char** err) {
                 out.cal = CalAction::O2_CONFIRM;
             else out.cal = CalAction::O2; // first step of two-step confirm
         }
-        else if (std::strcmp(a, "DEPTH") == 0) out.cal = CalAction::DEPTH;
+        // `CAL DEPTH` no longer parses (2026-11-30): it was the one member of
+        // this family with no consumer and none planned, so it joins PULSE's
+        // side of the split noted above — a syntax error, not a refusal that
+        // keeps the door open.
         else { *err = "unknown CAL target"; return false; }
         return true;
     }

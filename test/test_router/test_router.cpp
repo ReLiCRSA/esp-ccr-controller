@@ -711,43 +711,50 @@ void test_log_export_is_refused_mid_dive() {
     TEST_ASSERT_EQUAL_UINT16(3, b.router.logExportIndex());
 }
 
-// Refusals are a safety surface. CAL O2 armed a two-step handshake whose
-// consumer (cal::O2Sequencer) was never instantiated on the board, and CAL
-// DEPTH raised a request flag nothing reads; both answered OK, which on a
-// rebreather reads as "calibrated". They are refused now, and refused the same
-// way for every client, because that is what the shared session is for.
-void test_unimplemented_calibrations_are_refused_not_acked() {
+// The §1 P6 decision, landed 2026-11-30: `CAL O2` reaches the real sequencer
+// through NEW action bits (the retired 5..8 stay retired), and `CAL DEPTH` is
+// deleted from the grammar — it joins PULSE's side of the split: a syntax
+// error, not a parse-and-refuse case. The replies are receipts, not verdicts,
+// exactly like CAL AIR: the arm itself can still be refused on the control
+// core (no air point), and that refusal travels as CalO2Code, never here.
+void test_cal_o2_accepted_and_cal_depth_gone() {
     Bench b;
     CommandRouter::Response r;
 
-    // The verbs are case-sensitive on the wire (see uart_proto); extra spaces
-    // must not smuggle a different answer. Explicit array, not a braced
-    // initializer_list: this suite compiles for the target too.
-    static const char* const kRefused[] = {
-        "CAL DEPTH", "CAL O2", "CAL O2 CONFIRM", "CAL  DEPTH", "CAL O2   CONFIRM"};
-    for (const char* const cmd : kRefused) {
+    b.run("CAL O2", r);
+    TEST_ASSERT_TRUE(has(r, "OK CAL O2 ARMED"));
+    TEST_ASSERT_EQUAL_UINT32(CommandRouter::ACT_CAL_O2_ARM, r.actions);
+
+    b.run("CAL O2 CONFIRM", r);
+    TEST_ASSERT_TRUE(has(r, "OK CAL O2"));
+    TEST_ASSERT_EQUAL_UINT32(CommandRouter::ACT_CAL_O2_CONFIRM, r.actions);
+
+    // Retired bits stay retired. The two new bits are 1<<13 and 1<<14 — never
+    // a recycled 5/6: a hook meaning something other than what the sender
+    // thought is the exact bug class the append-only rule exists to prevent.
+    TEST_ASSERT_EQUAL_UINT32(1u << 13, static_cast<uint32_t>(CommandRouter::ACT_CAL_O2_ARM));
+    TEST_ASSERT_EQUAL_UINT32(1u << 14, static_cast<uint32_t>(CommandRouter::ACT_CAL_O2_CONFIRM));
+
+    // CAL DEPTH no longer parses; extra spaces must not smuggle it back.
+    static const char* const kGone[] = {"CAL DEPTH", "CAL  DEPTH"};
+    for (const char* const cmd : kGone) {
         b.run(cmd, r);
-        TEST_ASSERT_TRUE_MESSAGE(has(r, "ERR not implemented"), cmd);
-        // and nothing at all was asked of the machine: no action bit, so no
-        // transport hook, so no flag that a future consumer might read
+        TEST_ASSERT_TRUE_MESSAGE(has(r, "ERR unknown CAL target"), cmd);
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(CommandRouter::ACT_NONE, r.actions, cmd);
     }
 
-    // The refusal outranks the mid-dive gate: "cal locked in dive" would imply
-    // it works out of the water, which is the same lie in a different order.
+    // Mid-dive, every calibration verb is locked — the same gate CAL AIR has.
     b.run("DIVE START");
-    b.run("CAL DEPTH", r);
-    TEST_ASSERT_TRUE(has(r, "ERR not implemented"));
     b.run("CAL O2", r);
-    TEST_ASSERT_TRUE(has(r, "ERR not implemented"));
+    TEST_ASSERT_TRUE(has(r, "ERR cal locked in dive"));
+    TEST_ASSERT_EQUAL_UINT32(CommandRouter::ACT_NONE, r.actions);
+    b.run("CAL O2 CONFIRM", r);
+    TEST_ASSERT_TRUE(has(r, "ERR cal locked in dive"));
+    b.run("DIVE END");
 
-    // The grammar is unchanged, so the day a consumer lands no client has to
-    // change: an unknown target is still a syntax error, not this refusal.
+    // An unknown target is still a syntax error, and CAL AIR is untouched.
     b.run("CAL BALDERDASH", r);
     TEST_ASSERT_TRUE(has(r, "ERR unknown CAL target"));
-
-    // CAL AIR is unaffected by any of this (it does have a consumer).
-    b.run("DIVE END");
     b.run("CAL AIR", r);
     TEST_ASSERT_TRUE(has(r, "OK CAL AIR"));
     TEST_ASSERT_TRUE(r.actions & CommandRouter::ACT_CAL_AIR);
@@ -789,6 +796,47 @@ void test_get_calair_reports_the_verdict_not_the_request() {
     // A display key, not a setting: GET CALAIR must never be answered out of
     // the registry, and CALAIR must not have become one.
     TEST_ASSERT_EQUAL(-1, b.reg.find("CALAIR"));
+}
+
+// GET CALO2, the span calibration's answer (2026-11-30): same discipline as
+// CALAIR — a stated nothing when nothing has been asked, the per-cell masks
+// and raw point when a run finished, and never a registry shadow.
+void test_get_calo2_reports_the_verdict_not_the_request() {
+    Bench b;
+    bridge::CalO2 cal;
+    b.router.setCalO2(&cal);
+
+    // Nothing asked yet.
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALO2").text, "CALO2,0,0,000,000,0,0,0"));
+
+    // Armed, waiting for the confirm step.
+    cal.code = bridge::CALO2_ARMED; cal.atMs = 1000;
+    b.now = 60000;
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALO2").text, "CALO2,1,59,000,000,0,0,0"));
+
+    // Done, one cell refused its slope and kept its old calibration: the
+    // masks say which, and the refused cell has no stored point (0).
+    cal.code = bridge::CALO2_DONE; cal.atMs = b.now;
+    cal.passMask = 0b011; cal.failMask = 0b100;
+    cal.rawAvg[0] = 6900.0f; cal.rawAvg[1] = 7100.0f; cal.rawAvg[2] = 0.0f;
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALO2").text, "CALO2,3,0,003,004,6900,7100,0"));
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALO2").text, "\n"));   // one line, terminated
+
+    // Ceiling abort. This is the state a REAL run reaches this way: the arm
+    // publishes zero masks and zero raws (nothing sampled yet), the abort ends
+    // the run before the sample window, so the verdict line is all zeros —
+    // and the line must still be the whole truth, one terminated line. (A run
+    // that carried an earlier point would keep it: the verdict record reports
+    // what the controller knows, it does not erase history to look tidy.)
+    cal.code = bridge::CALO2_CEILING; cal.passMask = 0; cal.failMask = 0;
+    cal.rawAvg[0] = 0.0f; cal.rawAvg[1] = 0.0f; cal.rawAvg[2] = 0.0f;
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALO2").text, "CALO2,7,0,000,000,0,0,0"));
+
+    // Nothing wired up: stated nothing.
+    b.router.setCalO2(nullptr);
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALO2").text, "CALO2,0,0,000,000,0,0,0"));
+
+    TEST_ASSERT_EQUAL(-1, b.reg.find("CALO2"));
 }
 
 
@@ -1302,8 +1350,9 @@ int main() {
     RUN_TEST(test_get_t_projects_cns_exactly_as_the_pushed_stream_does);
     RUN_TEST(test_log_and_calibration_commands_delegations);
     RUN_TEST(test_log_export_is_refused_mid_dive);
-    RUN_TEST(test_unimplemented_calibrations_are_refused_not_acked);
+    RUN_TEST(test_cal_o2_accepted_and_cal_depth_gone);
     RUN_TEST(test_get_calair_reports_the_verdict_not_the_request);
+    RUN_TEST(test_get_calo2_reports_the_verdict_not_the_request);
     RUN_TEST(test_time_set_is_range_checked_and_delegated);
     RUN_TEST(test_get_heap_answers_the_samples_on_the_wire);
     RUN_TEST(test_get_depth_source_names_the_chip_and_says_if_it_is_used);

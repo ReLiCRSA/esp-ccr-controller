@@ -288,6 +288,35 @@ void CommandRouter::buildCalAirLine(Response& r) {
     replyText(r, buf, static_cast<size_t>(n));
 }
 
+// `CALO2,<code>,<age_s>,<pass>,<fail>,<raw0>,<raw1>,<raw2>`
+// The span calibration's verdict on the same wire the request arrived on, with
+// the same receipt/verdict split as `CALAIR,`: the arm can be refused for want
+// of an air point, the run can abort at the ceiling or the clock, and the
+// solver can reject an individual cell's slope — none of that is visible in
+// any command reply. `<pass>`/`<fail>` are octal cell masks (the `CELLS,`
+// convention): a failing cell KEEPS its old calibration and is named, because
+// a lying calibration is worse than an old one. `<rawN>` are the raw ADC
+// counts at the O2 point, the evidence a bad point can be diagnosed from.
+// `<code>` is bridge::CalO2Code — the same vocabulary as the `E,` id 8 event.
+void CommandRouter::buildCalO2Line(Response& r) {
+    char buf[96], r0[16], r1[16], r2[16];
+    const uint8_t code = calO2_ ? static_cast<uint8_t>(calO2_->code) : bridge::CALO2_NONE;
+    const uint32_t at = calO2_ ? static_cast<uint32_t>(calO2_->atMs) : 0u;
+    const uint32_t age = (calO2_ && code) ? (nowMs_ - at) / 1000u : 0u;
+    const int n = std::snprintf(buf, sizeof(buf), "CALO2,%u,%u,%03o,%03o,%s,%s,%s\n",
+                                static_cast<unsigned>(code),
+                                static_cast<unsigned>(age),
+                                static_cast<unsigned>(calO2_ ? calO2_->passMask : 0u),
+                                static_cast<unsigned>(calO2_ ? calO2_->failMask : 0u),
+                                numfmt::fixed(r0, sizeof(r0),
+                                              calO2_ ? calO2_->rawAvg[0] : 0.0f, 0),
+                                numfmt::fixed(r1, sizeof(r1),
+                                              calO2_ ? calO2_->rawAvg[1] : 0.0f, 0),
+                                numfmt::fixed(r2, sizeof(r2),
+                                              calO2_ ? calO2_->rawAvg[2] : 0.0f, 0));
+    replyText(r, buf, static_cast<size_t>(n));
+}
+
 // `DS,<locked>,<used>,<healthy>,<age_s>,<identity>` — which chip is producing the
 // metres, and whether the control path is actually taking them from it.
 //
@@ -538,6 +567,7 @@ void CommandRouter::getSpecial(Response& r, const char* key) {
     // diver who started it needs to know whether it is running, refused or
     // done — the `OK CAL AIR` reply only ever meant "requested").
     if (std::strcmp(key, "CALAIR") == 0) { buildCalAirLine(r); return; }
+    if (std::strcmp(key, "CALO2") == 0) { buildCalO2Line(r); return; }
     if (std::strcmp(key, "PRE") == 0) {
         char buf[64];
         int p = std::snprintf(buf, sizeof(buf), "PRE,");
@@ -697,21 +727,16 @@ void CommandRouter::exec(const char* line, Response& r) {
             break;
 
         case Kind::CAL:
-            // Refuse what does not exist. Until 2026-11-24 these answered `OK`:
-            // `CAL O2` ran a two-step arm/confirm state machine whose consumer
-            // (cal::O2Sequencer) is host-tested but never instantiated on the
-            // board, and `CAL DEPTH` raised a request flag that nothing read and
-            // no depth trim implements. A reply that implies work the machine
-            // never did is not a placeholder for a future feature — on a
-            // rebreather it is a false all-clear, and the diver has no way to
-            // tell it from the real thing. The grammar still parses (so the day
-            // the consumer lands no client has to change), and the action bits
-            // are retired in cmd_router.h rather than recycled.
-            if (cmd.cal == CalAction::DEPTH || cmd.cal == CalAction::O2 ||
-                cmd.cal == CalAction::O2_CONFIRM) {
-                replyErr(r, "not implemented");
-                break;
-            }
+            // The §1 P6 decision, resolved 2026-11-30 by the project owner:
+            // `CAL O2` is wired to the real sequencer (cal::O2Sequencer lives
+            // in ControlTask, like the air sampler), and `CAL DEPTH` was
+            // dropped from the grammar at the parser — it answers
+            // `ERR unknown CAL target` now, and the enumerator is gone so the
+            // next person cannot wire the dead flag back up.
+            // As with CAL AIR, the reply is a RECEIPT, not a verdict:
+            // `OK CAL O2 ARMED` means the arm request was accepted for
+            // ControlTask; whether the arm actually took (an air point must
+            // exist) is read from `GET CALO2` or from `E,<t>,8,<code>`.
             if (loop_.diveActive() && cmd.cal != CalAction::NONE) {
                 replyErr(r, "cal locked in dive");
                 break;
@@ -723,6 +748,8 @@ void CommandRouter::exec(const char* line, Response& r) {
                 // reaches the wire too — `E,<t>,7,<code>` as it happens, and
                 // `GET CALAIR` to read it afterwards (bridge::CalAirCode).
                 case CalAction::AIR:    r.actions |= ACT_CAL_AIR;      replyOk(r, "CAL AIR"); break;
+                case CalAction::O2:         r.actions |= ACT_CAL_O2_ARM;     replyOk(r, "CAL O2 ARMED"); break;
+                case CalAction::O2_CONFIRM: r.actions |= ACT_CAL_O2_CONFIRM; replyOk(r, "CAL O2"); break;
                 default: replyErr(r, "bad cal"); break;
             }
             break;

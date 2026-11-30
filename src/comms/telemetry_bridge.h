@@ -104,8 +104,40 @@ struct CalAir {
     volatile float spreadWorst = 0.0f;  // worst per-cell spread, raw counts
 };
 
-// Publishing those verdicts (payload plus the `E,` event) is declared below,
+// Publishing those verdicts (payload first, `code` last) is declared below,
 // after EventRing.
+
+// ---- the CAL O2 verdict ------------------------------------------------------
+// The same receipt/verdict split as CAL AIR, and the same reason: `OK CAL O2`
+// from the router can only mean "the request was accepted" — the arm gate, the
+// enrichment, the ceiling and the per-cell solver verdicts all happen later,
+// on the control core. This is the fact, read with `GET CALO2` and pushed as
+// `E,<t>,8,<code>` (logfmt::EVT_CAL_O2, reserved for exactly this).
+//
+// THE CODES ARE PROTOCOL-VISIBLE — the `CALO2,` answer's status field and the
+// `E,` id 8 event value — so they are never renumbered and new outcomes are
+// appended on the right.
+enum CalO2Code : uint8_t {
+    CALO2_NONE = 0,       // no CAL O2 since this power-up
+    CALO2_ARMED = 1,      // armed, waiting for `CAL O2 CONFIRM`
+    CALO2_RUNNING = 2,    // enriching or settling; not a verdict
+    CALO2_DONE = 3,       // sampled and solved; per-cell verdicts in the masks
+    CALO2_NOAIR = 4,      // refused at arm: no air point this power-up (run CAL AIR)
+    CALO2_NOTARMED = 5,   // refused at confirm: nothing was armed (or the arm expired by failing)
+    CALO2_DIVING = 6,     // aborted: a dive started mid-run (bench-only procedure)
+    CALO2_CEILING = 7,    // aborted: ppO2 crossed CAL_O2_MAX_PPO2
+    CALO2_TIMEOUT = 8,    // aborted: the loop never reached the target in time
+};
+
+struct CalO2 {
+    // Same single-writer discipline as CalAir: ControlTask writes, the command
+    // tasks read; payload first, `code` last.
+    volatile uint32_t atMs = 0;         // millis() of the verdict
+    volatile uint8_t code = CALO2_NONE;
+    volatile uint8_t passMask = 0;      // bit set = cell's new span accepted
+    volatile uint8_t failMask = 0;      // bit set = cell kept its old calibration
+    volatile float rawAvg[3] = {0.0f, 0.0f, 0.0f};  // raw ADC counts at the O2 point
+};
 
 // ---- which chip owns depth, and whether anyone is using it ------------------
 // Answered on the wire by `GET DS`. The facts live in press::DepthArbiter and its
@@ -248,6 +280,13 @@ void publishCalAir(CalAir& out, const cal::AirCalOutput& a, uint32_t nowMs,
 // after an `OK`.
 void publishCalAirRefused(CalAir& out, uint8_t code, uint32_t warmupLeftS,
                           uint32_t nowMs, uint32_t tSec, EventRing& ring);
+
+// The CAL O2 publication (see CalO2). ARMED and RUNNING update the struct only
+// — one `E,` row per verdict, never per tick, exactly the CAL AIR rule. The
+// caller in ControlTask owns the sequencer; this is the seam to the clients.
+void publishCalO2(CalO2& out, uint8_t code, uint8_t passMask, uint8_t failMask,
+                  const float rawAvg[3], uint32_t nowMs, uint32_t tSec,
+                  EventRing& ring);
 
 // The settings applier's clamp verdict, staged onto the ring by ControlTask
 // (EVT_SETTINGS_CLAMPED, id 19). The applier runs on the COMMAND task — the

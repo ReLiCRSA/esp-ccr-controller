@@ -7,7 +7,10 @@
 //            E,<t_s>,<event_id>,<value>          (on change)
 //            OK | ERR <reason>                   (command replies)
 // Uplink:    GET [*|KEY] | SET KEY=VAL | CHECK | AUTO | MANUAL | ACK |
-//            CAL AIR | CAL O2 | CAL O2 CONFIRM | CAL DEPTH | TEST CELLS |
+//            CAL AIR | CAL O2 | CAL O2 CONFIRM | TEST CELLS |
+//            (`CAL DEPTH` was dropped from the grammar 2026-11-30: no depth
+//            trim exists, none is planned, and a parse-and-refuse case for a
+//            command nobody will ever build is how dead features linger.)
 //            CELLPROOF OVERRIDE | DECO | DIVE START|END |
 //            LOG LIST | LOG EXPORT n | WIFI ON|OFF | TIME SET <epoch>
 // There is no RTC on the board and no NTP through an AP with no uplink, so wall
@@ -53,7 +56,12 @@ enum class Kind : uint8_t {
     UNKNOWN,
 };
 
-enum class CalAction : uint8_t { NONE, AIR, O2, O2_CONFIRM, DEPTH };
+// `DEPTH` was dropped 2026-11-30 with the same rule that retired `PULSE`
+// above: the depth trim was never built, the bench calls the depth chain
+// accurate without one, and the pre-dive DEPTH step that does exist is a
+// sensor-health check, not a calibration. Removing the enumerator is what
+// keeps a dead feature from being wired up again by the next person.
+enum class CalAction : uint8_t { NONE, AIR, O2, O2_CONFIRM };
 
 struct Command {
     Kind kind = Kind::UNKNOWN;

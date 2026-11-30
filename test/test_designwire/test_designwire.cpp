@@ -93,6 +93,7 @@ std::vector<std::string> descLines(const std::string& svg) {
     const std::string body = unescape(svg.substr(gt + 1, close - gt - 1));
 
     static const char* kPrefix[] = {"T,", "D,", "E,", "PRE,", "CELLS,", "PROOF,", "CALAIR,",
+                                    "CALO2,",
                                     "TIME,", "DS,", "WIFI,", "L,", "K,", "DIVE,", "M,"};
     std::vector<std::string> out;
     size_t pos = 0;
@@ -220,7 +221,7 @@ void test_every_protocol_line_in_the_design_parses_on_the_client_library() {
     TEST_ASSERT_GREATER_THAN_INT_MESSAGE(40, static_cast<int>(lines.size()),
                                          "the design's <desc> payloads yielded almost no protocol "
                                          "lines: the scan is grading nothing");
-    int byPrefix[14] = {0};   // T, D, E, PRE, CELLS, PROOF, CALAIR, TIME, DS, WIFI, L, K, DIVE, M
+    int byPrefix[15] = {0};   // T, D, E, PRE, CELLS, PROOF, CALAIR, CALO2, TIME, DS, WIFI, L, K, DIVE, M
     int parsed = 0;
     for (const WireLine& w : lines) {
         bool ok = false;
@@ -232,6 +233,7 @@ void test_every_protocol_line_in_the_design_parses_on_the_client_library() {
         hs::CellsTest cells{};
         hs::Proof proof{};
         hs::CalAir cal{};
+        hs::CalO2 calO2{};
         hs::Clock clk{};
         hs::DepthSource ds{};
         hs::WifiState wifi{};
@@ -245,20 +247,21 @@ void test_every_protocol_line_in_the_design_parses_on_the_client_library() {
         else if (l.compare(0, 6, "CELLS,") == 0) { ok = hs::parseCells(l.c_str(), cells); byPrefix[4]++; }
         else if (l.compare(0, 6, "PROOF,") == 0) { ok = hs::parseProof(l.c_str(), proof); byPrefix[5]++; }
         else if (l.compare(0, 7, "CALAIR,") == 0) { ok = hs::parseCalAir(l.c_str(), cal); byPrefix[6]++; }
-        else if (l.compare(0, 5, "TIME,") == 0) { ok = hs::parseClock(l.c_str(), clk); byPrefix[7]++; }
-        else if (l.compare(0, 3, "DS,") == 0) { ok = hs::parseDepthSource(l.c_str(), ds); byPrefix[8]++; }
-        else if (l.compare(0, 5, "WIFI,") == 0) { ok = hs::parseWifiState(l.c_str(), wifi); byPrefix[9]++; }
-        else if (l.compare(0, 2, "L,") == 0) { ok = hs::parseLogList(l.c_str(), log); byPrefix[10]++; }
-        else if (l.compare(0, 2, "K,") == 0) { ok = hs::parseSchema(l.c_str(), sch); byPrefix[11]++; }
-        else if (l.compare(0, 5, "DIVE,") == 0) { ok = hs::parseDiveHeader(l.c_str(), dh); byPrefix[12]++; }
-        else if (l.compare(0, 2, "M,") == 0) { ok = true; byPrefix[13]++; }   // field count, next case
+        else if (l.compare(0, 6, "CALO2,") == 0) { ok = hs::parseCalO2(l.c_str(), calO2); byPrefix[7]++; }
+        else if (l.compare(0, 5, "TIME,") == 0) { ok = hs::parseClock(l.c_str(), clk); byPrefix[8]++; }
+        else if (l.compare(0, 3, "DS,") == 0) { ok = hs::parseDepthSource(l.c_str(), ds); byPrefix[9]++; }
+        else if (l.compare(0, 5, "WIFI,") == 0) { ok = hs::parseWifiState(l.c_str(), wifi); byPrefix[10]++; }
+        else if (l.compare(0, 2, "L,") == 0) { ok = hs::parseLogList(l.c_str(), log); byPrefix[11]++; }
+        else if (l.compare(0, 2, "K,") == 0) { ok = hs::parseSchema(l.c_str(), sch); byPrefix[12]++; }
+        else if (l.compare(0, 5, "DIVE,") == 0) { ok = hs::parseDiveHeader(l.c_str(), dh); byPrefix[13]++; }
+        else if (l.compare(0, 2, "M,") == 0) { ok = true; byPrefix[14]++; }   // field count, next case
         TEST_ASSERT_TRUE_MESSAGE(ok, (w.screen + ": " + l + " does not parse on handset_link.h: "
                                       "the panel's data source is no longer a real line").c_str());
         if (ok) ++parsed;
     }
     // Non-vacuous: the design must keep exercising the line kinds it claims to.
-    const int kMin[] = {10, 10, 5, 3, 1, 2, 5, 8, 3, 3, 3, 3, 1, 1};
-    for (int i = 0; i < 14; ++i)
+    const int kMin[] = {10, 10, 5, 3, 1, 2, 5, 1, 8, 3, 3, 3, 3, 1, 1};
+    for (int i = 0; i < 15; ++i)
         TEST_ASSERT_GREATER_OR_EQUAL_INT_MESSAGE(kMin[i], byPrefix[i],
                                                  "the design lost the panels that exercise one of its "
                                                  "line kinds");
@@ -431,11 +434,11 @@ void test_the_panel_mocks_describe_states_the_controller_can_produce() {
 }
 
 // Two rules the design sheet publishes about itself, graded so they cannot rot
-// into habits: the panels may not offer a command the controller refuses as
-// retired, and a command that answers `not implemented` must be drawn answering
-// `not implemented` — a mock that shows CAL O2 succeeding teaches someone to
-// build a button for a feature that does not exist.
-void test_the_design_does_not_invent_supported_commands() {
+// into habits: no panel may offer the deleted `CAL DEPTH` verb, and the CAL O2
+// mocks must draw the REAL grammar (wired 2026-11-30) — a mock that still shows
+// `ERR not implemented` would teach someone to build a refusal UI for a feature
+// that now runs.
+void test_the_design_does_not_invent_or_retire_commands() {
     // The fragments' COMMAND side is what a handset would send, so this is where
     // a lie about what the controller supports would live.
     const std::vector<WireLine> frags = allFragments();
@@ -447,17 +450,22 @@ void test_the_design_does_not_invent_supported_commands() {
         // injection path, so no panel may show the verb.
         TEST_ASSERT_NULL_MESSAGE(std::strstr(w.line.c_str(), "PULSE"),
                                  (w.screen + ": shows the retired PULSE verb").c_str());
+        // `CAL DEPTH` was deleted from the grammar 2026-11-30: it does not even
+        // parse, so a panel showing it would be a panel showing a syntax error
+        // as if it were a feature.
+        TEST_ASSERT_NULL_MESSAGE(std::strstr(w.line.c_str(), "CAL DEPTH"),
+                                 (w.screen + ": shows the deleted CAL DEPTH verb").c_str());
         if (w.line.find("CAL O2") != std::string::npos) {
             ++graded;
-            TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(w.line.c_str(), "not implemented"),
-                                         (w.screen + ": CAL O2 is drawn as something other than "
-                                          "`ERR not implemented` — the controller refuses it, and a "
-                                          "mock that shows it working gets implemented as a button")
-                                             .c_str());
+            TEST_ASSERT_NULL_MESSAGE(std::strstr(w.line.c_str(), "not implemented"),
+                                     (w.screen + ": CAL O2 is still drawn as `ERR not implemented` "
+                                      "— the sequencer runs now; the panel must draw the real "
+                                      "receipt/verdict grammar")
+                                         .c_str());
         }
     }
     TEST_ASSERT_GREATER_OR_EQUAL_INT_MESSAGE(2, graded,
-                                             "the CAL O2 panels stopped exercising the refusal");
+                                             "the CAL O2 panels stopped exercising the real grammar");
 }
 
 int main() {
@@ -466,6 +474,6 @@ int main() {
     RUN_TEST(test_the_dive_totals_mock_has_the_columns_the_spec_publishes);
     RUN_TEST(test_the_telemetry_mocks_respect_the_published_field_shapes);
     RUN_TEST(test_the_panel_mocks_describe_states_the_controller_can_produce);
-    RUN_TEST(test_the_design_does_not_invent_supported_commands);
+    RUN_TEST(test_the_design_does_not_invent_or_retire_commands);
     return UNITY_END();
 }

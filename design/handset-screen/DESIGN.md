@@ -324,7 +324,28 @@ it; "cadence" is how often that line moves, which is the screen's refresh rate.
 | `cal-air-sampling` | code 1, sampling | `CALAIR,1,2,7,12,1450,1454,1468,0` | 1 Hz | progress out of 12 (`7 / 12`), spread against the band, raw running counts |
 | `cal-air-ok` | code 2, verdict | `CALAIR,2,0,12,27,1550,1554,1568,0` · `E,96,7,2` | 1 Hz | the only green on this panel; raw counts and spread shown as the evidence |
 | `cal-air-failed` | code 5 | `CALAIR,5,6,12,48,1550,1554,1442,0` · `E,131,7,5` | 1 Hz | spread 48 over band 30, the outlier cell named, `COMMITTED NOTHING` |
-| `cal-unsupported` | refused | `CAL O2 -> ERR not implemented` · `CAL DEPTH -> ERR not implemented` | on demand | the sequencer exists but is never instantiated — no tick, no arm state |
+
+### Span calibration (CAL O2) — wired 2026-11-30, drawn as the same receipt/verdict split
+
+The replies to both buttons are receipts: `OK CAL O2 ARMED` and `OK CAL O2` only
+say a request landed. The arm gate (an air point must exist), the enrichment,
+the ceiling and the per-cell solver verdicts all arrive as `CALO2,` /
+`E,<t>,8,<code>` — and a refused cell keeps its OLD calibration, so a run that
+finished with `fail != 000` is never a blanket green. The remaining states of
+this family (armed / refused-at-arm / enriching / aborted) follow exactly the
+`cal-air-*` shapes one-for-one — same codes column, same verdict band — and get
+their own drawings when the panel is built; what is pinned here is the verdict
+drawing, the one that carries the per-cell masks.
+
+| screen | state | source | cadence | note |
+|---|---|---|---|---|
+| `cal-o2-ok` | code 3, accepted with one cell refused | `CAL O2 -> OK CAL O2 ARMED` · `CAL O2 CONFIRM -> OK CAL O2` · `CALO2,3,0,003,004,6900,7100,0` · `E,214,8,3` | 1 Hz | masks are octal cell bits (`CELLS,` convention); the refused cell is NAMED and shown without a stored point — it kept its old calibration |
+
+`CAL DEPTH` does not appear on any panel: the verb was deleted from the
+grammar 2026-11-30 (`ERR unknown CAL target`), and the depth chain's health is
+proven by the pre-dive DEPTH step, which needs no trim. The old
+`cal-unsupported` drawing is gone rather than repainted — a panel whose whole
+subject no longer parses should not survive as a file.
 
 ### Cells, proof, system, log
 
@@ -364,7 +385,7 @@ one has a specific pixel consequence and a screen that proves it.
 | 2 | `T,` FLAGS **bit 3** means the voted ppO2 is not this cycle's belief | the ppO2 hero switches to `held`, its caption becomes `HELD · FLAGS BIT 3`, and a chip reads `HELD <age> s` | `hud-held-ppo2`, `alarm-sensor-fail` |
 | 3 | `T,` cannot distinguish a measured depth from a held one — `DS,locked,used` does | `used=0` makes the DEPTH hero `held`, adds `HELD <age_s> s`, and puts `DEPTH HELD · AGE 12 s` in the condition strip | `hud-held-depth`, `system-held-depth` |
 | 4 | `OK CAL AIR` is a receipt that a request was accepted, not a verdict; `CALAIR,` decides | the receipt appears as `CTRL · OK CAL AIR` with a `NOT A VERDICT` chip in amber; code 0 renders `NO CAL AIR SINCE POWER-UP` in `held` with no tick; green appears **only** at code 2 | `cal-air-receipt`, `cal-air-ok` |
-| 5 | an `ERR` is a fact and must never be read as an `OK` | the refusal is shown twice: once at 16 px in the eye line, once verbatim in the reply band as `CTRL · ERR …` | `reply-err-predive`, `reply-err-dive-locked`, `cal-unsupported` |
+| 5 | an `ERR` is a fact and must never be read as an `OK` | the refusal is shown twice: once at 16 px in the eye line, once verbatim in the reply band as `CTRL · ERR …` | `reply-err-predive`, `reply-err-dive-locked` |
 | 6 | SAFE mode is visible in the `T,` mode field; `D,` is silent there | condition strip `SAFE MODE · CONTROL OFF`, the deco band replaced by `NO DECO PICTURE · CONTROL OFF`, and the reply band's hint slot reading `HELD 1.5s = RESTART` in amber instead of `HELD=HOME` in grey-blue | `safe-mode` |
 | 7 | silence for >3 s is a safety event, not a UI state | full-screen loudest state: red band, `LINK LOST` at 44 px, held values, reply `HANDSET · NO LINE 4 s` — prefixed `HANDSET ·` because the controller sent nothing — with the hint `NO KEY DISMISSES IT` in red | `link-lost` |
 | 8 | key flags are per key: bit 0 dive-lock, bit 1 safety | dive-locked keys stay visible in `held` with a `SAFETY+LOCK` chip; safety keys carry a `SAFETY` chip; the group list is built from the flags byte returned by `GET SCHEMA` | `settings-group`, `settings-list` |

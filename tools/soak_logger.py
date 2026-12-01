@@ -6,12 +6,19 @@ firmware prints every 5 s, logs everything raw, and watches for:
   * HB line gaps      -> SensorTask/HudTask stall or reboot
   * boot banners      -> counted as resets (yank SDA/SCL and see this move)
   * SAFE MODE / FATAL -> the fault-protection stack firing
+  * IDF panic lines -> an unsolicited crash, counted under its own name and in
+                       the exit-code gate. Its register dump is NOT text: the
+                       bytes of any line that does not round-trip through UTF-8
+                       go verbatim to soak_<stamp>_capture.bin, because on
+                       2026-11-30 21:45 the text log kept the panic's CLASS and
+                       destroyed its PC/backtrace (see capture_line)
   * stale=1 / i2cerr / rec growth -> bus health accounting per boot epoch
   * I2C FAULT lines      -> bus faults attributed to bus+chip+failed call
                             (docs/REVIEW.md §1 P10; the core's own unattributable
                             line is counted separately beside it)
 
-Exit code 0 = no unexpected resets in a clean soak (no yanking), 1 otherwise.
+Exit code 0 = no unexpected resets AND no panic in a clean soak (no yanking),
+1 otherwise.
 
 Run with PlatformIO's python (has pyserial):
   /home/wernervg/.local/share/pipx/venvs/platformio/bin/python \
@@ -179,6 +186,82 @@ def apply_hb(m, stats) -> dict:
     return last
 
 
+def capture_line(raw_line: bytes) -> tuple:
+    """Decode one console line, and SAY whether the decode was lossless.
+
+    This exists because of a specific loss. At 21:45:27 on 2026-11-30
+    (logs/soak_20261130_204214.log) an unsolicited `IllegalInstruction` panic
+    fired in the middle of a soak — the first unexpected panic this bench has
+    recorded — and the instrument ate its evidence: every line used to be run
+    through `decode("utf-8", "replace")`, which is fine for the board's ASCII
+    chatter and catastrophic for the panic's register dump, whose non-UTF-8
+    bytes came back as U+FFFD. The log preserved the CLASS of the fault
+    (`...tation Error: Core... 0 panic'ed (IllegalInstruction)...`) and
+    destroyed the PC, the backtrace and even the core number: the one artefact
+    in 24 h of capture that a human could have decoded, unrecoverable.
+
+    So the byte-level round-trip is now checked, not assumed: re-encode what we
+    decoded and compare. `lossy` is True exactly when the text is NOT the bytes
+    that arrived, which is the caller's cue to keep the raw bytes somewhere
+    lossless. The test for loss is the round-trip rather than a scan for U+FFFD,
+    because a legitimate U+FFFD in the text and a U+FFFD that stands in for a
+    destroyed byte are indistinguishable in the text alone.
+    """
+    text = raw_line.decode("utf-8", "replace").strip()
+    lossy = text.encode("utf-8", "replace") != raw_line.strip()
+    return text, lossy
+
+
+def sidecar_bytes(raw_line: bytes, lossy: bool) -> bytes:
+    """The bytes to append to the lossless sidecar for one console line.
+
+    Verbatim, or nothing. This is a function rather than a `binout.write(...)`
+    inside the port loop for one reason: the port loop is unreachable from the
+    selftest (no board, no pyserial), and the exact mistake we are guarding
+    against is writing the DECODED text there — which looks right, keeps the
+    readable words, and loses the register dump again. Grading this function is
+    the only way that mutation can be seen without waiting 24 h for a panic.
+    """
+    if not lossy:
+        return b""
+    return raw_line + b"\n"
+
+
+def classify_line(line: str, stats) -> str:
+    """Fold one already-decoded console line into the soak counters.
+
+    Split out of the port loop so the crash shape of 2026-11-30 21:45 can be
+    replayed as a fixture: a soak that counts a boot it did not see coming, and
+    one that cannot tell an unsolicited panic from the deliberate `abort()` of
+    the env:esp32_twdt* probe builds, is a soak whose exit code means nothing.
+    Returns a short label for the caller's console shout."""
+    if "M1 boot" in line:
+        stats["boots"] += 1
+        return "boot"
+    if "panic'ed" in line or "Guru Meditation" in line:
+        # The panic's own first line. Deliberately counted under its own name,
+        # separate from `fatal` (the firmware's FATAL/PRIOR FAULT sentences): a
+        # panic that lands on a boot-less stretch of log would otherwise pass
+        # the clean gate on a boot count of zero, which is exactly how the
+        # 2026-11-30 event wanted to be missed.
+        stats["panic_lines"] += 1
+        return "panic"
+    if "SAFE MODE" in line:
+        stats["safe_boots"] += 1
+        return "safe"
+    if "FATAL" in line or "PRIOR FAULT" in line:
+        stats["fatal"] += 1
+        return "fatal"
+
+    mf = I2C_FAULT_RE.match(line)
+    if mf:
+        return "i2c-fault:" + apply_i2c_fault(mf, stats)
+    if CORE_I2C_RE.search(line):
+        stats["core_i2c_lines"] += 1
+        return "i2c-core"
+    return ""
+
+
 def selftest() -> int:
     """Grade apply_hb — the counting — without a port or a board. The regex
     contract itself is pinned in hw_accept.py --selftest (the two graders'
@@ -197,6 +280,7 @@ def selftest() -> int:
         "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
         "last_stats": None, "max_i2cerr": 0, "max_rec": 0,
         "i2c_fault_lines": 0, "i2c_faults": {}, "core_i2c_lines": 0,
+        "panic_lines": 0, "lossy_lines": 0, "sidecar_lines": 0,
     }
     hb = ("HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=3 "
           "rec=1 vbat=3.64 stale=0 batlow=0 vote=1.320 sp=1.30 al=0x0000 "
@@ -367,6 +451,96 @@ def selftest() -> int:
         if I2C_FAULT_RE.match(near):
             fails.append(f"near-miss counted as an attributable fault: {near[:48]}")
 
+    # ---- the capture hole found by the 2026-11-30 21:45 panic ---------------
+    # Two separate claims, and a green soak that only checks one of them is the
+    # mistake that cost us the register dump:
+    #   (a) the instrument must KNOW a line arrived non-UTF-8 (lossy), and
+    #   (b) knowing is worthless unless the bytes survive somewhere lossless —
+    #       the sidecar must be able to say the word `panic'ed` back.
+    # The fixture bytes are a hand-built stand-in for the real garbled line (the
+    # IDF prints its panic header with high bytes interleaved); note the U+FFFD
+    # in the TEXT is not the evidence — the evidence is what the round-trip
+    # refuses to claim, and what the sidecar keeps.
+    stats = copy.deepcopy(base_stats)
+    # Genuinely undecodable bytes: an IDF panic dump interleaves its header with
+    # stack junk, which is full of 0xFF/0x80 — values no UTF-8 sequence can
+    # represent. That is the case the sidecar exists for.
+    panic_bytes = (b"\xff" * 8 + b"\x80tation Error: Core\x80 0 panic'ed "
+                   b"(IllegalInstruction). Exception was unhand"
+                   b"\x00\x00Y\xff\xff")
+    text, lossy = capture_line(panic_bytes)
+    fixtures += 1
+    if not lossy:
+        fails.append("a line with non-UTF-8 bytes round-tripped as if the decode "
+                     "had lost nothing — the soak would report a clean capture "
+                     "over a destroyed panic dump")
+    if "panic'ed" not in text or "IllegalInstruction" not in text:
+        fails.append(f"the panic class was not even readable in the text: {text!r}")
+
+    # The other half of the lesson: mojibake that arrives ALREADY decoded is
+    # lossless by round-trip and cannot be recovered — U+FFFD re-encodes to
+    # itself. This is exactly why re-reading an old soak log for a register dump
+    # is hopeless, and why the sidecar has to be written at capture time.
+    mojibake = ("\ufffd" * 4 + "tation Error: Core\ufffd 0 panic'ed").encode()
+    text_m, lossy_m = capture_line(mojibake)
+    fixtures += 1
+    if lossy_m:
+        fails.append("already-decoded mojibake was called lossy: the round-trip "
+                     "test must distinguish bytes that COULD be kept from text "
+                     "whose bytes are already gone")
+
+    # A clean ASCII line must NOT be called lossy: a counter that fires on
+    # everything is a counter nobody reads.
+    clean_bytes = ("[21:45:27] rst:0x7 (TG0WDT_SYS_RESET),boot:0x13 "
+                   "(SPI_FAST_FLASH_BOOT)").encode()
+    text_clean, lossy_clean = capture_line(clean_bytes)
+    fixtures += 1
+    if lossy_clean:
+        fails.append("an ASCII line was flagged lossy — the loss counter would "
+                     "fire on every beat and stop meaning anything")
+    if text_clean != clean_bytes.decode():
+        fails.append(f"clean line mangled by decode/strip: {text_clean!r}")
+
+    # (b) the bytes have to be RECOVERABLE, through the function the port loop
+    # actually calls — not through a copy of its logic in this test. Two lies
+    # the sidecar can tell, each graded here: writing NOTHING for a lossy line
+    # (the register dump is gone, as it was on 2026-11-30), and writing the
+    # RE-ENCODED TEXT (readable, and still missing every byte the dump needed).
+    sidecar = bytearray()
+    for raw_line, cap in ((panic_bytes, (text, lossy)),
+                          (clean_bytes, (text_clean, lossy_clean))):
+        sidecar += sidecar_bytes(raw_line, cap[1])
+        classify_line(cap[0], stats)
+    fixtures += 1
+    if b"panic'ed" not in bytes(sidecar):
+        fails.append("the lossy line was not kept byte-exact: the register dump "
+                     "would be gone, as it was on 2026-11-30")
+    if sidecar_bytes(panic_bytes, True) != panic_bytes + b"\n":
+        fails.append("sidecar_bytes did not hand over the raw bytes verbatim")
+    if sidecar_bytes(clean_bytes, False) != b"":
+        fails.append("an ASCII line was pushed into the sidecar: the byte log "
+                     "would fill with chatter and hide the one line that matters")
+    if stats["panic_lines"] != 1:
+        fails.append(f"the panic line did not raise panic_lines: {stats}")
+    # The boot that followed it is counted as a boot (that is how the 24 h gate
+    # saw this event at all), and SAFE was entered — the fail-closed chain,
+    # witnessed in the same counter set.
+    for line, want_key, want in (("=== ESP-CCR controller M1 boot ===", "boots", 1),
+                                 ("** SAFE MODE: acknowledge over the handset link (ACK)",
+                                  "safe_boots", 1),
+                                 ("reset reason: TASK_WDT", "", 0)):
+        fixtures += 1
+        classify_line(line, stats)
+        if want_key and stats[want_key] != want:
+            fails.append(f"{line[:32]!r} did not count as {want_key}: {stats}")
+    # The deliberate probe builds' abort() is NOT a panic: env:esp32_twdt*
+    # exist to abort on purpose, and a gate that called those panics would fail
+    # a soak for running the probe it was configured to run.
+    fixtures += 1
+    classify_line("abort() was called at PC 0x400fc83c on core 0", stats)
+    if stats["panic_lines"] != 1:
+        fails.append(f"an intentional abort() counted as a panic: {stats}")
+
     for f in fails:
         print(f"[soak selftest] FAIL: {f}")
     print(f"[soak selftest] {fixtures} fixtures, {len(fails)} failure(s)")
@@ -481,47 +655,71 @@ def main() -> int:
         "i2c_fault_lines": 0,
         "i2c_faults": {},      # "bus/op/addr" -> count
         "core_i2c_lines": 0,   # the core's own requestFrom error line
+        # The panic witness (2026-11-30 21:45): the IDF's own panic line, counted
+        # under its own name so a crash on a boot-less stretch of log cannot pass
+        # the clean gate by hiding a boot inside its own garbled output.
+        "panic_lines": 0,
+        # Capture honesty: how many console lines did NOT round-trip through
+        # UTF-8, and how many of them were kept byte-exact in the .bin sidecar.
+        # A soak record that says "0 lossy" is a claim; this is the evidence.
+        "lossy_lines": 0,
+        "sidecar_lines": 0,
+        "sidecar_path": None,
     }
 
+    sidecar_path = logdir / f"soak_{stamp}_capture.bin"
     ser = serial.Serial(args.port, args.baud, timeout=1.0)
     print(f"[soak] {time.strftime('%X')} logging raw to {raw_path}")
     t_end = time.monotonic() + args.hours * 3600.0
     last_hb = time.monotonic()
     heap_was_said = False   # the refusal shout is once per soak, not once per beat
     abort_was_said = False  # same, for the cut-stream shout
+    lossy_said = False      # same, for the first lossy line
 
-    with raw_path.open("a", buffering=1) as raw:
+    with raw_path.open("a", buffering=1) as raw, sidecar_path.open("ab") as binout:
         buf = b""
         while time.monotonic() < t_end:
             chunk = ser.read(256)
             if chunk:
                 buf += chunk
                 while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.decode("utf-8", "replace").strip()
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line, lossy = capture_line(raw_line)
                     if not line:
                         continue
                     raw.write(f"[{time.strftime('%X')}] {line}\n")
+                    if lossy:
+                        stats["lossy_lines"] += 1
+                        # The one line that makes the panic dump recoverable:
+                        # the TEXT log has already replaced the IDF's high bytes
+                        # with U+FFFD, so the bytes go to the sidecar untouched.
+                        # See capture_line: 2026-11-30 21:45 lost a whole register
+                        # dump exactly this way, on the one event in 24 h that
+                        # needed one.
+                        if not stats["sidecar_lines"]:
+                            print(f"[soak] {time.strftime('%X')} ** non-UTF-8 line "
+                                  f"(panic dump?): bytes kept verbatim in "
+                                  f"{sidecar_path} **")
+                            stats["sidecar_path"] = str(sidecar_path)
+                        stats["sidecar_lines"] += 1
+                        binout.write(sidecar_bytes(raw_line, True))
+                        binout.flush()
 
-                    if "M1 boot" in line:
-                        stats["boots"] += 1
+                    label = classify_line(line, stats)
+                    if label == "boot":
                         print(f"[soak] {time.strftime('%X')} BOOT #{stats['boots']}")
-                    elif "SAFE MODE" in line:
-                        stats["safe_boots"] += 1
+                    elif label == "safe":
                         print(f"[soak] {time.strftime('%X')} ** SAFE MODE **")
-                    elif "FATAL" in line or "PRIOR FAULT" in line:
-                        stats["fatal"] += 1
+                    elif label == "fatal":
                         print(f"[soak] {time.strftime('%X')} ** {line} **")
-
-                    mf = I2C_FAULT_RE.match(line)
-                    if mf:
-                        key = apply_i2c_fault(mf, stats)
-                        if stats["i2c_fault_lines"] == 1:
-                            print(f"[soak] {time.strftime('%X')} i2c bus fault "
-                                  f"attributed: {key} (§1 P10 — later ones count "
-                                  "quietly; the raw log carries every timestamp)")
-                    elif CORE_I2C_RE.search(line):
-                        stats["core_i2c_lines"] += 1
+                    elif label == "panic":
+                        print(f"[soak] {time.strftime('%X')} ** PANIC (IDF dump): "
+                              f"{line.strip()[:80]} — class in the text log, bytes in "
+                              f"the sidecar (docs/REVIEW.md §1 P10)")
+                    elif label.startswith("i2c-fault:") and stats["i2c_fault_lines"] == 1:
+                        print(f"[soak] {time.strftime('%X')} i2c bus fault "
+                              f"attributed: {label[10:]} (§1 P10 — later ones count "
+                              "quietly; the raw log carries every timestamp)")
 
                     m = HB_RE.match(line)
                     if m:
@@ -570,12 +768,20 @@ def main() -> int:
             f"i2c faults (§1 P10): {stats['i2c_fault_lines']} attributable — "
             f"{keys}; the core's own unattributable line appeared "
             f"{stats['core_i2c_lines']} time(s)")
+    stats["capture_note"] = (
+        f"capture: {stats['lossy_lines']} line(s) arrived non-UTF-8; "
+        + (f"{stats['sidecar_lines']} kept byte-exact in {stats['sidecar_path']} "
+           "(hexdump it for a register dump/backtrace)"
+           if stats["sidecar_lines"] else
+           "nothing needed the byte-exact sidecar")
+        + f"; IDF panic lines seen: {stats['panic_lines']}")
     sum_path.write_text(json.dumps(stats, indent=2))
     print(f"[soak] done. boots={stats['boots']} safe={stats['safe_boots']} "
-          f"fatal={stats['fatal']} gaps={stats['gap_events']} "
+          f"fatal={stats['fatal']} panic={stats['panic_lines']} gaps={stats['gap_events']} "
           f"rail(low/high/unseen)={stats['rail_low_lines']}/"
           f"{stats['rail_high_lines']}/{stats['rail_unseen_lines']} -> {sum_path}")
     print(f"[soak] {stats['heap_note']}")
+    print(f"[soak] {stats['capture_note']}")
     if "i2c_note" in stats:
         print(f"[soak] {stats['i2c_note']}")
     # The clean gate stays boots-and-gaps on purpose. A refused export needs a
@@ -583,7 +789,12 @@ def main() -> int:
     # failing the soak's exit code on a refusal would be a gate about whether
     # someone happened to press Download. The number is in the record and shouted
     # once on the console; that is what makes it visible without making it a gate.
-    clean = stats["boots"] <= 1 and stats["gap_events"] == 0
+    # panic_lines joins the gate, unlike those: on 2026-11-30 the panic's own
+    # output arrived garbled, and a gate reading only the boot count could be
+    # satisfied by a run where the crash swallowed the boot banner inside its own
+    # corrupted bytes. A named panic is the one witness that cannot be lost twice.
+    clean = (stats["boots"] <= 1 and stats["gap_events"] == 0
+             and stats["panic_lines"] == 0)
     return 0 if clean else 1
 
 

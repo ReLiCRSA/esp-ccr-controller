@@ -664,8 +664,11 @@ Still to do here: the `T,`/`D,`/`E,` stdout bridge and the headless web view.
 > other document does.
 
 The 24 h soak ended on 2026-11-23 (owner decision after 12.49 clean hours, so the
-M1 row is closed) and the port has been free since: everything below is flashed
-and bench-verified unless its own row says otherwise. What is left lives in the
+M1 row is closed). The port is **not** free now: a restarted 24 h soak runs from
+2026-12-01 17:11 (`logs/soak_20261130_204214.log`'s successor — that attempt is
+spent, see `docs/REVIEW.md` §1 P10/P17), so anything needing `/dev/ttyUSB0` waits
+for it. Everything below is flashed and bench-verified unless its own row says
+otherwise. What is left lives in the
 C2 row's open clause, in C3, and in the recorded-but-unfixed items of 16.
 
 | Step | Deliverable | State |

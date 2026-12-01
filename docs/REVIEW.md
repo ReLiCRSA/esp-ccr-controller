@@ -928,6 +928,21 @@ the expected number is four attributable plus one core line per boot and nothing
 between boots; any line outside that shape is exactly the fault this item was
 raised to catch, now with a name on it.
 
+**The 24 h attempt of 2026-11-30 20:42 is spent, and it did not come close** (recorded
+here so nobody re-grades it as a clean window). It ran ~63 min with `ctrl=1` healthy,
+then the P17 panic forced a reset and SAFE, and the remaining ~19 h of the capture are
+`HB st=3 ctrl=0` — SAFE idle, which is no evidence about a running controller. The
+counters themselves were exactly in shape for that one boot (`Wire1/endTransmission/0x76
+×3` + `Wire1/requestFrom/0x5C ×1` + 1 core line, nothing between boots — replayed with
+`tools/soak_replay.py`, exit 0), and the kill at 2026-12-01 17:08 meant no
+`_summary.json` was ever written; the replay is the record for that run.
+So P10 is graded on the restarted soak instead: **`logs/soak_20261201_171147.log`**,
+24 h from 2026-12-01 17:11:47, on the instrument as fixed the same day (P17) — board
+put back to STANDBY first by the published route (`ACK` → `OK SAFE RESTART`), and the
+new capture starts clean: `st=0 ctrl=1`, empty sidecar, `smp` from 0. Close condition,
+graded by the replay rather than by eye: `boots=1`, `panic_lines=0`, `safe_boots=0`,
+`fatal=0`, 4 attributable + 1 core line, `lossy_lines=0`, and the tool's exit code 0.
+
 ### P11 — `web_probe`'s transport comparison lost one answer and reported every
 later one as a firmware disagreement — **closed, 2026-11-29**
 
@@ -1516,6 +1531,96 @@ TX-aggregation quirk (`iwlwifi.11n_disable=8`) and trying the older installed fi
 (34/38 are on disk). A rerun of one P13-shape leg after the repair is optional — it is
 only needed if a *client-side* heavy-shape number is ever wanted again; P13 and P14 are
 closed on the console-wire evidence, which never depended on this card.
+
+### P17 — an unsolicited `IllegalInstruction` panic at idle, 63 minutes into a soak — **open; the instrument lost the one artefact that could explain it**
+
+Found by the very soak §1 P10 was waiting on. At **2026-11-30 21:45:27**
+(`logs/soak_20261130_204214.log`) the board took a hardware reset it had not been
+asked for, and the panic's own first line survived — badly garbled, but readable:
+
+```
+…tation Error: Core… 0 panic'ed (IllegalInstruction). Exception was unhand…
+rst:0x7 (TG0WDT_SYS_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+reset reason: TASK_WDT
+```
+
+This is the **first unexpected panic in any log this repo owns**. Every other
+panic-class line in `logs/` (`grep -ahoE 'Guru|IllegalInstruction|abort\(\)' logs/*.log`)
+is an `abort() was called at PC 0x400fc83…` from `env:esp32_twdtmeasure` /
+`env:esp32_twdtmask` — probes built to crash on purpose.
+
+**What the board's own last words were** — the beat immediately before it, at
+21:45:25, is unremarkable on every axis the telemetry covers:
+
+| witness at the last beat | value | reading |
+|---|---|---|
+| `st=0 ctrl=1` | STANDBY, control task alive | not SAFE, not a dive |
+| `worst=3` (ms) | whole capture: 13 955 beats at 0, 614 at 3, 144 at 4 | no ramp toward the 1500 ms stall budget, no approach to the 3 s TWDT |
+| `stk=1996 u2stk=3648` | | no stack creep; the uart2 overflow of 2026-11-23 is not this |
+| `heap=187456 heapmin=169824 heapbig=110580` | | no memory pressure, no fragmentation trend |
+| `i2cerr=0 rec=0`, 4 `I2C FAULT` lines total | all four at 21:45:28-31, i.e. inside the post-panic boot; **zero before the crash** | no bus trouble preceded it |
+| `vbat=4.08 batlow=0`, `logskip/surfskip/contskip=0`, `cfggen=1/1` | | power and logging healthy |
+
+So: idle, healthy on every measured quantity, 3 953 s into the boot (`smp=59 298`
+at that last beat), one occurrence
+in 20.4 h of capture, and nothing in the beats predicts it.
+
+**What the fail-closed chain did with it — this half is a pass, and an unusually
+complete one.** The IDF's panic handler tripped the task watchdog (`TG0WDT_SYS_RESET`),
+the boot read `reset reason: TASK_WDT`, and the WDT branch of the boot policy forced
+**SAFE**: `** SAFE MODE: acknowledge over the handset link (ACK) or power-cycle after
+fix`, `solenoid pin left failsafe-high-impedance, no control task`, web AP offline,
+handset link ACK-only. `HB st=3 ctrl=0 vote=0.000` for the following 19 h. The heap
+number that looks alarming across the boundary — free 185 360 → 261 752 — is the
+control task's and sensor-side stacks simply not allocated in SAFE, not a leak: the
+same jump appears on every SAFE boot in the log. Recovery was the published one:
+`ACK` over the handset link → `OK SAFE RESTART` → `T,…,STANDBY`. The boot's I²C
+cluster was exactly P10's shape (`Wire1/endTransmission/0x76 ×3` +
+`Wire1/requestFrom/0x5C ×1` + one `Wire.cpp:499` core line), which is worth stating:
+the crash did not disturb the bus story.
+
+**Why it stays open: the evidence was destroyed by our own instrument, not by the board.**
+`soak_logger.py` decoded every line with `decode("utf-8", "replace")` before writing
+the log. The IDF prints its panic header and register dump with high bytes interleaved
+— values no UTF-8 sequence can represent — so what reached the file was U+FFFD where
+the PC, the backtrace and even the core number used to be. The class survived; the
+address did not. And it is unrecoverable now: the file *is* the post-decode text, so
+there is nothing left to re-parse (a fixture in `soak_logger.py --selftest` pins
+exactly that — already-decoded mojibake round-trips losslessly and keeps nothing).
+Hence the split verdict: **P10's instrument worked** (it caught the boot, counted the
+faults, and named the class), **and the same instrument was blind to the one artefact
+a human could have decoded.**
+
+**The fix, measured 2026-12-01** (same day, before the next soak started):
+`capture_line()` now byte-level round-trips every line — re-encode what was decoded
+and compare — and `sidecar_bytes()` appends the lossy lines **verbatim** to
+`logs/soak_<stamp>_capture.bin`, which the tool creates on every run and reports in
+`capture_note`. The panic's own first line now also has a counter, `panic_lines`, and
+it joined the exit gate (`clean = boots≤1 AND gaps=0 AND panic_lines=0`): counting
+this event only as a boot was nearly enough, but a panic can garble its own boot
+banner inside the same corrupted burst, and a gate reading a boot count of zero would
+have called that run clean. An intentional `abort()` from the twdt probe builds must
+**not** count as a panic, and a fixture pins that too. Selftest 17 → 25 fixtures,
+exit 0; mutation-checked in five directions — loss check removed, sidecar writes
+nothing, sidecar writes re-encoded text, sidecar writes clean lines too, panic counted
+as a boot — 5 breaks, 5 caught, file restored byte-identical. `tools/soak_replay.py`
+was added to grade the counters against a *real* capture instead of only hand-built
+fixtures: replaying the crashed log gives boots=1, panic_lines=1, safe_boots=2 (the
+one boot printed `SAFE MODE` twice), 4 attributable I²C faults keyed
+`Wire1/endTransmission/0x76 ×3` + `Wire1/requestFrom/0x5C ×1`, 1 core line, and
+`lossy_lines=0` — that zero is the finding, not a pass.
+
+**Next step, and it is a reproduction question, not a reading question.** One panic in
+20.4 h at idle, with the dump lost, is not diagnosable from this log: there is no PC, no
+backtrace, and no second occurrence to compare. What this repo can do is buy the
+evidence in advance — the restarted soak (`logs/soak_20261201_171147.log`, 24 h from
+2026-12-01 17:11) runs on the fixed instrument, so a repeat arrives with its register
+dump intact and the finding becomes decodable instead of anecdotal. If that soak comes
+back clean and nothing repeats, this stays open as a single unreproduced event with a
+named class and a documented failure response — which is the honest ceiling for one
+occurrence whose address was lost. If it repeats, the sidecar is the whole finding's
+next paragraph.
+
 ---
 
 ## 2. The finding index
@@ -1563,6 +1668,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the board's heap was invisible to everything except a 503 count | `503 "no memory for export"` was the only heap telemetry this bench could see, and it arrived after the allocation had already failed; the web layer kept a minimum (`minFreeHeap()`) that **nothing in the tree called** | **closed 2026-11-29** | one owner (`comms/heapwatch`) for four counters: the `HB` beat's appended `heap=/heapmin=/heapbig=/expref=`, `GET HEAP` on both transports, and a refusal counter sampled at the refusal. Both export routes malloc the header's own `kExportBlock`, and the tools read that constant out of the header. Witnessed as arithmetic on metal (`logs/p12_storm_8c_d_stdout_20261129.log`): block 38 900 against the 65 536 asked, **19 refusals counted and the same 19 seen by clients** | §1 P12 |
 | a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **closed, 2026-11-29** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg. Closed on two legs: the evidence is console-wire (immune to the §1 P16 PC fault, flood-reached gates passed board-side), and §1 P15 removed the allocation that made the dip actionable; attribution and the squeeze battery stay described, not queued | §1 P13 |
 | under a storm shape the board's AP appeared to stop answering this PC (368/392 `EHOSTUNREACH` on legs b/c) while its `WIFI,` line kept claiming an associated station | the PC's own Wi-Fi (Intel 9260 `iwlwifi`) crashed 209× on 2026-11-29 — `Queue … stuck for 10000 ms` + `Microcode SW error` restarts: association and ICMP survive, TCP blacks out ~10 s at a time | **closed as this PC's hardware fault, 2026-11-29 — not the bench tooling, not the controller** | §1 P16 names it with kernel evidence; P13 legs' client tallies re-labelled as floors (firmware counters unaffected); repair or replace the card, then one rerun if any client-side heavy-shape number is ever needed again | §1 P14, §1 P16 |
+| an unsolicited `IllegalInstruction` panic at idle, 63 min into a soak — and the soak instrument could not keep its register dump | first unexpected panic in any log here (`logs/soak_20261130_204214.log` 21:45:27); every witness at the last beat healthy (`worst=3 ms`, `stk=1996`, `heapmin=169824`, `i2cerr=0`, `vbat=4.08`); the fail-closed chain passed cleanly (TASK_WDT → SAFE, solenoid high-Z, web AP offline, back via `ACK`). The dump was lost because `soak_logger.py` decoded lines with `errors="replace"` | **open as a single unreproduced event; the instrument half closed 2026-12-01** — byte-level round-trip detection + verbatim `soak_<stamp>_capture.bin` sidecar + `panic_lines` in the exit gate; selftest 17→25 fixtures, 5 mutations all reddened; `tools/soak_replay.py` grades counters against real captures; the restarted 24 h soak runs on the fixed tool | §1 P17 |
 | the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
 | the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (witnessed on metal the same day) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
 | the dashboard flaps "board down" → green under no load, and heavy flood legs lose connects — and 209 kernel `iwlwifi Microcode SW error` / `Queue … stuck for 10000 ms` crashes on this bench PC on 2026-11-29 explain both | the page's socket survives and only its 3 s silence rule trips; the board's beats never blink; TCP to the board blacks out ~10 s at a time while ICMP answers at 7–13 ms, at −28 dBm; the same cadence as P14's EHOSTUNREACH | **closed as this PC's hardware fault, 2026-11-29** — neither the bench tooling nor the controller | BENCH.md names the card's signature; P13/P15 client-side tallies re-labelled as floors; firmware counters unaffected; P14 closed on this | §1 P16 |

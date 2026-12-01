@@ -939,9 +939,22 @@ counters themselves were exactly in shape for that one boot (`Wire1/endTransmiss
 So P10 is graded on the restarted soak instead: **`logs/soak_20261201_171147.log`**,
 24 h from 2026-12-01 17:11:47, on the instrument as fixed the same day (P17) — board
 put back to STANDBY first by the published route (`ACK` → `OK SAFE RESTART`), and the
-new capture starts clean: `st=0 ctrl=1`, empty sidecar, `smp` from 0. Close condition,
-graded by the replay rather than by eye: `boots=1`, `panic_lines=0`, `safe_boots=0`,
-`fatal=0`, 4 attributable + 1 core line, `lossy_lines=0`, and the tool's exit code 0.
+new capture starts clean: `st=0 ctrl=1` from the first beat, empty sidecar, and the
+first beat carries `smp=294` — the logger attached about 30 s after the `ACK`
+restart, so **this capture holds no boot banner at all**. Close condition, graded by
+the replay rather than by eye: `boots=0` (the tool's gate is `boots<=1`: at most one
+unexpected reset in 24 h), `panic_lines=0`, `safe_boots=0`, `fatal=0`,
+`gap_events=0`, no I²C line of any kind inside the steady window, `lossy_lines=0`,
+and the tool's exit code 0.
+
+**Correcting a condition I wrote wrong the same afternoon:** that first version asked
+the replay for "4 attributable + 1 core line". This capture cannot produce them — they
+belong to a boot the logger was not attached for. The 4+1 shape is witnessed
+elsewhere (the 2026-11-29 metal log, and P17's crashed run, both replayed), and what
+P10 owes is the count **inside a healthy 24 h window: zero**, which is what a capture
+with no boot inside it can and must show. A future soak opened before power-on gets
+the boot cluster as well; this one does not, and that is a property of the capture,
+not a hole in the result.
 
 ### P11 — `web_probe`'s transport comparison lost one answer and reported every
 later one as a firmware disagreement — **closed, 2026-11-29**

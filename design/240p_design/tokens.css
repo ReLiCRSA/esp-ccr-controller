@@ -1,0 +1,284 @@
+/* ESP-CCR wired handset — design tokens, 320 x 240 touch variant.
+ *
+ * Extends design/handset-screen/tokens.css (320 x 172 OLED, three buttons).
+ * Panel now: 2.8" IPS LCD (ILI9341-class) 320 x 240 with backlight, resistive
+ * XPT2046 touch, ESP32-S3, LVGL as the implementation target.
+ *
+ * Carried forward UNCHANGED, because the reasons they exist have not changed:
+ *   - the whole colour set and its meaning contract (colour is meaning; every
+ *     meaning also has a word and a shape; `held` is never running text on
+ *     `panel` — 4.47:1 sits under the 4.5:1 AA floor);
+ *   - the font contract: one family, uniform digit advances, O unmistakable
+ *     from 0 (the bench defect that started it — a dotted-zero mono face made
+ *     `OK` render as `0K`);
+ *   - the type scale 44 / 26 / 16 / 13 / 11 px and the 11 px floor. The new
+ *     panel has the same ~320 px width and a similar pixel pitch, so the
+ *     sizes that were chosen for a wet mask and glare still apply;
+ *   - the motion rule: nothing loops, nothing blinks. `T,` still arrives at
+ *     2 Hz and `D,` at 0.5 Hz; a 2 Hz pulse anywhere on an IPS backlight is a
+ *     strobe, and "which number just changed" is not a question to answer
+ *     with flicker.
+ *
+ * Everything NEW below is touch, and is marked. The two governing numbers:
+ *   - 44 px is the absolute minimum for any target a gloved finger can be
+ *     expected to hit on resistive touch (WCAG 2.5.8 / ISO 9241-9.4 floor);
+ *   - 48 px is the drawn standard, because a resistive panel's worst-case
+ *     offset near the edges of a 2.8" active area is a millimetre or two, and
+ *     44 px of drawn target is 43 px of luck at the bezel.
+ */
+
+:root {
+  /* ---------------------------------------------------------------- surface */
+  --bg:     #05080C;  /* the only background. On IPS this is a backlit near-black, not OLED-off: sunlight tests in index.html keep a bleed floor */
+  --panel:  #101A24;  /* raised strip: reply band, active tab, rows. 1.14:1 on bg */
+  --track:  #16232F;  /* empty gauge / scroll viewport track. 1.26:1 on bg */
+  --line:   #263645;  /* 1 px separators and neutral outlines. 1.62:1 on bg */
+
+  /* ------------------------------------------------------------------- text */
+  --ink:    #EAF1F8;  /* primary text. 17.62:1 on bg, 15.42:1 on panel */
+  --dim:    #8DA2B4;  /* labels, captions, notes. 7.61:1 on bg, 6.66:1 on panel */
+
+  /* ----------------------------------------------------------------- meaning */
+  --live:   #3ED0E6;  /* measured / answered now. 10.86:1 on bg */
+  --ok:     #35D6A0;  /* a verdict the controller actually passed. 10.78:1 on bg */
+  --warn:   #FFB020;  /* degraded, not alarming: warning-class FLAGS bit, or a fault reported without a bit. 10.97:1 on bg */
+  --crit:   #FF4B4B;  /* alarm severity as the controller states it: critical FLAGS bit, an ERR refusal of something the diver could do, or a FAIL verdict. ERR unknown key / ERR not implemented stay `held`. 6.08:1 bg, 5.32:1 panel */
+  --held:   #6D8397;  /* NOT this cycle's number. 5.11:1 on bg, 4.47:1 on panel — never running text on panel */
+  --onfill: #05080C;  /* text drawn on a filled meaning band: 6.08:1 on crit, 10.97:1 on warn */
+
+  /* ------------------------------------------------------------ type tokens */
+  --font-ui: 'DejaVu Sans', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
+
+  --size-hero:    44px;  /* depth and ppO2 — unchanged from the old panel */
+  --size-hero-2:  26px;  /* ceiling, NDL, second-tier values */
+  --size-title:   16px;  /* screen titles (the condition strip doubles as one) */
+  --size-value:   13px;  /* row values, reply line */
+  --size-label:   11px;  /* labels, chips, hints, captions — the floor */
+
+  --lh-tight: 1.05;
+  --lh-row:   1.2;
+
+  /* ------------------------------------------------------ spacing / canvas */
+  --space-1: 4px;
+  --space-2: 8px;    /* standard inset from the edge (LM/RM in the generator) */
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;   /* reply band height; also the status band rhythm */
+  --space-6: 26px;   /* condition strip height */
+
+  --canvas-w: 320px;
+  --canvas-h: 240px;   /* NEW: +68 px of body over the old panel */
+
+  /* Band grid, px from the top. Sum = 240 exactly. NEW: the extra height is
+   * spent on the dock (48) and a taller body (124), never on fatter chrome. */
+  --band-status:  22px;  /* 0..22   mode chip, link chip, battery, clock — all from `T,` */
+  --band-cond:    26px;  /* 22..48  the condition strip: alarm, warning, held, refusal, or the screen's title */
+  --band-body:   124px;  /* 48..172 one screen's content; lists use 48 px rows + rail */
+  --band-reply:   20px;  /* 172..192 the controller's last line, verbatim, + who spoke */
+  --band-dock:    48px;  /* 192..240 four tabs + one context slot, each 64 x 48 — NEW */
+
+  --stroke-min: 1px;
+  --radius:     0px;     /* square: at this pitch a corner radius is lost pixels */
+  --radius-chip: 1px;
+
+  /* ------------------------------------------------------------ motion */
+  --t-one: 120ms ease-out;   /* one-shot state change only */
+  --t-bar: 250ms linear;     /* a bar that grows once */
+  /* no --t-loop, and never one. Nothing on this panel repeats. */
+
+  /* ------------------------------------------------- redundancy by shape */
+  --shape-crit-fill: var(--crit);        /* solid band + dark text + a word */
+  --shape-warn-stroke: 1px solid var(--warn);
+  --shape-held-stroke: 1px solid var(--held);
+
+  /* ==========================================================================
+   * TOUCH TOKENS — all NEW. These did not exist because the old panel had
+   * no touch, and a three-button panel cannot misuse them.
+   * ======================================================================== */
+
+  --touch-min: 44px;      /* absolute floor, both axes. Asserted by the build. */
+  --touch-cell: 48px;     /* the drawn standard: dock cells, rows, rail arrows */
+  --touch-cell-w: 64px;   /* dock cell width: 5 across 320 exactly */
+
+  --row-pitch: 48px;      /* list row pitch; the hit area is the whole pitch,
+                           * even for a row cut by the fold (visible band >= 24,
+                           * listed as a peek exception in DESIGN.md) */
+  --rail-col: 48px;       /* scroll rail column x 264..312 when a list scrolls */
+  --rail-arrow: 48px;     /* up/down targets; hold to repeat, one row per step */
+  --list-text-w: 248px;   /* row text never runs under the rail: rows stop at x 256 */
+
+  --stepper-h: 56px;      /* -/+ numeric editors: 64 x 56 each side of the value.
+                           * Taller than 48 because a gloved thumb lands low. */
+  --target-h: 48px;       /* big labelled action targets (SEND · DIVE START …) */
+
+  /* The hit layer: every drawn control records its >= 44 px rectangle in a
+   * hidden group inside each screen SVG. The contact sheet can show it. It is
+   * review chrome (neutral dashed outline + size), never drawn on the panel. */
+  --hit-stroke: #8DA2B4;
+}
+
+/* ---------------------------------------------------------------- primitives */
+
+.hud {
+  width: var(--canvas-w);
+  height: var(--canvas-h);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--size-label);
+  line-height: var(--lh-row);
+  overflow: hidden;
+}
+
+.num { font-family: var(--font-ui); font-variant-numeric: tabular-nums; }
+
+.hero  { font-family: var(--font-ui); font-size: var(--size-hero);   font-weight: 600; letter-spacing: -.5px; line-height: var(--lh-tight); }
+.hero2 { font-family: var(--font-ui); font-size: var(--size-hero-2); font-weight: 600; letter-spacing: -.3px; line-height: var(--lh-tight); }
+.title { font-family: var(--font-ui); font-size: var(--size-title);  font-weight: 700; }
+.value { font-family: var(--font-ui); font-size: var(--size-value);  font-weight: 500; }
+.label { font-family: var(--font-ui); font-size: var(--size-label);  font-weight: 500; letter-spacing: .4px; }
+
+/* Meaning classes. Use one per value, never two on the same number. */
+.m-live  { color: var(--live); }
+.m-ok    { color: var(--ok); }
+.m-warn  { color: var(--warn); }
+.m-crit  { color: var(--crit); }
+.m-held  { color: var(--held); }
+.m-dim   { color: var(--dim); }
+
+/* The condition strip. `crit` fills the whole band with dark text: the loudest
+ * thing on the panel is the alarm. NEW: a calm strip also carries the screen's
+ * TITLE (`.strip--title`), so opening a screen never moves the strip's layout
+ * — the strip's job is "what is true now", and when nothing is wrong, the
+ * screen says what it is instead. */
+.strip            { height: var(--band-cond); display: flex; align-items: center; padding: 0 var(--space-2); }
+.strip--crit      { background: var(--shape-crit-fill); color: var(--onfill); font-weight: 700; }
+.strip--warn      { background: var(--panel); color: var(--warn); border-top: var(--shape-warn-stroke); border-bottom: var(--shape-warn-stroke); font-weight: 700; }
+.strip--held      { background: var(--panel); color: var(--held); border-top: var(--shape-held-stroke); border-bottom: var(--shape-held-stroke); font-weight: 700; }
+.strip--title     { background: var(--panel); border-bottom: 1px solid var(--line); font-weight: 700; }
+.strip--none      { color: var(--dim); }
+
+/* Chip: the word is mandatory, the colour is the second signal. */
+.chip {
+  font-size: var(--size-label);
+  padding: 2px 5px;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-chip);
+  background: var(--panel);
+}
+.chip--filled      { background: currentColor; color: var(--onfill); border-color: currentColor; }
+.chip--held        { color: var(--held); }
+.chip--warn        { color: var(--warn); }
+.chip--crit        { color: var(--crit); }
+.chip--ok          { color: var(--ok); }
+.chip--live        { color: var(--live); }
+
+/* Reply band: the controller's own last line, verbatim, prefixed by who spoke.
+ * `CTRL ·` is a real reply; `HANDSET ·` is a local notice, labelled as such. */
+.reply {
+  height: var(--band-reply);
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--space-2);
+  font-family: var(--font-ui);
+  font-size: var(--size-value);
+}
+.reply--err  { color: var(--crit); }
+.reply--warn { color: var(--warn); }
+.reply--held { color: var(--held); }
+.reply .hint { font-family: var(--font-ui); font-size: var(--size-label); color: var(--dim); }
+
+/* Gauge / viewport track: filled portion uses the meaning colour, track never does. */
+.gauge       { background: var(--track); height: 6px; }
+.gauge > i   { display: block; height: 6px; background: var(--live); transition: width var(--t-bar); }
+.gauge--warn > i { background: var(--warn); }
+.gauge--crit > i { background: var(--crit); }
+
+/* ==========================================================================
+ * TOUCH PRIMITIVES — all NEW.
+ * ======================================================================== */
+
+/* The dock: four tabs + one context slot. Fixed pixels on every screen except
+ * link-lost, where the whole dock is hidden — a tap cannot reach a silent
+ * controller, and offering buttons that do nothing is its own kind of lie. */
+.dock {
+  height: var(--band-dock);
+  display: grid;
+  grid-template-columns: repeat(5, var(--touch-cell-w));
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+.tab {
+  min-height: var(--touch-cell);          /* 48 x 64 drawn; hit = the whole cell */
+  display: flex; align-items: center; justify-content: center;
+  font-size: var(--size-label); color: var(--dim);
+}
+.tab--active {
+  background: var(--panel); color: var(--ink);
+  box-shadow: inset 0 3px 0 var(--live);  /* the live top bar: shape, not colour */
+}
+
+/* The context slot — the only dock cell whose meaning changes:
+ *   slot--cmd      default, opens the command list
+ *   slot--ack      ONLY while a critical FLAGS bit (0,1,3) is set: solid red,
+ *                  the single red target on the panel, one tap, any screen
+ *   slot--restart  SAFE mode: solid warn fill. Never labelled ACK: in SAFE,
+ *                  the press means reboot, and the label must say so
+ *   slot--act      the screen's primary labelled act (RUN, CONFIRM, SEND, ...)
+ * The meaning changes; the position never does. */
+.slot            { min-height: var(--touch-cell); display: flex; flex-direction: column;
+                   align-items: center; justify-content: center; font-size: var(--size-label); }
+.slot--cmd      { background: var(--panel); border: 1px solid var(--line); color: var(--ink); }
+.slot--ack      { background: var(--crit); color: var(--onfill); font-size: var(--size-title); font-weight: 700; }
+.slot--restart  { background: var(--warn); color: var(--onfill); font-weight: 700; }
+.slot--act      { background: var(--panel); border: 1px solid var(--ink); color: var(--ink); }
+
+/* Row lists: NEW pitch. 48 px rows, hit = full pitch; the rail column means
+ * row text stops at x 256 and never runs under a scroll arrow. */
+.rows { display: flex; flex-direction: column; }
+.row  { height: var(--row-pitch); display: flex; align-items: center; gap: var(--space-2);
+        padding: 0 var(--space-2); border-bottom: 1px solid var(--line); }
+.row--peek { height: var(--band-body); overflow: hidden; } /* fold-cut; exception listed in DESIGN.md */
+.row--locked { color: var(--held); }
+.row--locked::after { content: "LOCKED"; font-size: var(--size-label); color: var(--held); margin-left: auto; }
+.row--safety::after { content: "SAFETY"; font-size: var(--size-label); color: var(--warn); margin-left: auto; }
+
+/* Scroll rail: x 264..312. Arrows are 48 x 48 with hold-to-repeat; the thumb
+ * is position, not decoration; `n/m` is drawn in the track band. Scrolling by
+ * swipe may exist; it is NEVER the only way. */
+.rail        { width: var(--rail-col); display: flex; flex-direction: column; }
+.rail-arrow  { width: var(--rail-arrow); height: var(--rail-arrow);
+               background: var(--panel); border: 1px solid var(--ink); }
+.rail-track  { flex: 1; background: var(--track); }
+.rail-thumb  { background: var(--ink); }
+
+/* Numeric editor: 64 x 56 steppers flanking a 44 px value. Hold-to-repeat
+ * lives only here and on the rail arrows. The write itself is a labelled
+ * SEND in the context slot — never a stray tap on a number. */
+.stepper     { width: var(--touch-cell-w); height: var(--stepper-h);
+               background: var(--panel); border: 1px solid var(--ink);
+               font-size: var(--size-hero-2); }
+
+/* Big action target (DIVE START send, CELLPROOF OVERRIDE): full width,
+ * 48 px drawn, one word label, answer quoted in the reply band. */
+.act-target  { min-height: var(--target-h); background: var(--panel);
+               border: 1px solid var(--ink); display: flex;
+               align-items: center; justify-content: center;
+               font-weight: 700; font-size: var(--size-value); }
+
+/* Hit layer (review aid, never on the panel): each screen SVG carries a
+ * hidden <g class="hit"> of its >= 44 px rectangles; the sheet toggles it. */
+.hit { display: none; }
+.hit-on .hit { display: initial; }
+
+/* Press feedback: the handset has no hover. A press is acknowledged by the
+ * reply band quoting the controller's answer — never by an invented animation
+ * beyond a one-shot shade. */
+.press { transition: background var(--t-one); }
+
+@media (prefers-reduced-motion: reduce) {
+  .gauge > i, .press { transition: none; }
+}

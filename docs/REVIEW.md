@@ -956,11 +956,22 @@ with no boot inside it can and must show. A future soak opened before power-on g
 the boot cluster as well; this one does not, and that is a property of the capture,
 not a hole in the result.
 
-Mid-run witness, 2026-12-02 07:06 (13 h 55 min in, 10 034 beats): that replay already
+Mid-run witness, 2026-12-02 11:59 (18 h 48 min in, 13 528 beats): that replay already
 exits 0 at this point — `boots=0, panic_lines=0, safe_boots=0, fatal=0, gap_events=0`,
-no I²C line of any kind, `lossy_lines=0`, sidecar 0 bytes, every beat `st=0 ctrl=1`.
-The run's one unusual feature is a heap event, not a reset; it is recorded under §1 P13
-and touches none of these counters.
+no I²C line of any kind, `lossy_lines=0`, sidecar 0 bytes, **every beat `st=0 ctrl=1`**,
+`i2cerr=0 rec=0` and `expref=0 expab=0` on all 13 528. The run's one unusual feature is
+a heap event, not a reset; it is recorded under §1 P13 and touches none of these
+counters.
+
+**One instrument gap that gap exposed, for whoever runs the next soak:** the capture holds
+**63 non-`HB` lines** — the AsyncTCP / WiFiUdp / `wifi: radio down` / `web: radio off`
+cluster of §1 P13 — and `classify_line()` counts **none of them**: it knows boot, SAFE,
+fatal, panic, I²C and gap shapes, and radio-layer failure lines are not a shape. A soak
+can therefore exit 0 with a radio stack printing errors for 40 seconds in the middle of
+the window. That is not P10's condition (this item is about bus attribution), but a
+`radio_lines` counter with the same treatment as `panic_lines` — pattern, fixture,
+mutation in both directions — is the cheap close, and it cannot be added to the logger
+while it holds the port.
 
 ### P11 — `web_probe`'s transport comparison lost one answer and reported every
 later one as a firmware disagreement — **closed, 2026-11-29**
@@ -1338,30 +1349,50 @@ from P13 forever: a board's biggest contiguous block under load is not its free 
 and the six-row four-boot table plus the AP-down witness on `b` are the measurement of
 that. What is closed: the expectation that the firmware must do anything about it.
 
-**A witness from 2026-12-02 that moves the squeeze's trigger from "under load" to
-"unasked":** the 24 h soak (`logs/soak_20261201_171147.log`, read mid-run at 07:06,
-10 034 beats so far) put the block under the ruler **with no client on the board at
-all**. `heapbig` fell 110 580 → 106 484 → 94 196 → 25 588 → **1 716** in four beats
-(00:28:57 → 00:29:12), free heap 187 880 → **80 472**, and stayed under 65 536 for
-**443 consecutive beats ≈ 37 min** (00:29:07 → 01:05:59), then snapped back in one beat
-to free 228 136 / block 110 580 — a *higher* free figure than the 187 880 it held
-before the event. Throughout: `st=0 ctrl=1`, `worst=` 2–3 ms (no beat penalty at all),
-`stk=1948 u2stk=4080` unmoved, `expref=0 expab=0`.
+**A witness from 2026-12-02 that moves the squeeze's trigger off "under a web flood"
+entirely:** the 24 h soak (`logs/soak_20261201_171147.log`, read mid-run — 13 528 beats
+at 11:59) put the block under the ruler **with no web request served at all**. `heapbig`
+fell 110 580 → 106 484 → 94 196 → 25 588 → **1 716** in four beats (00:28:57 → 00:29:12),
+free heap 187 880 → **80 472**, and stayed under 65 536 for **443 consecutive beats
+≈ 37 min** (00:29:07 → 01:05:59). Then, at **01:06:03–01:06:04**, in the same second:
 
-Two things this settles and one it does not. It settles that P13's squeeze **does not
-need a client**: every earlier leg needed a flood to push the block down, and this
-board was alone in a room with no browser attached. And it shows what P15 really
-bought: a download asked for at 00:30 would have been served anyway, because the routes
-stream now — the same shape that produced 19 counted refusals in the P12 storm has zero
-consequence on this firmware, and `expref=0` is the proof, not an assumption. What it
-does not settle is **who held those ~107 KB for 37 min and why they came back with
-40 KB to spare**: the beat line has no field for that, and with no dump and no client,
-attribution is exactly the study P13 already labelled curiosity-grade once the
-allocation was gone. It is recorded here so the next person who watches `heapbig=` does
-not read 110 580 as this board's resting number: on the previous 20.4 h idle soak
-(`logs/soak_20261130_204214.log`, 14 713 beats) the block never left 110 580, so this
-is not a standing condition, and the one other sub-ruler sighting in a soak
-(`logs/soak_20261129_205938.log`: min 55 284, 2 beats) is milder still.
+```
+[01:06:03] wifi: radio down (idle: no station for WIFI_IDLE_MIN)
+[01:06:03] E (28510614) wifi_init_default: esp_wifi_get_mac failed with 12289
+[01:06:03] web: radio off
+[01:06:04] HB … heap=228136 heapmin=80472 heapbig=110580     (previous beat: 125900 / 8692)
+```
+
+So the owner of those bytes is now named, and it is the **radio**: the idle policy
+(`WIFI_IDLE_MIN` default 10 min, `src/comms/settings.cpp:92`; the cause string is
+`main.cpp:2296`) took the stack down, and the block came back and free heap rose to
+**228 136 — 40 KB above the 187 880 the board held with the radio up**. 110 580 is not
+this board's resting block; the resting block **with the radio up** is smaller, and
+whatever churned at 00:28:57 pushed it to 1 716 for half an hour.
+
+What the same 63 non-`HB` lines in the capture say about those 37 minutes: 59 of them sit
+inside it, at 00:29:06–00:29:46 — `tcp_accept(): _accept failed: pcb is NULL` (AsyncTCP,
+×54) and `endPacket(): could not send data: 12` (WiFiUdp, ×5). So the radio stack was
+failing to take connections and failing to send UDP while the block was at 1 716, and
+`expref=0 expab=0` says no HTTP request was ever served or refused in the window.
+
+Three things this settles and one it does not. It settles that P13's squeeze **does not
+need a served client** — no leg of the flood table was running here, and the block still
+went under the ruler. It settles that **110 580 was never a resting value**: every leg
+that quoted it sampled a radio-up boot, and this soak watched the radio's own footprint
+(≈40 KB) leave in one beat. And it prices what §1 P15 bought: the identical shape in the
+P12 storm produced 19 counted export refusals; here, with the block at 1 716 for 37 min,
+the routes asked for nothing and `expref=0` across 13 528 beats is the measurement, not
+an assumption. What it does **not** settle is what started the churn at 00:28:57 — the
+`pcb is NULL` errors arrive 9 s *after* the block had already gone, so they are a symptom
+in the same stack, not the trigger. Attribution one level deeper needs a per-owner byte
+budget, which the beat line has no field for, and that is the study P13 already labelled
+curiosity-grade once the 64 KiB allocation was gone.
+
+Comparators so this is not read as a standing condition: the previous 20.4 h idle soak
+(`logs/soak_20261130_204214.log`, 14 713 beats) never took the block off 110 580, and
+`logs/soak_20261129_205938.log` reached 55 284 for 2 beats — milder, and in neither case
+did a client pay for it.
 
 ---
 

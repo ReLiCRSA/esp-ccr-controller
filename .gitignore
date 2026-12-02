@@ -12,3 +12,10 @@ soak_run.out
 # graphify's knowledge-graph output: regenerated from the tree on demand, and
 # a rebuild rewrites every file in it. Nothing in the repo reads it.
 graphify-out/
+
+# Staged decoder for the board's flash coredump partition (docs/REVIEW.md §1 P17,
+# BENCH.md "Reading the board's own crash dump"): a shallow clone of
+# espressif/esp-coredump plus the venv it lives in. Both are re-fetchable from the
+# pinned versions the docs name (clone commit 36baa53, espcoredump v1.18.1,
+# esptool 5.7.0), so the repo records the versions, not 40 MB of vendored tree.
+tools/vendor/

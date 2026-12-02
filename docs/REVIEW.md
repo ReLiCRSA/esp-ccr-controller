@@ -1723,9 +1723,33 @@ question.**
    The 64 KiB partition at `0x3f0000` has seen exactly one crash since it was flashed —
    this one — and the ELF on disk still matches the flashed build. Procedure: after the
    running 24 h soak ends, put the board in download mode (a button decision for the
-   owner, not something the software can ask for) and read the raw 64 KiB
-   (`esptool read_flash 0x3f0000 0x10000 …`), then `espcoredump.py info_corefile -t
-   elf <dump> .pio/build/esp32/firmware.elf`. It cannot be read during the soak: the
+   owner, not something the software can ask for) and read the raw 64 KiB, then decode
+   it. **The decoder is staged and versioned since 2026-12-02** — `tools/vendor/esp-coredump/`
+   (clone of `espressif/esp-coredump`, commit `36baa53`) with its own venv
+   `tools/vendor/venv-coredump/` — espcoredump **v1.18.1**, esptool **5.7.0** — because
+   neither is in the bench `penv` and nothing here has `xtensa-esp-elf-gdb` on `PATH`
+   (pass it with `-g ~/.platformio/packages/tool-xtensa-esp-elf-gdb/bin/…`):
+
+   ```
+   ~/.platformio/penv/bin/python -m esptool --chip esp32 -p /dev/ttyUSB0 -b 921600 \
+       read_flash 0x3f0000 0x10000 logs/coredump_20261130.bin
+   tools/vendor/venv-coredump/bin/python -m esp_coredump --chip esp32 info_corefile \
+       -t auto -c logs/coredump_20261130.bin .pio/build/esp32/firmware.elf
+   ```
+
+   Staged with graded witnesses, in the failure direction only, and the limit is stated
+   rather than glossed: the tool's core-parse and CRC check are live (the upstream
+   `tests/esp32/coredump.b64` fixture through this venv exits 1 with `Failed to load core
+   dump: Invalid core dump CRC …`), and its ELF parse is live (a random 4 KiB blob exits 1
+   at `elf_header -> e_ident -> EI_MAG`) — but `tests/` ships no fixture ELF, so no
+   *successful* decode has been run on this machine. The first real read is therefore also
+   the first happy-path witness, and if it fails on CRC the lever is `--chip-rev`, not a
+   re-read. And the ELF's provenance survived the staging: the one `pio run` this session
+   ran (`--target list`, which scons rejected as an unknown target in 0.56 s) touched only
+   `.pio/build/esp32/.sconsign314.dblite` — `firmware.bin` and `firmware.elf` are still
+   dated 2026-11-30 18:01, older than the 21:45 panic they are meant to decode.
+
+   It cannot be read during the soak: the
    partition is only reachable through the serial port the soak holds, and pull-down
    mode ends the capture anyway. Doing it now would trade ~24 h of watch for the same
    bytes.

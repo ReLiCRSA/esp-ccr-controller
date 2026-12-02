@@ -249,7 +249,39 @@ Two radio-policy legs are opt-in on top of the run above: `--wifi-idle
 --wifi-idle-wlan wlan0` (one-minute idle hold, no hands — the wlan flag
 disconnects the bench PC's own autojoined station first, see "The radio is
 policy now") and `--wifi-depth` (needs the operator's thumb on the pressure
-sensor).
+sensor). (And see below: those policy legs are also the only bench legs that talk
+about the radio stack, which is the owner §1 P13's 2026-12-02 idle witness names.)
+
+**Reading the board's own crash dump — the tool is staged, and its version is pinned.**
+The flashed Arduino core has `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y` and
+`_DATA_FORMAT_ELF=y` (checked in the header the flashed build compiled,
+`framework-arduinoespressif32-esp32-libs/qio_qspi/include/sdkconfig.h`), and the flashed
+partition table ends with `coredump,data,coredump,0x3f0000,64K`. So every panic this
+board takes also leaves an ELF core in flash, on a path that never touches the serial
+line. The decoder is vendored, not assumed: `tools/vendor/esp-coredump/` (clone of
+`espressif/esp-coredump`, commit `36baa53`) with its own venv
+`tools/vendor/venv-coredump/` — **espcoredump v1.18.1, esptool 5.7.0** — and neither it
+nor `esptool`/gdb is on the bench `penv`, so the explicit interpreter path is part of the
+command. Two steps, and the board must be in download mode for both (which ends any soak
+holding `/dev/ttyUSB0`):
+
+```
+~/.platformio/penv/bin/python -m esptool --chip esp32 -p /dev/ttyUSB0 -b 921600 \
+    read_flash 0x3f0000 0x10000 logs/coredump_<date>.bin
+tools/vendor/venv-coredump/bin/python -m esp_coredump --chip esp32 info_corefile \
+    -t auto -c logs/coredump_<date>.bin .pio/build/esp32/firmware.elf
+```
+
+`-g` takes the gdb path explicitly (`~/.platformio/packages/tool-xtensa-esp-elf-gdb/bin/`)
+because no `xtensa-esp-elf-gdb` is on `PATH` here. **Staging is graded on exit code, in the
+failure direction only, and that limit is stated rather than glossed**: the upstream
+`tests/esp32/coredump.b64` fixture decoded through this venv exits 1 with the tool's own
+`Failed to load core dump: Invalid core dump CRC …` (so base64 decode, core parse and CRC
+verification are all live), and a random 4 KiB blob exits 1 at
+`elf_header -> e_ident -> EI_MAG` (so ELF parsing is live). There is **no committed fixture
+ELF** in `tests/` — CI builds it — so a *successful* full decode has not been witnessed on
+this machine yet; it will be witnessed on the first real dump, and if the CRC check fails
+on that dump the first lever is `--chip-rev`, not a re-read.
 
 `--expect-depth` is how the operator says *this bench has a depth sensor fitted*:
 it turns C3-a's boot line into three graded checks. Without it, a boot with no

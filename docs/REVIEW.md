@@ -956,6 +956,12 @@ with no boot inside it can and must show. A future soak opened before power-on g
 the boot cluster as well; this one does not, and that is a property of the capture,
 not a hole in the result.
 
+Mid-run witness, 2026-12-02 07:06 (13 h 55 min in, 10 034 beats): that replay already
+exits 0 at this point — `boots=0, panic_lines=0, safe_boots=0, fatal=0, gap_events=0`,
+no I²C line of any kind, `lossy_lines=0`, sidecar 0 bytes, every beat `st=0 ctrl=1`.
+The run's one unusual feature is a heap event, not a reset; it is recorded under §1 P13
+and touches none of these counters.
+
 ### P11 — `web_probe`'s transport comparison lost one answer and reported every
 later one as a firmware disagreement — **closed, 2026-11-29**
 

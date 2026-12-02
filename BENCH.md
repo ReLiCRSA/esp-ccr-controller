@@ -252,36 +252,51 @@ policy now") and `--wifi-depth` (needs the operator's thumb on the pressure
 sensor). (And see below: those policy legs are also the only bench legs that talk
 about the radio stack, which is the owner §1 P13's 2026-12-02 idle witness names.)
 
-**Reading the board's own crash dump — the tool is staged, and its version is pinned.**
+**Reading the board's own crash dump — tool staged, version pinned, and the first real
+read executed 2026-12-02.**
 The flashed Arduino core has `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y` and
 `_DATA_FORMAT_ELF=y` (checked in the header the flashed build compiled,
 `framework-arduinoespressif32-esp32-libs/qio_qspi/include/sdkconfig.h`), and the flashed
 partition table ends with `coredump,data,coredump,0x3f0000,64K`. So every panic this
-board takes also leaves an ELF core in flash, on a path that never touches the serial
+board takes can also leave an ELF core in flash, on a path that never touches the serial
 line. The decoder is vendored, not assumed: `tools/vendor/esp-coredump/` (clone of
 `espressif/esp-coredump`, commit `36baa53`) with its own venv
-`tools/vendor/venv-coredump/` — **espcoredump v1.18.1, esptool 5.7.0** — and neither it
-nor `esptool`/gdb is on the bench `penv`, so the explicit interpreter path is part of the
-command. Two steps, and the board must be in download mode for both (which ends any soak
-holding `/dev/ttyUSB0`):
+`tools/vendor/venv-coredump/` — **espcoredump v1.18.1, esptool 5.7.0** — and the bench
+`penv` has **neither `esptool` nor gdb**, so both binaries come from the staged venv and
+the explicit interpreter path is part of the command. No button is needed for download
+mode on this board — esptool's DTR/RTS auto-reset handles it (which ends any soak
+holding `/dev/ttyUSB0` anyway):
 
 ```
-~/.platformio/penv/bin/python -m esptool --chip esp32 -p /dev/ttyUSB0 -b 921600 \
-    read_flash 0x3f0000 0x10000 logs/coredump_<date>.bin
+tools/vendor/venv-coredump/bin/python -m esptool --chip esp32 -p /dev/ttyUSB0 \
+    -b 921600 read_flash 0x3f0000 0x10000 logs/coredump_<date>.bin
 tools/vendor/venv-coredump/bin/python -m esp_coredump --chip esp32 info_corefile \
-    -t auto -c logs/coredump_<date>.bin .pio/build/esp32/firmware.elf
+    -t auto -g ~/.platformio/packages/tool-xtensa-esp-elf-gdb/bin/xtensa-esp32-elf-gdb \
+    -c logs/coredump_<date>.bin .pio/build/esp32/firmware.elf
 ```
 
-`-g` takes the gdb path explicitly (`~/.platformio/packages/tool-xtensa-esp-elf-gdb/bin/`)
-because no `xtensa-esp-elf-gdb` is on `PATH` here. **Staging is graded on exit code, in the
-failure direction only, and that limit is stated rather than glossed**: the upstream
-`tests/esp32/coredump.b64` fixture decoded through this venv exits 1 with the tool's own
-`Failed to load core dump: Invalid core dump CRC …` (so base64 decode, core parse and CRC
-verification are all live), and a random 4 KiB blob exits 1 at
-`elf_header -> e_ident -> EI_MAG` (so ELF parsing is live). There is **no committed fixture
-ELF** in `tests/` — CI builds it — so a *successful* full decode has not been witnessed on
-this machine yet; it will be witnessed on the first real dump, and if the CRC check fails
-on that dump the first lever is `--chip-rev`, not a re-read.
+The gdb binary is chip-suffixed, `xtensa-esp32-elf-gdb` — not `xtensa-esp-elf-gdb`, and
+none of it is on `PATH`, hence `-g`. **Staging was graded on exit code, in the failure
+direction only**: the upstream `tests/esp32/coredump.b64` fixture decoded through this
+venv exits 1 with `Failed to load core dump: Invalid core dump CRC …` (base64 decode,
+core parse and CRC verification all live), and a random 4 KiB blob exits 1 at
+`elf_header -> e_ident -> EI_MAG` (ELF parse live).
+
+**The first real read, 2026-12-02 17:46** (`logs/coredump_20261130.bin`, kept; tool
+output `logs/coredump_20261130_info.txt`): `read_flash` exit 0; the partition holds an
+intact ELF core — segment length 15 652 B, checksum valid, 10 `NT_PRSTATUS` task notes,
+`ESP_CORE_DUMP_INFO`, `EXTRA_INFO`. espcoredump exited 1 refusing to symbolize:
+`coredump SHA256(8ac1bbe42a35f2ee) != app SHA256(07c296f1b8a2f13a)` — and that refusal
+is the **bench rule this read established**: a dump's `ESP_CORE_DUMP_INFO` note carries
+the first 8 bytes (as 16 ASCII hex chars) of the *writing app's* `app_elf_sha256`, and
+the flashed app's own descriptor — `read_flash 0x10020 0xB0`, magic `abcd5432`, the
+field at offset `0x80` — carries the same quantity. **Match them before believing any
+backtrace**: the coredump partition outlives reflashes, so it can hold a crash from a
+build whose ELF no longer exists, and symbolizing its registers through the wrong ELF
+produces a confidently wrong answer. On this dump the two shas **disagree** (older
+build wrote it; the Nov-30 crash wrote nothing) — the full story is `docs/REVIEW.md`
+§1 P17. A *successful* espcoredump symbolization is still unwitnessed on this machine,
+and for this particular dump it can no longer legitimately succeed.
 
 `--expect-depth` is how the operator says *this bench has a depth sensor fitted*:
 it turns C3-a's boot line into three graded checks. Without it, a boot with no

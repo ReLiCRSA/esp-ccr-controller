@@ -1636,7 +1636,7 @@ TX-aggregation quirk (`iwlwifi.11n_disable=8`) and trying the older installed fi
 only needed if a *client-side* heavy-shape number is ever wanted again; P13 and P14 are
 closed on the console-wire evidence, which never depended on this card.
 
-### P17 — an unsolicited `IllegalInstruction` panic at idle, 63 minutes into a soak — **open; the instrument lost the one artefact that could explain it**
+### P17 — an unsolicited `IllegalInstruction` panic at idle, 63 minutes into a soak — **open; the coredump read has now been executed and the crash left no dump — which is itself the second defect**
 
 Found by the very soak §1 P10 was waiting on. At **2026-11-30 21:45:27**
 (`logs/soak_20261130_204214.log`) the board took a hardware reset it had not been
@@ -1722,8 +1722,11 @@ CRC-invalid partition is silent — so absence of chatter proves nothing either 
 What *is* established, from the artifacts: the crash and the decode tooling are the
 same build — `firmware.bin`/`firmware.elf` are dated **2026-11-30 18:01**, nothing in
 `.pio/build/esp32` is newer than the 21:45 panic, and no `src/`/`include/`/
-`platformio.ini` commit has landed since (so a dump read from that partition is
-decodable against the ELF already on disk). Only one boot has happened under logging
+`platformio.ini` commit has landed since. *(The inference the next clause drew from
+that — "so a dump read from that partition is decodable against the ELF already on
+disk" — was false, and the read of 2026-12-02 below is what caught it: the partition
+outlives reflashes, so a dump in it can predate the app that sits beside it.)* Only
+one boot has happened under logging
 since the crash, and the board has not been re-flashed.
 
 **The fix, measured 2026-12-01** (same day, before the next soak started):
@@ -1748,45 +1751,97 @@ one boot printed `SAFE MODE` twice), 4 attributable I²C faults keyed
 **How this gets closed — three steps, ranked, and only the third is a reproduction
 question.**
 
-1. **Read the coredump partition that is already there (cheapest, highest ceiling).**
-   The 64 KiB partition at `0x3f0000` has seen exactly one crash since it was flashed —
-   this one — and the ELF on disk still matches the flashed build. Procedure: after the
-   running 24 h soak ends, put the board in download mode (a button decision for the
-   owner, not something the software can ask for) and read the raw 64 KiB, then decode
-   it. **The decoder is staged and versioned since 2026-12-02** — `tools/vendor/esp-coredump/`
-   (clone of `espressif/esp-coredump`, commit `36baa53`) with its own venv
-   `tools/vendor/venv-coredump/` — espcoredump **v1.18.1**, esptool **5.7.0** — because
-   neither is in the bench `penv` and nothing here has `xtensa-esp-elf-gdb` on `PATH`
-   (pass it with `-g ~/.platformio/packages/tool-xtensa-esp-elf-gdb/bin/…`):
+1. **Read the coredump partition that is already there — executed 2026-12-02 17:46,
+   and the read itself settled the question.** The first draft of this step said the
+   partition "has seen exactly one crash since it was flashed — this one": **false**. A
+   `pio upload` writes bootloader/app/spiffs and never touches `0x3f0000`, so the
+   partition outlives reflashes and can hold a crash from any earlier build. No button
+   decision turned out to be needed either: esptool's DTR/RTS auto-reset carried the
+   board into download mode by itself. The commands as actually run (esptool comes from
+   the staged venv — `penv` has **no** `esptool`, so the first draft of this command
+   block could not have worked as written; the gdb binary is chip-suffixed
+   `xtensa-esp32-elf-gdb`, not `xtensa-esp-elf-gdb`):
 
    ```
-   ~/.platformio/penv/bin/python -m esptool --chip esp32 -p /dev/ttyUSB0 -b 921600 \
-       read_flash 0x3f0000 0x10000 logs/coredump_20261130.bin
+   tools/vendor/venv-coredump/bin/python -m esptool --chip esp32 -p /dev/ttyUSB0 \
+       -b 921600 read_flash 0x3f0000 0x10000 logs/coredump_20261130.bin    # exit 0
    tools/vendor/venv-coredump/bin/python -m esp_coredump --chip esp32 info_corefile \
-       -t auto -c logs/coredump_20261130.bin .pio/build/esp32/firmware.elf
+       -t auto -g ~/.platformio/packages/tool-xtensa-esp-elf-gdb/bin/xtensa-esp32-elf-gdb \
+       -c logs/coredump_20261130.bin .pio/build/esp32/firmware.elf          # exit 1, result below
    ```
+
+   **The decoder is staged and versioned** — `tools/vendor/esp-coredump/`
+   (clone of `espressif/esp-coredump`, commit `36baa53`) with its own venv
+   `tools/vendor/venv-coredump/` — espcoredump **v1.18.1**, esptool **5.7.0** — because
+   neither is in the bench `penv` and nothing here has a gdb on `PATH`.
 
    Staged with graded witnesses, in the failure direction only, and the limit is stated
    rather than glossed: the tool's core-parse and CRC check are live (the upstream
    `tests/esp32/coredump.b64` fixture through this venv exits 1 with `Failed to load core
    dump: Invalid core dump CRC …`), and its ELF parse is live (a random 4 KiB blob exits 1
-   at `elf_header -> e_ident -> EI_MAG`) — but `tests/` ships no fixture ELF, so no
-   *successful* decode has been run on this machine. The first real read is therefore also
-   the first happy-path witness, and if it fails on CRC the lever is `--chip-rev`, not a
-   re-read. And the ELF's provenance survived the staging: the one `pio run` this session
-   ran (`--target list`, which scons rejected as an unknown target in 0.56 s) touched only
-   `.pio/build/esp32/.sconsign314.dblite` — `firmware.bin` and `firmware.elf` are still
-   dated 2026-11-30 18:01, older than the 21:45 panic they are meant to decode.
+   at `elf_header -> e_ident -> EI_MAG`). And the ELF's provenance survived the staging:
+   the one `pio run` this session ran (`--target list`, which scons rejected as an unknown
+   target in 0.56 s) touched only `.pio/build/esp32/.sconsign314.dblite` — `firmware.bin`
+   and `firmware.elf` are still dated 2026-11-30 18:01, older than the 21:45 panic.
+
+   **What the read found.** The partition is not empty and the segment is internally
+   intact: length field 15 652 B, an embedded `ET_CORE / EM_XTENSA` ELF, the tool's
+   segment checksum passes (it was the *fixture* that failed CRC, not this dump), and a
+   direct pyelftools parse of the embedded ELF finds **10 `NT_PRSTATUS` task notes, an
+   `ESP_CORE_DUMP_INFO` and an `EXTRA_INFO`** (tool output kept:
+   `logs/coredump_20261130_info.txt`). But the tool refused to symbolize it, and the
+   refusal is the finding:
+
+   ```
+   Invalid application image for coredump: coredump SHA256(8ac1bbe42a35f2ee)
+                                            != app SHA256(07c296f1b8a2f13a).
+   ```
+
+   Both halves were then checked rather than argued:
+
+   * **The flashed app's identity, from the chip.** The app descriptor at `0x10020`
+     (magic `abcd5432`, `esp-idf: v4.4.7`, prebuilt-core stamp Mar 5 2024) carries
+     `app_elf_sha256 = 07c296f1b8a2f13ada888a2f3f593e30`, equal to
+     `sha256(.pio/build/esp32/firmware.elf)` — and esptool's `image-info` over the
+     staged `firmware.bin` reports the same embedded value. The flashed app **is** the
+     staged build, now proven by the chip's own descriptor, not by file mtimes.
+   * **What the note stores.** `ESP_CORE_DUMP_INFO` = a version word (`0x100`) then 16
+     ASCII hex chars — the first 8 bytes of the **writing** app's `app_elf_sha256`. A
+     dump written by the 21:45 crash would have to read `07c296f1b8a2f13a`. It reads
+     `8ac1bbe42a35f2ee`: **this dump was written by a different build.**
+
+   So the partition holds an older crash — the last one before this one. Candidates this
+   repo's logs name: the deliberate `abort()` runs of `env:esp32_twdtmeasure` /
+   `esp32_twdtmask` on 2026-11-27 (`logs/twdt_measure_1.log`, `logs/twdt_mask_1.log`) or
+   the 2026-11-28 float-printf crash; the ELF that build produced is long gone from
+   disk. And it was **deliberately not decoded** against the staged ELF — registers
+   symbolized through the wrong build yield confidently wrong backtraces, which is the
+   worst false pass this finding could have made. The SHA check is exactly what stood in
+   its way, and it is now the bench rule: *before believing any backtrace, compare the
+   dump's `ESP_CORE_DUMP_INFO` sha against the flashed app's descriptor (both readable
+   with two `read_flash` calls).*
+
+   And the 21:45 crash therefore **wrote no dump** — a positive statement, not an
+   assumption: writing starts by rewriting the segment at partition offset 0, the read
+   returns the older build's segment intact end to end, and a write begun and cut away
+   would have left an invalid segment that `COREDUMP_CHECK_BOOT` erases at the next boot
+   (the 21:45:27 boot printed no such complaint and the bytes are the old dump anyway).
+   The mechanism fits the console's own tail: `rst:0x7 (TG0WDT_SYS_RESET)` — the task
+   watchdog's hardware reset cut the panic path off mid-burst, before the flash writer
+   ran. The ELF core and its 10 register sets are kept verbatim as
+   `logs/coredump_20261130.bin`; a *successful* espcoredump symbolization remains
+   unwitnessed on this machine, and for this dump it can no longer legitimately succeed
+   — there is no matching build to decode it against.
 
    It cannot be read during the soak: the
    partition is only reachable through the serial port the soak holds, and pull-down
    mode ends the capture anyway. Doing it now would trade ~24 h of watch for the same
    bytes.
-2. **Branch on what the read says — all three branches produce a real finding.**
-   *Valid dump:* the PC, the backtrace and the registers decode to a source line, the
-   `IllegalInstruction` gets a mechanism, and the finding closes with a fix.
-   *Empty or CRC-bad:* that is a second defect worth having — a crash this build cannot
-   write or cannot keep a dump for — and the fix is measured, not assumed: a
+2. **Branch on what the read says — all three branches produce a real finding.** The
+   read of 2026-12-02 landed in the **middle** branch, with a twist: the dump is not
+   empty and not CRC-bad — it is valid and belongs to an *older build*, and this
+   crash's own write never started. That is a second defect worth having — a crash this
+   build cannot keep a dump for — and the fix is measured, not assumed: a
    `CONFIG_ESP_COREDUMP_ENABLE_TO_UART=y` env so the base64 dump rides the same byte
    pipe the sidecar now keeps verbatim, plus `CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y`
    for a probe run so the UART can finish before the WDT resets the chip.
@@ -1797,10 +1852,14 @@ question.**
    clean: the restarted soak finished its full 24 h at 2026-12-02 17:11:47 — 17 270
    beats, board uptime reaching ≈86 300 s (`smp=573 479`), **22× past the 3 953 s the
    November panic sat at, with no repeat** (`panic_lines=0`, `boots=0`). Nobody asked
-   this panic to reproduce and it did not. So the partition still holds the one dump
-   it ever saw and step 1 remains the only lever this finding has; a fresh panic would
-   still overwrite it, so the read belongs before the next flash or the next soak, not
-   after one.
+   this panic to reproduce and it did not. With step 1 executed and exhausted — the one
+   dump the partition holds is not this crash's, and there is no matching ELF to decode
+   it against — the owner's **named non-reproduction** close is no longer blocked: the
+   class is named, the fail-closed chain is proven (TASK_WDT → SAFE, solenoid high-Z,
+   AP offline, `ACK` recovery), and 24 clean h sit 22× past the crashed uptime. What
+   P17 still owes before that close is decided: the retention failure is a defect of
+   its own, and the UART-dump probe is cheap enough that a repeat — if one ever comes —
+   should now arrive with bytes attached.
 
 ---
 
@@ -1849,7 +1908,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the board's heap was invisible to everything except a 503 count | `503 "no memory for export"` was the only heap telemetry this bench could see, and it arrived after the allocation had already failed; the web layer kept a minimum (`minFreeHeap()`) that **nothing in the tree called** | **closed 2026-11-29** | one owner (`comms/heapwatch`) for four counters: the `HB` beat's appended `heap=/heapmin=/heapbig=/expref=`, `GET HEAP` on both transports, and a refusal counter sampled at the refusal. Both export routes malloc the header's own `kExportBlock`, and the tools read that constant out of the header. Witnessed as arithmetic on metal (`logs/p12_storm_8c_d_stdout_20261129.log`): block 38 900 against the 65 536 asked, **19 refusals counted and the same 19 seen by clients** | §1 P12 |
 | a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable — **and no client had to be served for it to happen** | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **closed, 2026-11-29** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match; **and a 2026-12-02 idle soak did it unasked — block 1 716 B for 443 beats, released in the same second `WIFI_IDLE_MIN` took the radio stack down (≈40 KB), so 110 580 was a radio-up sample, not a resting value** the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg. Closed on two legs: the evidence is console-wire (immune to the §1 P16 PC fault, flood-reached gates passed board-side), and §1 P15 removed the allocation that made the dip actionable; attribution and the squeeze battery stay described, not queued | §1 P13 |
 | under a storm shape the board's AP appeared to stop answering this PC (368/392 `EHOSTUNREACH` on legs b/c) while its `WIFI,` line kept claiming an associated station | the PC's own Wi-Fi (Intel 9260 `iwlwifi`) crashed 209× on 2026-11-29 — `Queue … stuck for 10000 ms` + `Microcode SW error` restarts: association and ICMP survive, TCP blacks out ~10 s at a time | **closed as this PC's hardware fault, 2026-11-29 — not the bench tooling, not the controller** | §1 P16 names it with kernel evidence; P13 legs' client tallies re-labelled as floors (firmware counters unaffected); repair or replace the card, then one rerun if any client-side heavy-shape number is ever needed again | §1 P14, §1 P16 |
-| an unsolicited `IllegalInstruction` panic at idle, 63 min into a soak — and no way on the bench to get its address | first unexpected panic in any log here (`logs/soak_20261130_204214.log` 21:45:27); every witness at the last beat healthy (`worst=3 ms`, `stk=1996`, `heapmin=169824`, `i2cerr=0`, `vbat=4.08`); the fail-closed chain passed cleanly (TASK_WDT → SAFE, solenoid high-Z, web AP offline, back via `ACK`). The console copy of the dump was cut on the wire (28 NUL bytes, panic header before `rst:0x7`) and the pre-fix decoder would have garbled what survived | **open; instrument half closed 2026-12-01, next step is a reading not a reproduction** — byte-level round-trip + verbatim `soak_<stamp>_capture.bin` sidecar + `panic_lines` in the exit gate (selftest 17→25, 5 mutations reddened); `tools/soak_replay.py` grades counters against real captures; **the flashed build already writes an ELF coredump to flash** (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`/`_ELF`/`_CHECK_BOOT`, 36 `esp_core_dump*` symbols, `coredump,data,coredump,0x3f0000,64K` in the flashed table) and the ELF still matches the build, so the Nov-30 dump may be readable without reproducing | §1 P17 |
+| an unsolicited `IllegalInstruction` panic at idle, 63 min into a soak — and no way on the bench to get its address | first unexpected panic in any log here (`logs/soak_20261130_204214.log` 21:45:27); every witness at the last beat healthy (`worst=3 ms`, `stk=1996`, `heapmin=169824`, `i2cerr=0`, `vbat=4.08`); the fail-closed chain passed cleanly (TASK_WDT → SAFE, solenoid high-Z, web AP offline, back via `ACK`). The console copy of the dump was cut on the wire (28 NUL bytes, panic header before `rst:0x7`) and the pre-fix decoder would have garbled what survived | **open; the coredump read executed 2026-12-02 and the crash left no dump — which is now a second defect** — byte-level round-trip + verbatim `soak_<stamp>_capture.bin` sidecar + `panic_lines` in the exit gate (selftest 17→25, 5 mutations reddened); `tools/soak_replay.py` grades counters against real captures; **the flashed build already writes an ELF coredump to flash** (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`/`_ELF`/`_CHECK_BOOT`, 36 `esp_core_dump*` symbols, `coredump,data,coredump,0x3f0000,64K` in the flashed table). The partition read (exit 0) holds an intact ELF core — but `ESP_CORE_DUMP_INFO` says `8ac1bbe42a35f2ee` while the flashed app's own descriptor at `0x10020` says `07c296f1b8a2f13a`: **the dump belongs to an older build, and the 21:45 crash's write never started** (TG0WDT_SYS_RESET cuts the panic path before the flash writer). Named non-reproduction is now unblocked; the UART-dump probe is the open lever | §1 P17 |
 | the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
 | the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (witnessed on metal the same day) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
 | the dashboard flaps "board down" → green under no load, and heavy flood legs lose connects — and 209 kernel `iwlwifi Microcode SW error` / `Queue … stuck for 10000 ms` crashes on this bench PC on 2026-11-29 explain both | the page's socket survives and only its 3 s silence rule trips; the board's beats never blink; TCP to the board blacks out ~10 s at a time while ICMP answers at 7–13 ms, at −28 dBm; the same cadence as P14's EHOSTUNREACH | **closed as this PC's hardware fault, 2026-11-29** — neither the bench tooling nor the controller | BENCH.md names the card's signature; P13/P15 client-side tallies re-labelled as floors; firmware counters unaffected; P14 closed on this | §1 P16 |
@@ -3447,6 +3506,7 @@ who has to catch the next one.
 | "both web export routes malloc one contiguous 64 KiB block before reading any flash" — true wherever it was written on 2026-11-29 (§1 P12's and P13's prose, BENCH.md's ruler section, `docs/HANDSET_PROTOCOL.md` §4) | it was true when written and stopped being true the same day: §1 P15 made the routes stream the handset's chunk walk, and the block is now a ruler no allocation asks for. The dated sections keep their sentences as records of what the P12/P13 legs measured; the protocol document and BENCH.md — the live instructions — were re-pointed, and a test now reddens any export route that names `kExportBlock` | §1 P15 |
 | "under a storm shape the board's access point stops answering this PC" (§1 P14 as filed 2026-11-29, and its "nothing on the board says so") | the side that stopped answering is this PC's Wi-Fi: `iwlwifi` (Intel 9260) logged 209 `Microcode SW error` + `Queue … stuck for 10000 ms` restarts on 2026-11-29, each a ~10 s TCP blackout while the association and ICMP survive — which is also why the station counter kept claiming one station | §1 P16 |
 | a scan written inside the file it scans passed on the broken file | a whole-file `sed` over `tools/heap_fragment.py` replaced the imported `FIRMWARE_EXPORT_BLOCK` with the literal `65536` — which broke the rule that the ruler has one owner — and the tool's own scan, which was checking that same file, was rewritten by the same `sed` and reported **0 failures**; the leg still ran and graded memory against a retyped constant | the durable guard lives on the other side of the language boundary: `test/test_heapwatch` greps both bench tools and reddens if one stops importing the heap-tail regex, stops applying it, grows a `heapmin=(` regex of its own, or grades memory without `FIRMWARE_EXPORT_BLOCK`. Mutations X1/X3 are probed by that C++ test, not by the tool, and both reddened; the in-file scans that survived now build their needles at runtime so a scan cannot contain the code it looks for
+| "the 64 KiB coredump partition has seen exactly one crash since it was flashed — this one", and "a dump read from that partition is decodable against the ELF already on disk" (§1 P17's step 1, written 2026-12-02) | the read itself: the partition **outlives reflashes** (`pio upload` never writes `0x3f0000`), and the intact dump inside it names build `8ac1bbe42a35f2ee` in `ESP_CORE_DUMP_INFO` while the flashed app's own descriptor at `0x10020` names `07c296f1b8a2f13a` — a different build wrote it, and the Nov-30 crash's own write never started. Decoding that dump against the staged ELF would have produced a confidently wrong backtrace; espcoredump's app-SHA refusal is what caught the inference | §1 P17 |
 
 
 ---

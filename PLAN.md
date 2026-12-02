@@ -666,9 +666,12 @@ Still to do here: the `T,`/`D,`/`E,` stdout bridge and the headless web view.
 The 24 h soak ended on 2026-11-23 (owner decision after 12.49 clean hours, so the
 M1 row is closed). The restarted 24 h soak of 2026-12-01 17:11 then **finished its full
 window clean at 2026-12-02 17:11:47** (§1 P10 closed on it), and `fuser /dev/ttyUSB0`
-now answers rc=1 — the port is free. One thing must happen before anything *flashes*:
-the P17 coredump read at `0x3f0000` (`docs/REVIEW.md` §1 P17, commands in BENCH.md) —
-a flash overwrites the partition that holds the finding's only artefact. Everything
+now answers rc=1 — the port is free. The P17 coredump read at `0x3f0000` was executed
+the same afternoon (2026-12-02 17:46, result in `docs/REVIEW.md` §1 P17), so nothing
+awaiting evidence now blocks a flash. One trap for the future, measured there: the
+coredump partition **outlives reflashes**, and the dump it holds is only trustworthy
+against the build whose `app_elf_sha256` its note names (BENCH.md, "Reading the board's
+own crash dump"). Everything
 below is flashed and bench-verified unless its own row says
 otherwise. What is left lives in the
 C2 row's open clause, in C3, and in the recorded-but-unfixed items of 16.

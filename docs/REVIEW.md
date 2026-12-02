@@ -1332,6 +1332,31 @@ from P13 forever: a board's biggest contiguous block under load is not its free 
 and the six-row four-boot table plus the AP-down witness on `b` are the measurement of
 that. What is closed: the expectation that the firmware must do anything about it.
 
+**A witness from 2026-12-02 that moves the squeeze's trigger from "under load" to
+"unasked":** the 24 h soak (`logs/soak_20261201_171147.log`, read mid-run at 07:06,
+10 034 beats so far) put the block under the ruler **with no client on the board at
+all**. `heapbig` fell 110 580 → 106 484 → 94 196 → 25 588 → **1 716** in four beats
+(00:28:57 → 00:29:12), free heap 187 880 → **80 472**, and stayed under 65 536 for
+**443 consecutive beats ≈ 37 min** (00:29:07 → 01:05:59), then snapped back in one beat
+to free 228 136 / block 110 580 — a *higher* free figure than the 187 880 it held
+before the event. Throughout: `st=0 ctrl=1`, `worst=` 2–3 ms (no beat penalty at all),
+`stk=1948 u2stk=4080` unmoved, `expref=0 expab=0`.
+
+Two things this settles and one it does not. It settles that P13's squeeze **does not
+need a client**: every earlier leg needed a flood to push the block down, and this
+board was alone in a room with no browser attached. And it shows what P15 really
+bought: a download asked for at 00:30 would have been served anyway, because the routes
+stream now — the same shape that produced 19 counted refusals in the P12 storm has zero
+consequence on this firmware, and `expref=0` is the proof, not an assumption. What it
+does not settle is **who held those ~107 KB for 37 min and why they came back with
+40 KB to spare**: the beat line has no field for that, and with no dump and no client,
+attribution is exactly the study P13 already labelled curiosity-grade once the
+allocation was gone. It is recorded here so the next person who watches `heapbig=` does
+not read 110 580 as this board's resting number: on the previous 20.4 h idle soak
+(`logs/soak_20261130_204214.log`, 14 713 beats) the block never left 110 580, so this
+is not a standing condition, and the one other sub-ruler sighting in a soak
+(`logs/soak_20261129_205938.log`: min 55 284, 2 beats) is milder still.
+
 ---
 
 ### P15 — the web's two CSV downloads stop asking for one contiguous 64 KiB block: they stream — **closed, 2026-11-29**

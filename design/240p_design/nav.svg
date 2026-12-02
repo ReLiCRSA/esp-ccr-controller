@@ -1,164 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" role="img" aria-labelledby="nt nd">
-<title id="nt">Touch navigation state map, ESP-CCR handset 320 x 240</title>
-<desc id="nd">Four dock tabs plus one context slot replace UP/DOWN/ENTER. The context slot is the only control whose meaning changes: CMD at rest, solid-red ACK whenever a critical FLAGS bit is set, RESTART in SAFE, otherwise the screen's primary act. Tabs are depth 1; lists scroll with 48 px rail arrows instead of nesting; the deepest leaf is depth 3. Critical bits, link loss and SAFE are controller-decided overlays: they change the condition strip and the slot, and never move the diver off the screen they were reading. A link loss hides the dock entirely. DIVE START arms for 6 s on a separate screen; SEND, CANCEL or the timer ending are three distinct outcomes.</desc>
-<style>text{font-family:'DejaVu Sans','Noto Sans','Helvetica Neue',Arial,sans-serif;letter-spacing:.2px}</style>
-<rect x="0" y="0" width="960" height="660" fill="#05080C"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" role="img" aria-labelledby="nt nd"><title id="nt">Four-button navigation state machine, ESP-CCR handset</title><desc id="nd">HUD is home. UP opens COMMANDS, DOWN opens the DECO picture, ENTER opens the MENU hub; BACK escapes one level from every box and is inert, with an honest reply, at the HUD itself. The hub fans to CHECKS, SETTINGS, LOG and SYSTEM; checks, key lists, summaries and editors sit one level below. Worst leaf: 5 presses down, 4 BACK presses out. Three controller-decided states override the tree: a critical FLAGS bit rebinds ENTER to ACK on every screen (one press, anywhere); link loss makes all four keys inert; SAFE mode focuses RESTART behind a confirm. A value editor uses UP/DOWN (the only hold-to-repeat), ENTER to reach the SEND strip, BACK to discard; an armed confirm adds BACK = CANCEL, which the old three-button design could not offer.</desc><style>text{font-family:'DejaVu Sans','Noto Sans','Helvetica Neue',Arial,sans-serif;letter-spacing:.2px}</style><defs><marker id="mLive" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="#3ED0E6"/></marker><marker id="mHeld" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8 z" fill="#6D8397"/></marker></defs><rect x="0" y="0" width="960" height="660" fill="#05080C"/>
+<text x="16" y="26" font-size="15" fill="#EAF1F8" font-weight="700">FOUR BUTTONS · EVERY STATE REACHABLE AND ESCAPABLE</text>
+<text x="16" y="44" font-size="10" fill="#8DA2B4">UP · DOWN · ENTER · BACK. Four sealed buttons, gloves, no touch, no keyboard. ENTER opens and activates; BACK escapes one level</text>
+<text x="16" y="60" font-size="10" fill="#8DA2B4">and cancels arms — everywhere except home, where it is INERT by design and answers honestly. Nesting capped: 5 down, 4 BACK out.</text>
 
-<text x="16" y="26" font-size="15" fill="#EAF1F8" font-weight="700">TOUCH NAVIGATION · FOUR TABS, ONE CONTEXT SLOT, NO HIDDEN GESTURES</text>
-<text x="16" y="44" font-size="10" fill="#8DA2B4">The dock is always at the same pixels. Tabs switch destination; the fifth cell is the only button whose meaning changes with state.</text>
-<text x="16" y="60" font-size="10" fill="#8DA2B4">Alarms never move the diver: only the condition strip and the context slot change. Lists scroll with 48 px arrows — no swipe-only.</text>
+<rect x="16" y="76" width="608" height="410" fill="none" stroke="#263645"/>
+<text x="22" y="90" font-size="10" fill="#8DA2B4" font-weight="700">THE TREE — BACK RETURNS ONE LEVEL FROM EVERY BOX · (n) = PRESSES FROM HUD</text>
 
-<!-- ============ column 1 : the dock ============ -->
-<text x="16" y="82" font-size="10" fill="#3ED0E6" font-weight="700">THE DOCK · FIVE CELLS OF 64 × 48</text>
-<rect x="16" y="90" width="288" height="52" fill="#101A24" stroke="#263645"/>
-<rect x="17" y="91" width="55" height="50" fill="#101A24"/><rect x="16" y="90" width="57" height="3" fill="#3ED0E6"/>
-<text x="45" y="121" font-size="10" fill="#EAF1F8" text-anchor="middle" font-weight="700">DIVE</text>
-<path d="M 73 90 L 73 142" stroke="#263645"/>
-<text x="101" y="121" font-size="10" fill="#8DA2B4" text-anchor="middle">PLAN</text>
-<path d="M 129 90 L 129 142" stroke="#263645"/>
-<text x="157" y="121" font-size="10" fill="#8DA2B4" text-anchor="middle">CHECK</text>
-<path d="M 185 90 L 185 142" stroke="#263645"/>
-<text x="213" y="121" font-size="10" fill="#8DA2B4" text-anchor="middle">SETUP</text>
-<path d="M 241 90 L 241 142" stroke="#263645"/>
-<rect x="242" y="91" width="61" height="50" fill="#101A24" stroke="#263645"/>
-<text x="272" y="121" font-size="10" fill="#EAF1F8" text-anchor="middle">CMD</text>
-<text x="16" y="156" font-size="10" fill="#8DA2B4">Tabs: one tap, depth 1, no confirm. The active tab holds</text>
-<text x="16" y="170" font-size="10" fill="#8DA2B4">a live top bar. The slot's four possible meanings:</text>
+<rect x="36" y="250" width="100" height="38" fill="#101A24" stroke="#3ED0E6"/><text x="86" y="266" font-size="12" fill="#EAF1F8" font-weight="700" text-anchor="middle">HUD</text><text x="86" y="280" font-size="9" fill="#3ED0E6" text-anchor="middle">HOME · 44 px heroes</text>
+<rect x="36" y="336" width="100" height="38" fill="none" stroke="#6D8397" stroke-dasharray="4 3"/><text x="86" y="352" font-size="10" fill="#6D8397" font-weight="700" text-anchor="middle">BACK · INERT</text><text x="86" y="365" font-size="8.5" fill="#6D8397" text-anchor="middle">"AT HOME · BACK INERT"</text>
+<rect x="196" y="250" width="100" height="38" fill="#101A24" stroke="#3ED0E6"/><text x="246" y="266" font-size="12" fill="#EAF1F8" font-weight="700" text-anchor="middle">MENU HUB</text><text x="246" y="280" font-size="9" fill="#8DA2B4" text-anchor="middle">remembers its row (1)</text>
+<rect x="196" y="150" width="100" height="30" fill="#101A24" stroke="#3ED0E6"/><text x="246" y="163" font-size="10" fill="#EAF1F8" font-weight="700" text-anchor="middle">COMMANDS</text><text x="246" y="174" font-size="9" fill="#8DA2B4" text-anchor="middle">submenu (1)</text>
+<rect x="196" y="330" width="100" height="30" fill="#101A24" stroke="#3ED0E6"/><text x="246" y="343" font-size="10" fill="#EAF1F8" font-weight="700" text-anchor="middle">DECO PICTURE</text><text x="246" y="354" font-size="9" fill="#8DA2B4" text-anchor="middle">(1)</text>
 
-<rect x="16" y="184" width="57" height="30" fill="#101A24" stroke="#263645"/>
-<text x="44" y="203" font-size="10" fill="#EAF1F8" text-anchor="middle">CMD</text>
-<text x="84" y="196" font-size="10" fill="#EAF1F8" font-weight="700">AT REST</text>
-<text x="84" y="209" font-size="10" fill="#8DA2B4">opens the command list for the current state</text>
+<path d="M 136 269 L 196 269" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/><text x="141" y="263" font-size="9" fill="#3ED0E6">ENTER</text>
+<path d="M 128 250 L 128 165 L 196 165" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/><text x="132" y="242" font-size="9" fill="#3ED0E6">UP</text>
+<path d="M 128 288 L 128 345 L 196 345" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/><text x="132" y="312" font-size="9" fill="#3ED0E6">DOWN</text>
+<path d="M 86 288 L 86 336" fill="none" stroke="#6D8397" stroke-dasharray="4 3" marker-end="url(#mHeld)"/><text x="92" y="316" font-size="9" fill="#6D8397">BACK</text>
+<path d="M 246 250 L 246 180" fill="none" stroke="#6D8397" stroke-dasharray="4 3" marker-end="url(#mHeld)"/><text x="252" y="220" font-size="8.5" fill="#6D8397">hub row</text>
+<path d="M 246 288 L 246 330" fill="none" stroke="#6D8397" stroke-dasharray="4 3" marker-end="url(#mHeld)"/><text x="252" y="314" font-size="8.5" fill="#6D8397">hub row</text>
 
-<rect x="16" y="222" width="57" height="30" fill="#FF4B4B"/>
-<text x="44" y="241" font-size="10" fill="#05080C" text-anchor="middle" font-weight="700">ACK</text>
-<text x="84" y="234" font-size="10" fill="#FF4B4B" font-weight="700">A CRITICAL BIT IS SET (0 · 1 · 3)</text>
-<text x="84" y="247" font-size="10" fill="#8DA2B4">one tap from any screen · silences the horn only</text>
+<rect x="346" y="108" width="118" height="34" fill="#101A24" stroke="#263645"/><text x="354" y="122" font-size="10" fill="#EAF1F8" font-weight="700">SURFACE CHECKS</text><text x="354" y="134" font-size="8.5" fill="#8DA2B4">5 rows fit outright (2)</text>
+<rect x="346" y="178" width="118" height="34" fill="#101A24" stroke="#263645"/><text x="354" y="192" font-size="10" fill="#EAF1F8" font-weight="700">SETTINGS GROUPS</text><text x="354" y="204" font-size="8.5" fill="#8DA2B4">from GET SCHEMA (3)</text>
+<rect x="346" y="248" width="118" height="34" fill="#101A24" stroke="#263645"/><text x="354" y="262" font-size="10" fill="#EAF1F8" font-weight="700">DIVE LOG LIST</text><text x="354" y="274" font-size="8.5" fill="#8DA2B4">10 slots · cursor scrolls (4)</text>
+<rect x="346" y="318" width="118" height="34" fill="#101A24" stroke="#263645"/><text x="354" y="332" font-size="10" fill="#EAF1F8" font-weight="700">SYSTEM</text><text x="354" y="344" font-size="8.5" fill="#8DA2B4">one screen · no submenu (4)</text>
 
-<rect x="16" y="260" width="57" height="30" fill="#FFB020"/>
-<text x="44" y="279" font-size="10" fill="#05080C" text-anchor="middle" font-weight="700">RESTART</text>
-<text x="84" y="272" font-size="10" fill="#FFB020" font-weight="700">SAFE MODE</text>
-<text x="84" y="285" font-size="10" fill="#8DA2B4">opens a confirm · ACK would lie about the meaning</text>
+<path d="M 296 269 L 320 269 L 320 125 L 346 125" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/>
+<path d="M 296 269 L 320 269 L 320 195 L 346 195" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/>
+<path d="M 296 269 L 320 269 L 320 265 L 346 265" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/>
+<path d="M 296 269 L 320 269 L 320 335 L 346 335" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/>
+<text x="324" y="146" font-size="8.5" fill="#3ED0E6">row + ENTER</text>
 
-<rect x="16" y="298" width="57" height="30" fill="#101A24" stroke="#EAF1F8"/>
-<text x="44" y="317" font-size="10" fill="#EAF1F8" text-anchor="middle">RUN</text>
-<text x="84" y="310" font-size="10" fill="#EAF1F8" font-weight="700">THE SCREEN'S PRIMARY ACT</text>
-<text x="84" y="323" font-size="10" fill="#8DA2B4">RUN · START · CONFIRM · SEND · TEST · OVERRIDE …</text>
-<text x="16" y="344" font-size="10" fill="#8DA2B4">Solid red appears exactly twice on the whole panel: the</text>
-<text x="16" y="358" font-size="10" fill="#8DA2B4">critical condition strip, and ACK. Red always means the</text>
-<text x="16" y="372" font-size="10" fill="#8DA2B4">controller itself raised a CRITICAL severity.</text>
+<rect x="500" y="108" width="118" height="34" fill="#101A24" stroke="#263645"/><text x="508" y="120" font-size="9.5" fill="#EAF1F8" font-weight="700">PRE · AIR CAL · SPAN ·</text><text x="508" y="132" font-size="9.5" fill="#8DA2B4">CELLS · CELLPROOF (3)</text>
+<rect x="500" y="178" width="118" height="34" fill="#101A24" stroke="#263645"/><text x="508" y="190" font-size="9.5" fill="#EAF1F8" font-weight="700">GROUP KEY LIST</text><text x="508" y="202" font-size="9.5" fill="#8DA2B4">rows from K, (4)</text>
+<rect x="530" y="220" width="110" height="24" fill="#101A24" stroke="#263645"/><text x="538" y="235" font-size="9.5" fill="#EAF1F8" font-weight="700">VALUE EDITOR (5)</text>
+<rect x="500" y="256" width="118" height="30" fill="#101A24" stroke="#263645"/><text x="508" y="275" font-size="9.5" fill="#EAF1F8" font-weight="700">DIVE SUMMARY (5)</text>
 
-<text x="16" y="396" font-size="10" fill="#3ED0E6" font-weight="700">SCROLLING A LIST · NEVER SWIPE-ONLY</text>
-<rect x="16" y="404" width="230" height="150" fill="#101A24" stroke="#263645"/>
-<rect x="254" y="404" width="50" height="46" fill="#101A24" stroke="#EAF1F8"/>
-<path d="M 266 442 L 292 442 L 279 420 Z" fill="#EAF1F8"/>
-<rect x="254" y="454" width="50" height="30" fill="#16232F"/>
-<rect x="258" y="458" width="14" height="12" fill="#EAF1F8"/>
-<text x="304" y="472" font-size="10" fill="#8DA2B4">1/10</text>
-<rect x="254" y="488" width="50" height="46" fill="#101A24" stroke="#EAF1F8"/>
-<path d="M 266 500 L 292 500 L 279 522 Z" fill="#EAF1F8"/>
-<text x="24" y="422" font-size="10" fill="#EAF1F8">row · 48 px pitch · separator</text>
-<text x="24" y="438" font-size="10" fill="#EAF1F8">row · full width is the target</text>
-<text x="24" y="454" font-size="10" fill="#8DA2B4">row cut by the fold = it scrolls</text>
-<text x="24" y="470" font-size="10" fill="#8DA2B4">thumb shows where you are</text>
-<text x="24" y="486" font-size="10" fill="#8DA2B4">arrows are 50 × 46 · one row/step</text>
-<text x="24" y="502" font-size="10" fill="#8DA2B4">hold to repeat on the arrows</text>
-<text x="16" y="574" font-size="10" fill="#8DA2B4">A row that scrolls out keeps its full</text>
-<text x="16" y="588" font-size="10" fill="#8DA2B4">48 px target; a fold-cut row's visible</text>
-<text x="16" y="602" font-size="10" fill="#8DA2B4">band is still pressable (48 pitch).</text>
+<path d="M 464 195 L 500 195" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/>
+<path d="M 559 212 L 559 220" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/><text x="565" y="219" font-size="8.5" fill="#3ED0E6">ENTER</text>
+<path d="M 464 265 L 500 271" fill="none" stroke="#3ED0E6" marker-end="url(#mLive)"/>
 
-<!-- ============ column 2 : destinations ============ -->
-<text x="336" y="82" font-size="10" fill="#3ED0E6" font-weight="700">WHERE A TAB GOES · DEPTH CAP 3</text>
-<rect x="336" y="90" width="290" height="450" fill="none" stroke="#263645"/>
+<path d="M 560 440 L 60 440" fill="none" stroke="#6D8397" stroke-dasharray="5 4" marker-end="url(#mHeld)"/><text x="230" y="433" font-size="10" fill="#6D8397" font-weight="700">BACK · 1..4 presses to HUD from any box · cursor row remembered</text>
+<text x="36" y="460" font-size="9" fill="#8DA2B4">Lists scroll by moving the cursor — no arrows, and a focused row is never cut by the fold.</text>
+<text x="36" y="474" font-size="9" fill="#8DA2B4">Locked keys stay visible and pressable: the cursor is never rejected, only the write is.</text>
 
-<rect x="350" y="104" width="120" height="24" fill="#101A24" stroke="#3ED0E6"/>
-<text x="410" y="120" font-size="10" fill="#EAF1F8" text-anchor="middle" font-weight="700">DIVE (HUD)</text>
-<text x="486" y="120" font-size="10" fill="#8DA2B4">home · d1 · CMD slot</text>
-<path d="M 410 128 L 410 142 L 380 142 L 380 150" stroke="#263645" fill="none"/><path d="M 376 146 L 384 146 L 380 154 Z" fill="#263645"/>
-<text x="366" y="168" font-size="10" fill="#8DA2B4">T, 2 Hz and D, 0.5 Hz redraw it in place.</text>
-<text x="366" y="182" font-size="10" fill="#8DA2B4">No screen change on state change: only the</text>
-<text x="366" y="196" font-size="10" fill="#8DA2B4">strip, the heroes' colour and the slot move.</text>
+<rect x="644" y="76" width="300" height="204" fill="none" stroke="#FF4B4B" stroke-dasharray="5 3"/><text x="650" y="90" font-size="10" fill="#FF4B4B" font-weight="700">THESE OVERRIDE THE TREE</text>
+<text x="652" y="108" font-size="9.5" fill="#EAF1F8" font-weight="700">CRITICAL BIT (FLAGS 0, 1, 3):</text>
+<text x="652" y="121" font-size="9.5" fill="#3ED0E6">ENTER = ACK on every screen · 1 press</text>
+<text x="652" y="134" font-size="9.5" fill="#8DA2B4">the strip turns red and says so</text>
+<text x="652" y="147" font-size="9.5" fill="#8DA2B4">bit stays set · other keys keep navigating</text>
+<text x="652" y="166" font-size="9.5" fill="#FFB020" font-weight="700">WARNING BITS (4, 5, 7): NO ACK.</text>
+<text x="652" y="179" font-size="9.5" fill="#8DA2B4">ENTER stays MENU: an ACK would silence nothing.</text>
+<text x="652" y="198" font-size="9.5" fill="#FF4B4B" font-weight="700">LINK LOST: all four keys inert.</text>
+<text x="652" y="211" font-size="9.5" fill="#8DA2B4">Every press gets an honest inert reply.</text>
+<text x="652" y="230" font-size="9.5" fill="#EAF1F8" font-weight="700">SAFE MODE: focus = RESTART,</text>
+<text x="652" y="243" font-size="9.5" fill="#8DA2B4">ENTER confirms · BACK leaves, no reboot.</text>
+<text x="652" y="262" font-size="9" fill="#6D8397">Only UP/DOWN repeat · no key dismisses these.</text>
 
-<rect x="350" y="212" width="120" height="24" fill="#101A24" stroke="#3ED0E6"/>
-<text x="410" y="228" font-size="10" fill="#EAF1F8" text-anchor="middle" font-weight="700">PLAN</text>
-<text x="486" y="228" font-size="10" fill="#8DA2B4">deco picture · d1</text>
-<text x="366" y="252" font-size="10" fill="#8DA2B4">One screen. DECO has no OK reply, and the</text>
-<text x="366" y="266" font-size="10" fill="#8DA2B4">band says so instead of inventing a receipt.</text>
+<rect x="644" y="292" width="300" height="108" fill="none" stroke="#263645"/><text x="650" y="306" font-size="10" fill="#EAF1F8" font-weight="700">A VALUE EDITOR · FOUR KEYS, THREE OUTCOMES</text>
+<text x="652" y="324" font-size="9.5" fill="#3ED0E6">UP / DOWN change the value · HOLD REPEATS</text>
+<text x="652" y="337" font-size="9.5" fill="#8DA2B4">the only hold-to-repeat on the panel</text>
+<text x="652" y="356" font-size="9.5" fill="#3ED0E6">ENTER moves the cursor onto the SEND strip</text>
+<text x="652" y="369" font-size="9.5" fill="#8DA2B4">ENTER on SEND is the ONLY write on the wire</text>
+<text x="652" y="388" font-size="9.5" fill="#6D8397" font-weight="700">BACK discards — nothing was ever sent</text>
 
-<rect x="350" y="282" width="120" height="24" fill="#101A24" stroke="#3ED0E6"/>
-<text x="410" y="298" font-size="10" fill="#EAF1F8" text-anchor="middle" font-weight="700">CHECK</text>
-<text x="486" y="298" font-size="10" fill="#8DA2B4">list of 5 · d1 · rail</text>
-<path d="M 372 306 L 372 316" stroke="#263645"/><path d="M 368 312 L 376 312 L 372 320 Z" fill="#263645"/>
-<text x="366" y="336" font-size="10" fill="#8DA2B4">PRE-DIVE · CAL AIR · CAL O2 · CELLS ·</text>
-<text x="366" y="350" font-size="10" fill="#8DA2B4">CELLPROOF: one tap each (d2), polled while</text>
-<text x="366" y="364" font-size="10" fill="#8DA2B4">open. Starting a run is the slot, never a row.</text>
+<rect x="644" y="412" width="300" height="98" fill="none" stroke="#FFB020" stroke-dasharray="5 3"/><text x="650" y="426" font-size="10" fill="#FFB020" font-weight="700">ARMED CONFIRM — WHAT BACK BUYS</text>
+<text x="652" y="444" font-size="9.5" fill="#EAF1F8">Cursor on SEND · ENTER sends · answer quoted</text>
+<text x="652" y="457" font-size="9.5" fill="#EAF1F8" font-weight="700">BACK = CANCEL, the arm drops</text>
+<text x="652" y="470" font-size="9.5" fill="#8DA2B4">the 6 s window expires on its own too</text>
+<text x="652" y="489" font-size="9.5" fill="#8DA2B4">the old 3-button confirm had no cancel at all</text>
 
-<rect x="350" y="380" width="120" height="24" fill="#101A24" stroke="#3ED0E6"/>
-<text x="410" y="396" font-size="10" fill="#EAF1F8" text-anchor="middle" font-weight="700">SETUP</text>
-<text x="486" y="396" font-size="10" fill="#8DA2B4">3 destinations · d1 · rail</text>
-<path d="M 372 404 L 372 414" stroke="#263645"/><path d="M 368 410 L 376 410 L 372 418 Z" fill="#263645"/>
-<text x="366" y="434" font-size="10" fill="#EAF1F8">SETTINGS (d2) → group (d3) → editor (d3)</text>
-<text x="380" y="448" font-size="10" fill="#8DA2B4">groups from the K, flags byte · stepper or</text>
-<text x="380" y="462" font-size="10" fill="#8DA2B4">row-toggle · SEND is the slot</text>
-<text x="366" y="482" font-size="10" fill="#EAF1F8">SYSTEM (d2) → DS · radio · clock screens</text>
-<text x="366" y="502" font-size="10" fill="#EAF1F8">DIVE LOG (d2) → slot summary (d3)</text>
-<text x="336" y="526" font-size="10" fill="#8DA2B4">Nothing is hidden mid-dive: locked rows stay pressable</text>
-<text x="336" y="540" font-size="10" fill="#8DA2B4">and answer with the controller's real ERR line.</text>
-<text x="336" y="554" font-size="10" fill="#FFB020">String keys (AP_SSID · AP_PASS) are read-only here: the</text>
-<text x="366" y="568" font-size="10" fill="#8DA2B4">web owns them; AP_PASS is never echoed.</text>
-
-<!-- ============ column 3 : overrides and confirms ============ -->
-<text x="642" y="82" font-size="10" fill="#FF4B4B" font-weight="700">OVERRIDES · CONTROLLER-DECIDED, NEVER DISMISSED BY A TAP</text>
-<rect x="642" y="90" width="302" height="300" fill="none" stroke="#FF4B4B" stroke-dasharray="5 3"/>
-
-<text x="654" y="112" font-size="10" fill="#FF4B4B" font-weight="700">CRITICAL FLAGS bit 0 · 1 · 3</text>
-<text x="654" y="126" font-size="10" fill="#8DA2B4">strip goes red everywhere · slot becomes ACK ·</text>
-<text x="654" y="140" font-size="10" fill="#8DA2B4">one tap · the bit stays set until the cause clears.</text>
-
-<text x="654" y="164" font-size="10" fill="#FFB020" font-weight="700">WARNING bits 4 · 5 · 7</text>
-<text x="654" y="178" font-size="10" fill="#8DA2B4">strip goes amber · NO ACK appears: the horn was</text>
-<text x="654" y="192" font-size="10" fill="#8DA2B4">never ringing for a warning, so a tap silences nothing.</text>
-
-<text x="654" y="216" font-size="10" fill="#FF4B4B" font-weight="700">LINK LOST · silence over 3 s</text>
-<text x="654" y="230" font-size="10" fill="#8DA2B4">dock HIDDEN · every command would be a tap that</text>
-<text x="654" y="244" font-size="10" fill="#8DA2B4">lands nowhere · heroes go held with their age.</text>
-<text x="654" y="258" font-size="10" fill="#8DA2B4">Only the link's return removes it. No tap does.</text>
-
-<text x="654" y="282" font-size="10" fill="#FFB020" font-weight="700">SAFE MODE</text>
-<text x="654" y="296" font-size="10" fill="#8DA2B4">slot = RESTART (amber) → confirm screen → OK.</text>
-<text x="654" y="310" font-size="10" fill="#8DA2B4">The deco band shows NO PICTURE, not plausible zeros.</text>
-
-<text x="654" y="334" font-size="10" fill="#8DA2B4">The diver is never moved off the screen they were</text>
-<text x="654" y="348" font-size="10" fill="#8DA2B4">reading. Salience is the strip and one dock cell.</text>
-<text x="654" y="372" font-size="10" fill="#EAF1F8">Nothing on this panel blinks. Ever.</text>
-
-<text x="642" y="410" font-size="10" fill="#3ED0E6" font-weight="700">CONFIRM FLOWS · TWO TARGETS, NOT ONE DOUBLE-TAP</text>
-<rect x="642" y="418" width="302" height="122" fill="none" stroke="#263645"/>
-<rect x="654" y="430" width="104" height="22" fill="#101A24" stroke="#263645"/>
-<text x="706" y="445" font-size="10" fill="#EAF1F8" text-anchor="middle">tap DIVE START</text>
-<path d="M 758 441 L 776 441" stroke="#8DA2B4"/><path d="M 772 437 L 772 445 L 780 441 Z" fill="#8DA2B4"/>
-<rect x="782" y="430" width="80" height="22" fill="#101A24" stroke="#FFB020"/>
-<text x="822" y="445" font-size="10" fill="#FFB020" text-anchor="middle">ARMED · 6 s</text>
-<path d="M 822 452 L 822 462" stroke="#8DA2B4"/><path d="M 818 458 L 826 458 L 822 466 Z" fill="#8DA2B4"/>
-<rect x="700" y="468" width="72" height="22" fill="#101A24" stroke="#EAF1F8"/>
-<text x="736" y="483" font-size="10" fill="#EAF1F8" text-anchor="middle">SEND</text>
-<rect x="778" y="468" width="72" height="22" fill="#101A24" stroke="#263645"/>
-<text x="814" y="483" font-size="10" fill="#8DA2B4" text-anchor="middle">CANCEL</text>
-<rect x="856" y="468" width="76" height="22" fill="#101A24" stroke="#263645"/>
-<text x="894" y="483" font-size="10" fill="#8DA2B4" text-anchor="middle">timer ends</text>
-<text x="654" y="508" font-size="10" fill="#8DA2B4">Leaving ARMED drops the arm · after 6 s nothing was</text>
-<text x="654" y="522" font-size="10" fill="#8DA2B4">sent · the reply band quotes OK DIVE or the real ERR.</text>
-<text x="654" y="534" font-size="10" fill="#8DA2B4">The same shape gates AUTO: refused until PRE-DIVE</text>
-
-<text x="642" y="558" font-size="10" fill="#8DA2B4">passes, with the refusal line quoted verbatim and the</text>
-<text x="642" y="572" font-size="10" fill="#8DA2B4">RUN PRE-DIVE target at the eye line to clear it.</text>
-
-<!-- ============ footer : touch budget ============ -->
-<rect x="16" y="588" width="928" height="56" fill="#101A24" stroke="#263645"/>
-<text x="24" y="606" font-size="10" fill="#EAF1F8" font-weight="700">TOUCH BUDGET · GLOVES ON RESISTIVE TOUCH</text>
-<text x="24" y="622" font-size="10" fill="#8DA2B4">Every target is at least 44 px on both axes; the drawn standard is 48. Tabs, rows, rail arrows, steppers and the slot are all</text>
-<text x="24" y="638" font-size="10" fill="#8DA2B4">full-cell targets. Hold-to-repeat exists only on the −/+ steppers and the rail arrows. Every tap answers in the reply band with</text>
-<text x="596" y="606" font-size="10" fill="#8DA2B4">the controller's own line, or a line honestly</text>
-<text x="596" y="622" font-size="10" fill="#8DA2B4">labelled HANDSET. Writing a key is always a</text>
-<text x="596" y="638" font-size="10" fill="#8DA2B4">labelled SEND, never a stray tap.</text>
+<text x="16" y="514" font-size="11" fill="#EAF1F8" font-weight="700">KEYSTROKE COST FROM THE HUD — worst leaf 5 down · 4 BACK out · ACK 1 from anywhere</text>
+<text x="20" y="532" font-size="9" fill="#8DA2B4">destination</text><text x="238" y="532" font-size="9" fill="#8DA2B4">keys</text><text x="316" y="532" font-size="9" fill="#8DA2B4">n</text>
+<text x="340" y="532" font-size="9" fill="#8DA2B4">destination</text><text x="530" y="532" font-size="9" fill="#8DA2B4">keys</text><text x="674" y="532" font-size="9" fill="#8DA2B4">n</text>
+<text x="20" y="548" font-size="9.5" fill="#EAF1F8">DECO PICTURE</text><text x="238" y="548" font-size="9.5" fill="#3ED0E6">DOWN</text><text x="316" y="548" font-size="9.5" fill="#EAF1F8">1</text>
+<text x="20" y="564" font-size="9.5" fill="#EAF1F8">COMMANDS submenu</text><text x="238" y="564" font-size="9.5" fill="#3ED0E6">UP</text><text x="316" y="564" font-size="9.5" fill="#EAF1F8">1</text>
+<text x="20" y="580" font-size="9.5" fill="#EAF1F8">MENU hub</text><text x="238" y="580" font-size="9.5" fill="#3ED0E6">ENTER</text><text x="316" y="580" font-size="9.5" fill="#EAF1F8">1</text>
+<text x="20" y="596" font-size="9.5" fill="#EAF1F8">ACK a critical alarm, any screen</text><text x="238" y="596" font-size="9.5" fill="#FF4B4B">ENTER</text><text x="316" y="596" font-size="9.5" fill="#EAF1F8">1</text>
+<text x="20" y="612" font-size="9.5" fill="#EAF1F8">SURFACE CHECKS submenu</text><text x="238" y="612" font-size="9.5" fill="#3ED0E6">ENTER ENTER</text><text x="316" y="612" font-size="9.5" fill="#EAF1F8">2</text>
+<text x="20" y="628" font-size="9.5" fill="#EAF1F8">a check screen</text><text x="238" y="628" font-size="9.5" fill="#3ED0E6">ENTER ENTER ENTER</text><text x="316" y="628" font-size="9.5" fill="#EAF1F8">3</text>
+<text x="340" y="548" font-size="9.5" fill="#EAF1F8">SETTINGS groups</text><text x="530" y="548" font-size="9.5" fill="#3ED0E6">ENTER DOWN ENTER</text><text x="674" y="548" font-size="9.5" fill="#EAF1F8">3</text>
+<text x="340" y="564" font-size="9.5" fill="#EAF1F8">a group's key list</text><text x="530" y="564" font-size="9.5" fill="#3ED0E6">ENTER DOWN ENTER ENTER</text><text x="674" y="564" font-size="9.5" fill="#EAF1F8">4</text>
+<text x="340" y="580" font-size="9.5" fill="#EAF1F8">DIVE LOG list</text><text x="530" y="580" font-size="9.5" fill="#3ED0E6">ENTER DOWN DOWN ENTER</text><text x="674" y="580" font-size="9.5" fill="#EAF1F8">4</text>
+<text x="340" y="596" font-size="9.5" fill="#EAF1F8">SYSTEM</text><text x="530" y="596" font-size="9.5" fill="#3ED0E6">ENTER DOWN ×3 ENTER</text><text x="674" y="596" font-size="9.5" fill="#EAF1F8">4</text>
+<text x="340" y="612" font-size="9.5" fill="#EAF1F8">key editor · dive summary</text><text x="530" y="612" font-size="9.5" fill="#3ED0E6">+ ENTER</text><text x="674" y="612" font-size="9.5" fill="#EAF1F8">5</text>
+<text x="340" y="628" font-size="9.5" fill="#EAF1F8">back to HUD from any leaf</text><text x="530" y="628" font-size="9.5" fill="#6D8397">BACK × 1..4</text><text x="674" y="628" font-size="9.5" fill="#EAF1F8">≤4</text>
+<text x="700" y="548" font-size="9" fill="#8DA2B4">The HUD sits at the root: DOWN is deco,</text>
+<text x="700" y="562" font-size="9" fill="#8DA2B4">UP is commands — the destinations the old</text>
+<text x="700" y="576" font-size="9" fill="#8DA2B4">3-button panel proved divers reach most.</text>
+<text x="700" y="590" font-size="9" fill="#8DA2B4">ENTER opens the hub; BACK never lands you</text>
+<text x="700" y="604" font-size="9" fill="#6D8397">somewhere new — at home it is inert, and</text><text x="700" y="618" font-size="9" fill="#6D8397">the reply band says so, verbatim.</text>
+<text x="16" y="650" font-size="10" fill="#6D8397">Tabs were dropped with the touch layer: with no LEFT/RIGHT, a tab strip is a mode switch to fumble with gloves. A one-level tree with an explicit BACK edge is the proven shape plus the escape key.</text>
 </svg>

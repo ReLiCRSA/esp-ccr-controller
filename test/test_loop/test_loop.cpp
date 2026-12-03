@@ -69,6 +69,7 @@ void feed(Loop& loop, uint32_t& now, float bar, float depth, float seconds,
         sd.cellsFresh = fresh;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         now += Loop::kTickMs;
         loop.cycle(sd, now);
     }
@@ -106,6 +107,7 @@ struct Plant {
         sd.cellsFresh = fresh;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         now += Loop::kTickMs;
         loop.cycle(sd, now);
     }
@@ -203,6 +205,7 @@ void test_output_fuse_cuts_a_valve_that_will_not_close() {
         sd.cellsFresh = true;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         now += Loop::kTickMs;
         const State st = loop.cycle(sd, now);
         if (st.outputFuse) fuseSeen = true;
@@ -273,6 +276,7 @@ void test_depth_spike_does_not_move_the_setpoint() {
         sd.cellsFresh = true;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         now += Loop::kTickMs;
         loop.cycle(sd, now);
         TEST_ASSERT_EQUAL_FLOAT_MESSAGE(spStable, loop.setpointBar(),
@@ -313,6 +317,7 @@ void test_dead_depth_bus_holds_depth_and_setpoint() {
         sd.cellsFresh = true;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         now += Loop::kTickMs;
         const State st = loop.cycle(sd, now);
         if (st.setpointBar < minSp) minSp = st.setpointBar;
@@ -387,6 +392,7 @@ void test_blind_depth_window_still_clocks_cns_and_loads_tissues() {
         sd.cellsFresh = true;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         sd.pressureValid = false;
         nb += Loop::kTickMs;
         blind.cycle(sd, nb);
@@ -503,6 +509,7 @@ void test_cns_freezes_without_a_trustworthy_ppo2_and_that_is_paired_with_an_alar
         sd.cellsFresh = true;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         sd.pressureValid = false;
         now += Loop::kTickMs;
         const State st = loop.cycle(sd, now);
@@ -535,6 +542,7 @@ void test_cns_freezes_without_a_trustworthy_ppo2_and_that_is_paired_with_an_alar
         sd.cellsFresh = false;  // the ADC stalled: same number, not a new one
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         sd.pressureValid = false;
         now += Loop::kTickMs;
         loop.cycle(sd, now);
@@ -707,6 +715,7 @@ struct WetConnector {
         sd.cellsFresh = true;
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
+        sd.railState = 0;  // rail witnessed good: these tests are not about the rail
         now += Loop::kTickMs;
         return loop.cycle(sd, now);
     }

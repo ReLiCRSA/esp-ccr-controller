@@ -30,8 +30,14 @@ from soak_logger import HB_RE, apply_hb, capture_line, classify_line  # noqa: E4
 BASE = {
     "boots": 0, "safe_boots": 0, "fatal": 0, "hb_lines": 0, "gap_events": 0,
     "stale_lines": 0, "batlow_lines": 0,
-    "rail_low_lines": 0, "rail_high_lines": 0, "rail_unseen_lines": 0,
-    "rail_pre_batch_e_lines": 0,
+    # Keys as of the 2026-12-03 fire-witness re-spec: rail_fire_lines was
+    # rail_low_lines and rail_overvolt_lines was rail_high_lines before that
+    # date, and the old captures replayed here carry the OLD meanings of
+    # railstate 1/2 — the docs record both eras (docs/REVIEW.md §1 P9).
+    "rail_fire_lines": 0, "rail_overvolt_lines": 0, "rail_unseen_lines": 0,
+    "rail_stuck_lines": 0,
+    "rail_pre_batch_e_lines": 0, "rail_pre_fire_lines": 0,
+    "max_rmiss": 0, "max_rmax": 0,
     "heap_pre_p12_lines": 0, "heap_pre_p15_lines": 0, "heap_min_free": None,
     "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
     "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,

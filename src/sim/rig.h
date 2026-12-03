@@ -35,21 +35,24 @@ struct RigOpts : ctrl::Config {
     float vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;
 
     // ---- the coil rail (docs/REVIEW.md 1 P9) -------------------------------
-    // The true rail volts at the coil as the sim's world reports them: nominal
-    // until scripted. The rig feeds this through the REAL sensors/rail.h at the
-    // board's own 1 Hz sweep rate — the same median/EMA/debounce the fitted
-    // divider will run — so a scenario witnesses the detection chain, not a
-    // rig-side re-implementation of it. `setRail(0.0f)` is a dead boost;
-    // `setRail(9.0f)` is a supply sagging under the coil. What is deliberately
-    // NOT modelled: sag *during* a pulse — the real figure is one of C3-c's
-    // unmeasured unknowns, and the rig does not invent numbers the bench owes.
+    // The rail volts AT THE COIL NODE while the valve is being driven: nominal
+    // until scripted. The rig runs the REAL sensors/rail.h fire witness — the
+    // same window bracketing, peak and pull-in line the board uses — so a scenario
+    // witnesses the detection chain, not a rig-side re-implementation of it.
+    // `setRail(0.0f)` is a dead boost (node never comes up when driven);
+    // `setRail(6.0f)` is a supply sagging under the coil to 6.0 V at the pin's
+    // 11:1, i.e. ~545 mV: below the pull-in line, and a fire miss.
+    // Between commands the modelled node is 0 V + the ADC's own floor, because
+    // that is what the bench measured: the boost is fed through the injection
+    // relay. What is still NOT modelled: sag DURING a pulse — the real 300 ms
+    // figure is a C3-c measurement the bench owes, and the rig does not invent
+    // numbers the bench owes.
     //
     // Whether the rail is judged at all follows `predive.vrailSensed` (inherited
     // from ctrl::Config): the firmware's one build decision is VRAIL_SENSE, and
     // the sim's scenario-side equivalent is this flag. Default is VRAIL_SENSE
-    // exactly as defaults.h sets it — today 0 — so every pre-existing soak
-    // witness runs the same rig the board currently is, and a scenario that
-    // wants the judged build says `o.predive.vrailSensed = 1` and gets it.
+    // exactly as defaults.h sets it, so a scenario that wants the UN-judged build
+    // (the one a pre-2026-12-03 board ran) says `o.predive.vrailSensed = 0`.
     // (Setting RigOpts::vrail while the flag is off changes nothing observable:
     // an un-judged rail is an un-judged rail in sim as on metal.)
     float vrail = VRAIL_NOMINAL_V;
@@ -90,6 +93,11 @@ public:
     void endDive() { loop_.endDive(tickMs_); }
     bool diveActive() const { return loop_.diveActive(); }
     void setAutoMode(bool on) { loop_.setAutoMode(on); }
+    /// The handset's `TEST CELLS`: three commanded pulses, no gas assumption.
+    /// A scenario uses it to make "the machine next drives the valve" a fact
+    /// rather than a wait — on metal that is exactly how the rail witness gets
+    /// forced on a bench with no chamber.
+    void requestCellTest() { loop_.requestCellTest(); }
     bool autoMode() const { return loop_.autoMode(); }
     bool requestAuto(bool on) { return loop_.requestAuto(on); }
 
@@ -156,17 +164,23 @@ public:
     bool solenoidOn() const { return lastSolOn_; }
 
     // ---- the coil rail (docs/REVIEW.md 1 P9) --------------------------------
-    /// Script the TRUE rail volts at the coil: 0 = boost dead, 9 = sagging,
-    /// VRAIL_NOMINAL_V = healthy. The scenario sees what the divider+DSP chain
-    /// makes of it, never the scripted number — that is the whole point of
-    /// running the real Rail object here.
+    /// Script the rail volts AT THE COIL NODE while the valve is driven: 0 = boost
+    /// dead, 6 = sagging to under the pull-in line, VRAIL_NOMINAL_V = healthy. The
+    /// scenario sees what the divider + fire-witness chain makes of it, never the
+    /// scripted number — that is the whole point of running the real Rail object.
     void setRail(float volts) { vrail_ = volts; }
-    /// What the sense chain has PROCESSED, the number sd.vrail carries and HB
-    /// would print: deliberately not the true value.
+    /// What the undriven sweep has PROCESSED: deliberately not the true value,
+    /// and since 2026-12-03 a diagnostic only — between pulses the node is 0 V
+    /// by design, and the reading no longer travels to HB or SensorData.
     float railSensed() const { return rail_.volts(); }
-    /// The rail's own verdict, same object the alarm flag comes from.
-    bool railUntrusted() const { return rail_.untrustworthy(); }
+    /// The rail's ALARM rule, same object the BIT_BATTERY flag comes from.
+    bool railUntrusted() const { return rail_.faulted(); }
+    /// The published verdict code: 0 fine, 1 fire without rail, 2 over-rated,
+    /// 3 not sensed, 4 high with nothing commanded.
+    int railState() const { return rail_.state(); }
     bool railSwept() const { return rail_.sensed(); }
+    uint16_t railFires() const { return rail_.fires(); }
+    uint16_t railFireMisses() const { return rail_.fireMisses(); }
 
     // ---- dive continuity (review H1) ---------------------------------------
     // The rig's stand-in for the board's LittleFS store: the REAL two-slot store
@@ -262,6 +276,7 @@ private:
     float vrail_ = VRAIL_NOMINAL_V;
     Rail rail_;
     uint32_t railSweepAtMs_ = 0;
+    bool railWin_ = false;   // a drive window the rig has opened and not closed
     uint32_t tickMs_ = 0;
     bool lastSolOn_ = false;
 

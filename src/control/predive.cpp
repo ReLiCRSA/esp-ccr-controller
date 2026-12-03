@@ -13,10 +13,7 @@ void Sequencer::reset() {
     depthSilentSinceMs_ = 0;
     depthSilent_ = false;
     depthGraceExpired_ = false;
-    railWaitStart_ = 0;
-    railWaiting_ = false;
-    railSettleExpired_ = false;
-    railUnwired_ = false;
+    railFault_ = 0;
 }
 
 void Sequencer::start(uint32_t nowMs) {
@@ -150,11 +147,13 @@ void Sequencer::update(const Inputs& in, uint32_t nowMs) {
             break;
 
         case S_BATTERY:
-            // AUDIT (grace window): vbat, vbatMid and vrail; no depth anywhere.
-            // The pack side judges on a single cycle — a pack below vbatMin is a
-            // fault to refuse now, and `start()` restarts the sequence in seconds,
-            // so there is nothing for a grace to protect there. The rail side does
-            // carry a wait, and why it has to is written at cfg_.vrailSettleMs.
+            // AUDIT (grace window): vbat, vbatMid and the rail verdict code; no
+            // depth anywhere. The pack side judges on a single cycle — a pack
+            // below vbatMin is a fault to refuse now, and `start()` restarts the
+            // sequence in seconds, so there is nothing for a grace to protect
+            // there. The rail side judges on a single code for the same reason:
+            // the wait it used to carry was patience for a LEVEL to come back,
+            // and 2026-12-03's measurement removed the level (see below).
             //
             // Four questions, and the second and fourth are the ones that used not
             // to exist. Pack above the floor AND below the plausibility ceiling: a
@@ -178,34 +177,23 @@ void Sequencer::update(const Inputs& in, uint32_t nowMs) {
                 if (spread > cfg_.vbatSpreadMaxV) { fail(S_BATTERY); break; }
             }
             if (cfg_.vrailSensed) {
-                // Never sensed. Deliberately not merged into the band test: with
-                // an input-only pin a floating reader can land inside a band by
-                // accident, and "0 V on a 12 V rail" is a different fault with a
-                // different repair. No patience here either — a rail that has
-                // never produced a reading is not going to produce one while the
-                // sequence watches.
-                if (in.vrail <= 0.0f) {
-                    railUnwired_ = true;
-                    railWaiting_ = false;
+                // The rail's verdict, computed where the pin is sampled. It used
+                // to be a band check on a standing level with a settle deadline,
+                // and the bench proved that question cannot be answered on this
+                // wiring: the boost is fed through the injection relay, so the
+                // node is 0 V whenever the valve is not being driven, and the 1 Hz
+                // sweep could not see a drive window even when one was running
+                // (BENCH.md C3-c). What is asked here instead is what the
+                // SOLENOID step three steps earlier already produced evidence
+                // for: the injector drove the valve, and did the node come up to
+                // its pull-in line while it did. Any code but 0 refuses, and
+                // railWhy() names which.
+                if (in.railState != 0) {
+                    railFault_ = in.railState;
                     fail(S_BATTERY);
                     break;
                 }
-                if (in.vrail >= cfg_.vrailMin && in.vrail <= cfg_.vrailMax) {
-                    railWaiting_ = false;
-                    advance(S_BATTERY);
-                    break;
-                }
-                // Out of band, but sensed: wait the settle out, saying so, and
-                // fail at the deadline. The two reasons this can be transient are
-                // the pulse the sweep landed on and the boost recovering from the
-                // solenoid step's own pulses; both settle in far less than the
-                // deadline, and a supply that is simply gone never settles at all.
-                if (!railWaiting_) { railWaiting_ = true; railWaitStart_ = nowMs; }
-                if (nowMs - railWaitStart_ >= cfg_.vrailSettleMs) {
-                    railWaiting_ = false;
-                    railSettleExpired_ = true;
-                    fail(S_BATTERY);
-                }
+                advance(S_BATTERY);
                 break;
             }
             advance(S_BATTERY);

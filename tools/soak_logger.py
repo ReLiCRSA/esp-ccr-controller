@@ -50,12 +50,23 @@ HB_RE = re.compile(
     # mid-drill, which soaks do) still parses every line it can. The optional
     # group carries the rail when the image has it — `.*?` spans the fields
     # that sit BETWEEN batlow= and the appended tail (vote=..cfggen=..),
-    # because HB is append-only and vrail= is not adjacent to batlow=.
+    # because HB is append-only and railstate= is not adjacent to batlow=.
     # hw_accept.py keeps its own copy of this contract; the two are pinned
     # against each other by `hw_accept.py --selftest` — two graders of one
     # wire format drifting apart is the quiet way a 24 h capture becomes
     # 24 h of nothing.
-    r"(?:.*? vrail=([\d.]+) railstate=(\d))?"
+    # `vrail=` is OPTIONAL inside the group: batch E published `vrail= railstate=`
+    # as a pair, and the 2026-12-03 fire-witness re-spec took the diagnostic
+    # volts back out (idle value = the ADC floor through an 11:1 divider, which
+    # reads as a fault to anyone who has not metered it) while leaving the
+    # verdict. Captures taken before that flash still carry it, so both shapes
+    # must parse. Verdict codes after 2026-12-03: 0 sensed and no fault
+    # witnessed, 1 FIRE WITHOUT RAIL (a commanded window under the pull-in
+    # line), 2 above the coil's rating (divider fault), 3 NOT SENSED, 4 at
+    # drive level with nothing commanded. Codes 1/2 had band meanings before
+    # that date; the counter keys below keep their names across the change and
+    # the review item documents both eras.
+    r"(?:.*? (?:vrail=([\d.]+) )?railstate=(\d))?"
     # docs/REVIEW.md §1 P12, appended the same way and with the same optionality.
     # The numbers are the memory story of a web export: free bytes, the lowest
     # free this boot, the biggest CONTIGUOUS block, and the count of web exports
@@ -66,6 +77,14 @@ HB_RE = re.compile(
     # nested optional so a P12..P14 line (heap tail, no expab) still parses.
     r"(?:.*? heap=(\d+) heapmin=(\d+) heapbig=(\d+) expref=(\d+)"
     r"(?: expab=(\d+))?)?"
+    # The rail FIRE WITNESS counters, appended after the heap tail on
+    # 2026-12-03 under the same append-only rule: drive windows judged since
+    # boot, how many never reached the pull-in line, and the peak of the last
+    # judged window at the pin, in millivolts. This is what lets a soak answer
+    # "was the valve actually fed when it was commanded" instead of trusting
+    # pulses=; a line with railstate= but no tail is pre-re-spec firmware, and
+    # the soak says how long that was true (rail_pre_fire_lines).
+    r"(?:.*? rfires=(\d+) rmiss=(\d+) rmax=(\d+))?"
 )
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
@@ -119,18 +138,37 @@ def apply_hb(m, stats) -> dict:
     # groups 14/15: the rail tail (see HB_RE). Absent on a pre-batch-E
     # image; a 3 on a batch-E image is a statement about the BUILD, not a
     # fault — and the soak record should say how long that was true.
+    # `vrail=` exists only on pre-2026-12-03 images (taken out of HB with the
+    # band verdict); it must not be assumed present beside railstate=.
     vrail, railstate = m.group(14), m.group(15)
     if railstate is None:
         stats["rail_pre_batch_e_lines"] += 1
     else:
-        last["vrail"] = float(vrail)
+        if vrail is not None:
+            last["vrail"] = float(vrail)
         last["railstate"] = int(railstate)
         if railstate == "1":
-            stats["rail_low_lines"] += 1
+            stats["rail_fire_lines"] += 1     # pre-re-spec firmware: band LOW
         elif railstate == "2":
-            stats["rail_high_lines"] += 1
+            stats["rail_overvolt_lines"] += 1  # pre-re-spec firmware: band HIGH
         elif railstate == "3":
             stats["rail_unseen_lines"] += 1
+        elif railstate == "4":
+            stats["rail_stuck_lines"] += 1
+    # groups 21..23: the fire-witness tail (2026-12-03). A line with a rail
+    # verdict but no tail is pre-re-spec firmware — counted, not assumed, so
+    # the record says how much of the soak an image could not answer "was the
+    # valve fed when it was commanded". rmiss is watched as a MAX: one window
+    # under the pull-in line anywhere in 24 h is a fact the summary has to
+    # surface, not one line in 17 000.
+    fires, misses, rmax = m.group(21), m.group(22), m.group(23)
+    if railstate is not None and fires is None:
+        stats["rail_pre_fire_lines"] += 1
+    elif fires is not None:
+        last["rfires"], last["rmiss"], last["rmax"] = (int(fires), int(misses),
+                                                       int(rmax))
+        stats["max_rmiss"] = max(stats["max_rmiss"], int(misses))
+        stats["max_rmax"] = max(stats["max_rmax"], int(rmax))
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -266,15 +304,20 @@ def selftest() -> int:
     """Grade apply_hb — the counting — without a port or a board. The regex
     contract itself is pinned in hw_accept.py --selftest (the two graders'
     HB_RE copies joined); this half pins what the soak SUMMARY says once a
-    line has matched: every railstate counted under its own name, the
-    straddled-reflash case (a pre-batch-E line clears the rail keys from
-    last_stats rather than carrying a stale reading forward from an image
-    that no longer reports one), and the pre-existing counters undisturbed."""
+    line has matched: every railstate counted under its own name in both wire
+    shapes (the batch-E pair with vrail=, the 2026-12-03 fire-witness line
+    without it), the fire tail folded into last_stats and the soak maxima,
+    pre-fire-tail lines counted rather than assumed zero, the straddled-reflash
+    case (a pre-batch-E line clears the rail keys from last_stats rather than
+    carrying a stale reading forward from an image that no longer reports
+    one), and the pre-existing counters undisturbed."""
     base_stats = {
         "boots": 0, "safe_boots": 0, "fatal": 0, "hb_lines": 0, "gap_events": 0,
         "stale_lines": 0, "batlow_lines": 0,
-        "rail_low_lines": 0, "rail_high_lines": 0, "rail_unseen_lines": 0,
-        "rail_pre_batch_e_lines": 0,
+        "rail_fire_lines": 0, "rail_overvolt_lines": 0, "rail_unseen_lines": 0,
+        "rail_stuck_lines": 0,
+        "rail_pre_batch_e_lines": 0, "rail_pre_fire_lines": 0,
+        "max_rmiss": 0, "max_rmax": 0,
         "heap_pre_p12_lines": 0, "heap_pre_p15_lines": 0, "heap_min_free": None,
         "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
         "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
@@ -286,8 +329,17 @@ def selftest() -> int:
           "rec=1 vbat=3.64 stale=0 batlow=0 vote=1.320 sp=1.30 al=0x0000 "
           "mode=0 pulses=4 sol=0 ctrl=1 stk=1408 u2stk=1536 worst=45 "
           "logskip=0 surfskip=0 contskip=0 cfggen=4/4 vrail={v} railstate={r}")
-    shapes = [("3", "rail_unseen_lines"), ("0", None), ("1", "rail_low_lines"),
-              ("2", "rail_high_lines")]
+    # The post-2026-12-03 shape: vrail= gone from the pair, the fire-witness
+    # tail appended after the heap tail. Both shapes must parse — a soak that
+    # straddles that flash is one file.
+    hb_fire = ("HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=3 "
+               "rec=1 vbat=3.64 stale=0 batlow=0 vote=1.320 sp=1.30 al=0x0000 "
+               "mode=0 pulses=4 sol=0 ctrl=1 stk=1408 u2stk=1536 worst=45 "
+               "logskip=0 surfskip=0 contskip=0 cfggen=4/4 railstate={r}"
+               " heap=181234 heapmin=96000 heapbig=70000 expref=0 expab=0"
+               " rfires={f} rmiss={mi} rmax={mx}")
+    shapes = [("3", "rail_unseen_lines"), ("0", None), ("1", "rail_fire_lines"),
+              ("2", "rail_overvolt_lines")]
     stats = copy.deepcopy(base_stats)
     fails = []
     fixtures = 0
@@ -304,12 +356,37 @@ def selftest() -> int:
             fails.append(f"railstate={rstate}: last_stats {last}")
         if key and stats[key] != 1:
             fails.append(f"railstate={rstate} did not count under {key}")
+    # Those four were pre-fire-tail images: counted as pre-fire, never silently
+    # treated as "zero windows judged".
+    if stats["rail_pre_fire_lines"] != 4:
+        fails.append(f"pre-fire rail lines miscounted: "
+                     f"{stats['rail_pre_fire_lines']} of 4")
+    # The new shape, graded on both halves: verdict code 4 is its own count, and
+    # the fire tail must land in last_stats and the maxima. A miss of 2 windows
+    # in one line is a fact the summary has to be able to surface.
+    stats["hb_lines"] += 1
+    fixtures += 1
+    m = HB_RE.match(hb_fire.format(r="4", f="7", mi="2", mx="912"))
+    if not m:
+        fails.append("post-re-spec line (no vrail=, fire tail) did not match HB_RE")
+    else:
+        last = apply_hb(m, stats)
+        if stats["rail_stuck_lines"] != 1:
+            fails.append("railstate=4 (stuck high) did not count under its own name")
+        if "vrail" in last:
+            fails.append("a line with no vrail= reported one anyway")
+        if (last.get("rfires"), last.get("rmiss"), last.get("rmax")) != (7, 2, 912):
+            fails.append(f"fire tail not folded into last_stats: {last}")
+        if stats["max_rmiss"] != 2 or stats["max_rmax"] != 912:
+            fails.append(f"fire maxima drifted: {stats['max_rmiss']}/"
+                         f"{stats['max_rmax']}")
     # the straddle: a pre-batch-E line after a rail line clears the keys
     stats["hb_lines"] += 1
     fixtures += 1
     m = HB_RE.match(hb.split(" vrail=")[0])
     last = apply_hb(m, stats)
-    if "vrail" in last or stats["rail_pre_batch_e_lines"] != 1:
+    if ("vrail" in last or "rfires" in last
+            or stats["rail_pre_batch_e_lines"] != 1):
         fails.append(f"pre-batch-E line did not clear/counter: {last}")
     # the pre-existing counters, undisturbed by any of this
     if (stats["max_i2cerr"] != 3 or stats["max_rec"] != 1
@@ -622,13 +699,21 @@ def main() -> int:
         # a rail complaint with `vbat` healthy is the exact case this soak
         # exists to accumulate history for, and folding it into batlow would
         # put us back to one word for two faults. rail_unseen_lines counts
-        # HB lines whose image reports railstate=3 — today's answer on an
-        # unfitted board, and the soak record should say how long that was
-        # true rather than leaving a reader to diff firmware dates.
-        "rail_low_lines": 0,       # railstate=1
-        "rail_high_lines": 0,      # railstate=2
+        # HB lines whose image reports railstate=3 — an unfitted/unread build,
+        # and the soak record should say how long that was true rather than
+        # leaving a reader to diff firmware dates. Since the 2026-12-03 fire-
+        # witness re-spec, rail_fire_lines counts FIRE WITHOUT RAIL (was: band
+        # LOW) and rail_overvolt_lines counts above-rating (was: band HIGH);
+        # rail_stuck_lines is the new code 4, and rail_pre_fire_lines counts
+        # rail lines from an image without the fire tail.
+        "rail_fire_lines": 0,      # railstate=1 (fire without rail / era: band LOW)
+        "rail_overvolt_lines": 0,  # railstate=2 (divider fault / era: band HIGH)
         "rail_unseen_lines": 0,    # railstate=3 (not sensed)
+        "rail_stuck_lines": 0,     # railstate=4 (drive level, nothing commanded)
         "rail_pre_batch_e_lines": 0,  # HB line with no rail field at all
+        "rail_pre_fire_lines": 0,  # rail verdict there, fire tail not yet appended
+        "max_rmiss": 0,            # most windows that missed the pull-in line
+        "max_rmax": 0,             # highest judged window peak, pin mV
         # Memory (docs/REVIEW.md §1 P12). heap_floor is the board's own floor for
         # the whole boot; heap_min_free/heap_min_block are the SOAK's minima over
         # the beats it saw, and heap_min_block is the one that decides whether a
@@ -674,6 +759,7 @@ def main() -> int:
     last_hb = time.monotonic()
     heap_was_said = False   # the refusal shout is once per soak, not once per beat
     abort_was_said = False  # same, for the cut-stream shout
+    fire_was_said = False   # same, for the fire-witness miss shout (2026-12-03)
     lossy_said = False      # same, for the first lossy line
 
     with raw_path.open("a", buffering=1) as raw, sidecar_path.open("ab") as binout:
@@ -728,9 +814,15 @@ def main() -> int:
                         last = apply_hb(m, stats)
                         smp, cerr, rec = last["smp"], last["i2cerr"], last["rec"]
                         vrail, railstate = m.group(14), m.group(15)
-                        # live one-liner so `tail`/nohup.out stays readable
-                        rail_txt = ("" if railstate is None else
-                                    f" vrail={vrail} railstate={railstate}")
+                        # live one-liner so `tail`/nohup.out stays readable;
+                        # vrail= only when the image still sends one (pre
+                        # 2026-12-03), and the fire tail when it exists
+                        rail_txt = "" if railstate is None else (
+                            (f" vrail={vrail}" if vrail is not None else "")
+                            + f" railstate={railstate}"
+                            + (f" fires={m.group(21)} miss={m.group(22)}"
+                               f" peak={m.group(23)}mV"
+                               if m.group(21) is not None else ""))
                         heap_txt = ("" if m.group(18) is None else
                                     f" heap={m.group(16)} big={m.group(18)} "
                                     f"expref={m.group(19)}"
@@ -748,6 +840,12 @@ def main() -> int:
                                   f"cut mid-download: expab={m.group(20)} — a client "
                                   f"holds a short file and this counter is the "
                                   f"board's only word about it (docs/REVIEW.md §1 P15)")
+                        if stats["max_rmiss"] and not fire_was_said:
+                            fire_was_said = True
+                            print(f"[soak] {time.strftime('%X')} !! fire witness: "
+                                  f"{m.group(22)} of {m.group(21)} commanded windows "
+                                  f"never reached the pull-in line — pulses= counts "
+                                  f"commands, not flow (docs/REVIEW.md §1 P9)")
                         print(f"[soak] {time.strftime('%X')} cells={last['c']} "
                               f"fresh={last['fresh']} smp={smp} "
                               f"i2cerr={cerr} rec={rec} boots={stats['boots']}"
@@ -778,8 +876,11 @@ def main() -> int:
     sum_path.write_text(json.dumps(stats, indent=2))
     print(f"[soak] done. boots={stats['boots']} safe={stats['safe_boots']} "
           f"fatal={stats['fatal']} panic={stats['panic_lines']} gaps={stats['gap_events']} "
-          f"rail(low/high/unseen)={stats['rail_low_lines']}/"
-          f"{stats['rail_high_lines']}/{stats['rail_unseen_lines']} -> {sum_path}")
+          f"rail(fire/overvolt/unseen/stuck/pre-fire)={stats['rail_fire_lines']}/"
+          f"{stats['rail_overvolt_lines']}/{stats['rail_unseen_lines']}/"
+          f"{stats['rail_stuck_lines']}/{stats['rail_pre_fire_lines']} "
+          f"railwindows(missmax/peakmax)={stats['max_rmiss']}/"
+          f"{stats['max_rmax']}mV -> {sum_path}")
     print(f"[soak] {stats['heap_note']}")
     print(f"[soak] {stats['capture_note']}")
     if "i2c_note" in stats:

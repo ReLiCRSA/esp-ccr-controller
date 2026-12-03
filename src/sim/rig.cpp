@@ -7,6 +7,14 @@
 namespace sim {
 namespace {
 constexpr float kTickS = Rig::kTickMs / 1000.0f;
+
+// Scripted rail volts -> what the ADC reads at the pin: the 11:1 divider, plus
+// the ADC's own floor, which the bench measured at a true 0 V node (2026-12-03:
+// 142 mV steady). The floor is why the fire verdict is stated in pin millivolts.
+int railPinMv(float railVolts) {
+    return static_cast<int>(railVolts * 1000.0f / VRAIL_DIVIDER_RATIO + 0.5f)
+           + VRAIL_ADC_FLOOR_MV;
+}
 }
 
 Rig::Rig(const RigOpts& opts)
@@ -45,24 +53,44 @@ void Rig::tick() {
     sd.vbat = vbat_;
     sd.vbatMid = vbatMid_;
 
-    // The coil rail (P9), sampled the way the board samples it: SensorTask's
-    // 1 Hz eight-sample burst into the real sensors/rail.h. Only a build that
-    // judges the rail sweeps at all — with the flag off (today's board, and
-    // every pre-existing scenario) the rail is never read here either, and
-    // sd.vrail stays 0 with railUntrusted false, exactly what main.cpp's
-    // VRAIL_SENSE gate produces.
-    if (opts_.predive.vrailSensed && now >= railSweepAtMs_) {
-        railSweepAtMs_ = now + 1000;
-        const int pinMv = static_cast<int>(
-            vrail_ * 1000.0f / VRAIL_DIVIDER_RATIO + 0.5f);
-        for (int i = 0; i < 8; ++i) rail_.addSample(pinMv);
+    // The coil rail (P9), witnessed the way the board witnesses it: the CONTROL
+    // cadence, with the node at its scripted volts only while the valve is
+    // commanded and at 0 V (plus the ADC's own floor) whenever it is not — the
+    // boost is fed THROUGH the injection relay, measured on metal 2026-12-03.
+    // Only a build that judges the rail touches the pin at all; with the flag off
+    // (every pre-existing scenario) the rail is never read here either, and
+    // railState stays 3, exactly what main.cpp produces.
+    if (opts_.predive.vrailSensed) {
+        if (railWin_) {
+            // A window opened by the PREVIOUS cycle's command: sampling it here,
+            // not in that cycle, is what keeps the first read of a window one full
+            // control period after the gate went high.
+            rail_.fireSample(railPinMv(vrail_));
+        } else if (now >= railSweepAtMs_) {
+            railSweepAtMs_ = now + 1000;
+            rail_.noteUndriven(VRAIL_ADC_FLOOR_MV);
+        }
     }
-    sd.vrail = rail_.volts();
-    sd.railUntrusted = opts_.predive.vrailSensed && rail_.untrustworthy();
+    sd.railUntrusted = opts_.predive.vrailSensed && rail_.faulted();
+    sd.railState = opts_.predive.vrailSensed
+                       ? static_cast<uint8_t>(rail_.state())
+                       : static_cast<uint8_t>(Rail::kNotSensed);
 
     const ctrl::State st = loop_.cycle(sd, now);
     lastState_ = st;  // published state, for state() — see rig.h
     lastSolOn_ = st.solenoid || world_.solenoidStuckOpen;
+
+    // Bracket the fire witness on the level the valve actually got — including a
+    // stuck-open world fault, which holds the node up with nothing commanded and
+    // is exactly what railState 4 exists to see.
+    if (opts_.predive.vrailSensed) {
+        if (lastSolOn_) {
+            if (!railWin_) { rail_.fireBegin(); railWin_ = true; }
+        } else if (railWin_) {
+            rail_.fireEnd();
+            railWin_ = false;
+        }
+    }
 
     // ---- running envelope, for scenario asserts ----------------------------
     // Only while the vote is real: a cold start (no samples yet) or a failed

@@ -164,10 +164,15 @@ void test_chemistry_derived_fixtures_still_mean_the_same_thing() {
 
 // ---------------------------------------------------------------------------
 // The rail input (sensors/rail.h) — the ~12 V the valve actually runs on.
-// Same divider DSP as the pack (sensors/dividersense.h, graded above through
-// Battery), different verdicts: LOW needs patience, HIGH does not, and an input
-// that was never read is neither healthy nor condemned until a build decision
-// says it exists at all.
+//
+// RE-SPECIFIED 2026-12-03, and these tests moved with it. The verdict used to be
+// a standing level ("inside the coil's rated band, with a sweep run counter for
+// patience"); the bench then measured that the boost is fed THROUGH the injection
+// relay, so an idle node at 0 V is correct, and that a 1 Hz burst cannot see a
+// 300 ms drive window at all. What is judged now is a FIRE WITNESS: each commanded
+// window, did the node reach the pull-in line? Everything below tests that shape,
+// including the two shapes that must NOT be believed: an idle 0 V that is not a
+// fault, and a window nobody sampled that is not a pass.
 // ---------------------------------------------------------------------------
 
 static constexpr int railPinMv(float railVolts) {
@@ -175,108 +180,187 @@ static constexpr int railPinMv(float railVolts) {
 }
 
 static void railBurst(Rail& r, int mv) {
-    for (int i = 0; i < 8; ++i) r.addSample(mv);
+    for (int i = 0; i < 8; ++i) r.noteUndriven(mv);
 }
 
-// One sweep below the band is a measurement of a pulse, not of the supply:
-// SensorTask's 1 Hz burst lands on a 300 ms pulse roughly one sweep in seven,
-// and a mid-dive nuisance alarm on BIT_BATTERY is how a diver learns to ignore
-// the marker that means "do not trust this power". So LOW is a RUN COUNT, and
-// the run only counts sweeps whose processed reading is genuinely out of band —
-// the EMA lag means a single sag-shaped sweep does not even start the count.
-void test_rail_low_needs_consecutive_low_sweeps() {
+// One commanded drive window: `peak` reached on `samples` control cycles.
+static void fireWindow(Rail& r, int peakMv, int samples = 3) {
+    r.fireBegin();
+    for (int i = 0; i < samples; ++i) r.fireSample(peakMv);
+    r.fireEnd();
+}
+
+// A window reaches the line or it did not, and the test is the PEAK: a supply
+// that got there at any moment in the window fed the coil. The boundary is
+// inclusive at VRAIL_FIRE_MIN_MV and the assertion walks both sides of it, so
+// moving the line by one millivolt is a decision with a record rather than a
+// silent re-rounding.
+void test_fire_witness_judges_the_peak_against_the_line() {
     Rail r;
-    for (int i = 0; i < 3; ++i) railBurst(r, railPinMv(VRAIL_NOMINAL_V));
-    TEST_ASSERT_FALSE(r.low());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(Rail::kNotSensed, r.state(),
+                                  "nothing has been read: the verdict is 'no reading'");
+
+    fireWindow(r, VRAIL_FIRE_MIN_MV);          // exactly on the line: reaches it
+    TEST_ASSERT_EQUAL_INT(1, r.fires());
+    TEST_ASSERT_EQUAL_INT(0, r.fireMisses());
+    TEST_ASSERT_EQUAL_INT(Rail::kOk, r.state());
+    TEST_ASSERT_FALSE(r.faulted());
+
+    fireWindow(r, VRAIL_FIRE_MIN_MV - 1);      // one mV under: a fire without rail
+    TEST_ASSERT_EQUAL_INT(2, r.fires());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, r.fireMisses(),
+                                  "a window under the pull-in line must be witnessed as a miss");
+    TEST_ASSERT_EQUAL_INT(Rail::kFireMiss, r.state());
+    TEST_ASSERT_TRUE(r.faulted());
+    TEST_ASSERT_TRUE(r.untrustworthy());
+
+    // Peak, not mean: rising through the line mid-window still counts, and the
+    // recorded peak is what HB prints as `rmax=`.
+    Rail r2;
+    r2.fireBegin();
+    r2.fireSample(VRAIL_ADC_FLOOR_MV);
+    r2.fireSample(VRAIL_FIRE_MIN_MV + 60);
+    r2.fireSample(VRAIL_FIRE_MIN_MV + 95);
+    r2.fireEnd();
+    TEST_ASSERT_EQUAL_INT(1, r2.fires());
+    TEST_ASSERT_EQUAL_INT(0, r2.fireMisses());
+    TEST_ASSERT_EQUAL_INT(Rail::kOk, r2.state());
+    TEST_ASSERT_EQUAL_INT(VRAIL_FIRE_MIN_MV + 95, r2.lastFireMaxMv());
+}
+
+// A drive window with no sample inside it is BLIND. It is not a miss — nothing
+// was measured, so nothing may be concluded — and it is certainly not a pass.
+// `blind()` keeps the count visible so "the pulse is shorter than the control
+// period" is a fact on the console instead of a silent gap in the witness.
+void test_window_with_no_sample_is_blind_not_a_pass() {
+    Rail r;
+    r.fireBegin();
+    r.fireEnd();                        // never sampled
+    TEST_ASSERT_EQUAL_INT(1, r.blind());
+    TEST_ASSERT_EQUAL_INT(0, r.fires());
+    TEST_ASSERT_EQUAL_INT(0, r.fireMisses());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(Rail::kNotSensed, r.state(),
+                                  "a blind window proves the pin is read, not that the coil was fed");
+    TEST_ASSERT_FALSE_MESSAGE(r.faulted(),
+                              "no measurement is not a fault measurement");
+    TEST_ASSERT_TRUE(r.untrustworthy());   // and it is still not a vouch
+}
+
+// A witnessed miss stays witnessed until the machine has seen a run of clean
+// windows — enough to say the sag was a load, not a supply. The count is pinned
+// here so the clearing rule cannot be quietly lengthened or shortened.
+void test_fire_miss_retires_only_after_a_clean_run() {
+    Rail r;
+    fireWindow(r, VRAIL_FIRE_MIN_MV - 200);
+    TEST_ASSERT_TRUE(r.fireMissSeen());
+    TEST_ASSERT_EQUAL_INT(Rail::kFireMiss, r.state());
+
+    for (int i = 1; i < VRAIL_FIRE_CLEAR_FIRES; ++i) {
+        fireWindow(r, VRAIL_FIRE_MIN_MV + 40);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(i + 1, r.fires(), "window count moved under the run");
+        TEST_ASSERT_EQUAL_INT(Rail::kFireMiss, r.state());
+    }
+    fireWindow(r, VRAIL_FIRE_MIN_MV + 40);
+    TEST_ASSERT_FALSE_MESSAGE(r.fireMissSeen(),
+                              "the clean run is what retires a one-off sag: assert the exact count");
+    TEST_ASSERT_EQUAL_INT(Rail::kOk, r.state());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, r.fireMisses(),
+                                  "retiring the verdict does not erase the count of what was seen");
+}
+
+// Rail WITHOUT fire: the node sitting at drive level while nothing is commanded
+// is an output stage that has not failed closed — the exact rule the safety
+// skeleton starts from, now with a witness. Debounced (the coil and the boost's
+// output capacitance hold the node up briefly after the gate drops), and the
+// debounce restarts on any low sample.
+void test_rail_high_with_nothing_commanded_is_a_fault() {
+    Rail r;
+    r.noteUndriven(VRAIL_ADC_FLOOR_MV);           // the correct idle reading
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);       // one high sample: not yet a verdict
+    TEST_ASSERT_FALSE(r.stuckHigh());
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);       // VRAIL_STUCK_SAMPLES in a row
+    TEST_ASSERT_TRUE_MESSAGE(r.stuckHigh(),
+                             "a node held high with nothing commanded must be named");
+    TEST_ASSERT_EQUAL_INT(Rail::kStuckHigh, r.state());
+    TEST_ASSERT_TRUE(r.faulted());
+
+    // Interleaved: high, low, high, low never reaches the run count.
+    Rail r2;
+    for (int i = 0; i < 20; ++i)
+        r2.noteUndriven((i % 2) ? VRAIL_FIRE_MIN_MV + 10 : VRAIL_ADC_FLOOR_MV);
+    TEST_ASSERT_FALSE_MESSAGE(r2.stuckHigh(),
+                              "the stuck-high run must restart on any low sample");
+}
+
+// Above the coil's rating is not "a strong rail": it is a divider that has fallen
+// open, or a supply outside the coil's rating. Derived from the same rated number
+// as the diagnostic band — if anyone hardcodes a ceiling, this reddens.
+void test_overvolt_window_is_a_divider_fault() {
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        static_cast<int>(VRAIL_IMPLAUSIBLE_V * 1000.0f / VRAIL_DIVIDER_RATIO + 0.5f),
+        VRAIL_OVERVOLT_MAX_MV,
+        "the ceiling stopped being derived from the coil's rated voltage");
+
+    Rail r;
+    fireWindow(r, VRAIL_OVERVOLT_MAX_MV + 1);
+    TEST_ASSERT_EQUAL_INT(Rail::kOverVolt, r.state());
+    TEST_ASSERT_TRUE(r.faulted());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, r.fireMisses(),
+                                  "an over-volt window reached the line: it is not a miss");
+}
+
+// An idle node at 0 V is CORRECT on this wiring. This is the regression the whole
+// re-spec exists to prevent: judged against a standing band, a perfectly wired
+// board screamed BIT_BATTERY between every two pulses.
+void test_idle_zero_is_not_a_fault() {
+    Rail r;
+    for (int i = 0; i < 40; ++i) r.noteUndriven(VRAIL_ADC_FLOOR_MV);
     TEST_ASSERT_TRUE(r.sensed());
-
-    // A supply held below the band. The assertion is an equivalence, checked on
-    // EVERY sweep: the alarm is up exactly when the processed reading has been
-    // out of band for VRAIL_LOW_SAMPLES sweeps in a row. That pins the run
-    // counter itself — a test that only asked "does it eventually alarm, and
-    // not on sweep 1?" survived the debounce being deleted outright, because
-    // the EMA alone takes two or three sweeps to cross a band, which mimics
-    // the count well enough to fool a loose window.
-    int belowRun = 0;
-    for (int sweep = 1; sweep <= 20; ++sweep) {
-        railBurst(r, railPinMv(VRAIL_MIN_V - 1.0f));
-        if (r.volts() < VRAIL_MIN_V) ++belowRun; else belowRun = 0;
-        TEST_ASSERT_EQUAL_INT_MESSAGE(belowRun >= VRAIL_LOW_SAMPLES, r.low(),
-                                      "the alarm left the rule 'out of band for "
-                                      "VRAIL_LOW_SAMPLES sweeps in a row' on some sweep");
-    }
-    TEST_ASSERT_TRUE(r.low());
-    TEST_ASSERT_TRUE_MESSAGE(belowRun >= VRAIL_LOW_SAMPLES,
-                             "the fixture must actually drive the reading out of band");
-
-    // And recovery releases it. The same equivalence, run backwards: the run
-    // counter zeroes on the first PROCESSED sweep back inside the band — which
-    // is not the first burst fed, because the EMA takes a sweep or two to come
-    // back — and the alarm must leave exactly when the rule says it does, not
-    // after an extra grace and not still lingering.
-    for (int sweep = 1; sweep <= 12; ++sweep) {
-        railBurst(r, railPinMv(VRAIL_NOMINAL_V));
-        if (r.volts() < VRAIL_MIN_V) ++belowRun; else belowRun = 0;
-        TEST_ASSERT_EQUAL_INT_MESSAGE(belowRun >= VRAIL_LOW_SAMPLES, r.low(),
-                                      "the release left the same rule the raise used");
-    }
-    TEST_ASSERT_FALSE(r.low());
+    TEST_ASSERT_FALSE_MESSAGE(r.faulted(),
+                              "the relay is open: the boost output node is 0 V by design");
+    TEST_ASSERT_EQUAL_INT(Rail::kOk, r.state());
+    TEST_ASSERT_FALSE(r.fireMissSeen());
+    TEST_ASSERT_EQUAL_INT(0, r.fires());
+    // The diagnostic reading is the floor times the ratio — a constant at the pin,
+    // which no ratio cancels. Written as a number so nobody re-derives it as 0.
+    TEST_ASSERT_TRUE_MESSAGE(r.volts() > 1.0f && r.volts() < 2.0f,
+                             "the idle phantom is the ADC floor through an 11:1 divider");
 }
 
-// HIGH has no run counter — an open bottom leg parks the pin on its rail and
-// that is steady, and a steady fault needs no patience. The EMA still kills one
-// spurious burst, which is a spike filter, not a debounce.
-void test_rail_high_needs_no_run_counter() {
+// Never read is its own state, and it splits in two: the ALARM must not fire for
+// it (a build that has just booted, or never had the input, is not evidence to
+// alarm a diver about), and the pre-dive step must refuse for it (an input nobody
+// read is not evidence the coil has voltage). HB's `railstate=3` is that second
+// answer written as a number.
+void test_never_read_refuses_pre_dive_without_alarming_the_diver() {
     Rail r;
-    railBurst(r, railPinMv(VRAIL_NOMINAL_V));
-    TEST_ASSERT_FALSE(r.implausible());
-
-    // Open divider: the pin sits on its ~3.3 V rail, which through 11:1 is
-    // tens of rail volts — one processed sweep puts the reading past the ceiling.
-    railBurst(r, railPinMv(VRAIL_IMPLAUSIBLE_V + 20.0f));
-    TEST_ASSERT_TRUE_MESSAGE(r.implausible(),
-                             "a sense node on its rail must be implausible at once");
-    TEST_ASSERT_TRUE(r.untrustworthy());
-
-    // One clean sweep back does not clear it instantly — that is the EMA, not a
-    // debounce — but it does not need a run either: the same number of bursts
-    // that took LOW off the band take this one back inside.
-    for (int i = 0; i < 12; ++i) railBurst(r, railPinMv(VRAIL_NOMINAL_V));
-    TEST_ASSERT_FALSE(r.implausible());
-}
-
-// Never-sensed is its own state, and it is untrustworthy without being "low":
-// with VRAIL_SENSE=0 nothing feeds this object, and "no reading" must not
-// silently mean "healthy" — HB's vrail=0.00 railstate=3 is the honest answer.
-void test_rail_never_sensed_is_untrustworthy_but_not_low() {
-    Rail r;
-    TEST_ASSERT_FALSE_MESSAGE(r.low(), "no reading is not a LOW reading: the alarm "
-                                       "path is gated by VRAIL_SENSE, not by faking a level");
-    TEST_ASSERT_FALSE(r.implausible());
+    TEST_ASSERT_EQUAL_INT(Rail::kNotSensed, r.state());
     TEST_ASSERT_FALSE(r.sensed());
-    TEST_ASSERT_TRUE(r.untrustworthy());
+    TEST_ASSERT_FALSE_MESSAGE(r.faulted(),
+                              "no reading must not raise BIT_BATTERY at boot");
+    TEST_ASSERT_TRUE_MESSAGE(r.untrustworthy(),
+                             "no reading must not reach a PASS either");
+    TEST_ASSERT_FALSE(r.implausible());
 }
 
 // The band follows the coil's rated voltage and its published supply tolerance,
 // exactly the way the pack band follows VBAT_CELLS: one rated number, the rest
-// derived. If anyone hardcodes 10.2 or 13.8 somewhere, this leg reddens.
+// derived. Since 2026-12-03 the LOW edge is a diagnostic only (see
+// test_idle_zero_is_not_a_fault); the ceiling still decides.
 void test_rail_band_follows_the_rated_voltage() {
     TEST_ASSERT_FLOAT_WITHIN(0.001f, VRAIL_NOMINAL_V * 0.85f, VRAIL_MIN_V);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, VRAIL_NOMINAL_V * 1.15f, VRAIL_IMPLAUSIBLE_V);
     TEST_ASSERT_TRUE(VRAIL_MIN_V < VRAIL_IMPLAUSIBLE_V);
 
-    // Inside near both edges, outside past them — derived from the same two
-    // numbers, so a change to VRAIL_NOMINAL_V or the tolerance moves the
-    // fixtures with it and this still means the same thing.
-    Rail inLo, inHi, outHi;
+    // Inside near the top edge, outside past it — derived from the same two
+    // numbers, so a change to VRAIL_NOMINAL_V or the tolerance moves the fixtures
+    // with it and this still means the same thing.
+    Rail inHi, outHi;
     for (int i = 0; i < 12; ++i) {
-        railBurst(inLo, railPinMv(VRAIL_MIN_V + 0.05f));
         railBurst(inHi, railPinMv(VRAIL_IMPLAUSIBLE_V - 0.05f));
+        railBurst(outHi, railPinMv(VRAIL_IMPLAUSIBLE_V + 0.05f));
     }
-    TEST_ASSERT_FALSE(inLo.low());
     TEST_ASSERT_FALSE(inHi.implausible());
-    TEST_ASSERT_FALSE(inHi.low());
-    for (int i = 0; i < 12; ++i) railBurst(outHi, railPinMv(VRAIL_IMPLAUSIBLE_V + 0.05f));
     TEST_ASSERT_TRUE(outHi.implausible());
 }
 
@@ -344,6 +428,62 @@ void test_the_adc_range_is_chosen_not_inherited(void) {
     TEST_ASSERT_TRUE_MESSAGE(ini.find("-DVBAT_ADC_ATTEN_DB=") != std::string::npos,
         "the range question is no longer answerable from a build env, so it could "
         "only be answered by editing shipping source");
+}
+
+// The fire witness only exists where the pin is actually driven, and main.cpp is
+// compiled by no host suite — so this reads the source, the same way the ADC-range
+// leg above does (docs/REVIEW.md 1 P9, re-specified 2026-12-03). Four things have
+// to stay true together or the whole finding goes back to sleep: the window is
+// opened/closed on the FUSED drive level (not on what some logic path wanted), the
+// sample is taken on a LATER cycle than the write, the pin is not sampled in
+// SensorTask's 1 Hz burst any more, and the rail is judged at all.
+void test_the_fire_witness_is_bracketed_at_the_drive_write(void) {
+    FILE* f = std::fopen("src/main.cpp", "rb");
+    TEST_ASSERT_MESSAGE(f != nullptr, "cannot read src/main.cpp - run from the "
+                                      "project root");
+    std::string src;
+    if (f) {
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) src.append(buf, n);
+        std::fclose(f);
+    }
+
+    TEST_ASSERT_TRUE_MESSAGE(activeCall(src, "g_rail.fireSample("),
+        "the drive window stopped being sampled: `pulses=` is an un-witnessed "
+        "counter again, which is the exact P9 defect");
+    const size_t write = src.find("digitalWrite(PIN_SOLENOID");
+    TEST_ASSERT_TRUE_MESSAGE(write != std::string::npos,
+                             "the solenoid pin write moved somewhere this suite cannot see");
+    const size_t begin = src.find("g_rail.fireBegin()");
+    const size_t sample = src.find("g_rail.fireSample(");
+    const size_t end = src.find("g_rail.fireEnd()");
+    TEST_ASSERT_TRUE_MESSAGE(begin != std::string::npos && end != std::string::npos,
+                             "the window stopped being bracketed");
+    TEST_ASSERT_TRUE_MESSAGE(begin > write && end > write,
+                             "the window must be bracketed on the FUSED level, after the write");
+    TEST_ASSERT_TRUE_MESSAGE(sample < begin || sample > end,
+                             "the window's sample must come from a cycle AFTER the drive "
+                             "write, not the same one: the first read of a window is one "
+                             "control period after the gate went high");
+
+    TEST_ASSERT_FALSE_MESSAGE(activeCall(src, "g_rail.addSample("),
+        "SensorTask is sampling the rail again: a 1 Hz burst cannot see a drive "
+        "window (witnessed: six fires in 26 s moved nothing)");
+
+    f = std::fopen("include/config/defaults.h", "rb");
+    TEST_ASSERT_MESSAGE(f != nullptr, "cannot read include/config/defaults.h");
+    std::string dh;
+    if (f) {
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) dh.append(buf, n);
+        std::fclose(f);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(dh.find("#define VRAIL_SENSE                         1")
+                                 != std::string::npos,
+                             "the shipping build stopped judging the coil rail: that is "
+                             "a decision, and it should be written down before it happens");
 }
 
 // The floor is two terms since 2026-11-30, and this is the leg that keeps both of
@@ -431,11 +571,16 @@ int main() {
     RUN_TEST(test_ema_converges_monotonically);
     RUN_TEST(test_uninitialised_is_not_low);
     RUN_TEST(test_chemistry_derived_fixtures_still_mean_the_same_thing);
-    RUN_TEST(test_rail_low_needs_consecutive_low_sweeps);
-    RUN_TEST(test_rail_high_needs_no_run_counter);
-    RUN_TEST(test_rail_never_sensed_is_untrustworthy_but_not_low);
+    RUN_TEST(test_fire_witness_judges_the_peak_against_the_line);
+    RUN_TEST(test_window_with_no_sample_is_blind_not_a_pass);
+    RUN_TEST(test_fire_miss_retires_only_after_a_clean_run);
+    RUN_TEST(test_rail_high_with_nothing_commanded_is_a_fault);
+    RUN_TEST(test_overvolt_window_is_a_divider_fault);
+    RUN_TEST(test_idle_zero_is_not_a_fault);
+    RUN_TEST(test_never_read_refuses_pre_dive_without_alarming_the_diver);
     RUN_TEST(test_rail_band_follows_the_rated_voltage);
     RUN_TEST(test_the_adc_range_is_chosen_not_inherited);
+    RUN_TEST(test_the_fire_witness_is_bracketed_at_the_drive_write);
     RUN_TEST(test_the_floor_carries_the_metered_sense_optimism);
     return UNITY_END();
 }

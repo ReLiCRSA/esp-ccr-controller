@@ -8,6 +8,8 @@
 // These scenarios are the regression net for the interaction bugs unit tests
 // cannot see — above all "the fault that defeats the detector built for it".
 // ============================================================================
+#include <cstdio>
+
 #include <unity.h>
 
 #include "sim/rig.h"
@@ -318,10 +320,13 @@ void test_stuck_open_valve() {
 // ---------------------------------------------------------------------------
 // S8 — the coil rail (docs/REVIEW.md 1 P9). The scenario this item was written
 // for: a charged pack, a diving machine, and a boost stage that has died. The
-// rig feeds the scripted rail through the REAL sensors/rail.h at the board's
-// 1 Hz sweep — the sim witnesses the designed detection chain, not a rerun of
-// it. What is NOT modelled is sag during a pulse: that figure is a C3-c
-// measurement this bench still owes, and the rig does not invent it.
+// rig feeds the scripted rail through the REAL sensors/rail.h fire witness — the
+// same window bracketing and pull-in line the board runs — so the sim witnesses
+// the detection chain, not a rerun of it. What is NOT modelled is sag during a
+// pulse: that figure is a C3-c measurement this bench still owes, and the rig
+// does not invent it. What IS modelled, because the bench measured it: the node
+// is at its scripted volts only while the valve is driven, and 0 V + the ADC's
+// floor whenever it is not (the boost is fed through the injection relay).
 // ---------------------------------------------------------------------------
 void test_dead_boost_alarms_mid_dive_while_the_pack_is_fine() {
     RigOpts o = simOpts();
@@ -331,24 +336,40 @@ void test_dead_boost_alarms_mid_dive_while_the_pack_is_fine() {
     TEST_ASSERT_TRUE_MESSAGE(rig.predivePassed(),
                              "a healthy judged rig must pass pre-dive — otherwise "
                              "the FAIL below proves nothing");
+    TEST_ASSERT_TRUE_MESSAGE(rig.railFires() > 0,
+                             "the pre-dive's own pulses should have been witnessed");
+    // AUTO, the way a dive really starts after a passed pre-dive: the scenario is
+    // about a machine that is INJECTING when its boost dies, and without this the
+    // loop never drives the valve and the witness has nothing to judge.
+    TEST_ASSERT_TRUE_MESSAGE(rig.requestAuto(true),
+                             "AUTO refused after a passed pre-dive: the dive below "
+                             "is not the live dive this scenario is about");
     startAtSurface(rig);
     descend(rig, 10.0f);
     rig.run(20);
     TEST_ASSERT_FALSE_MESSAGE(rig.alarmOn(alarms::BIT_BATTERY),
                               "battery marker up before the boost was even killed");
     TEST_ASSERT_TRUE(rig.railSwept());
-    TEST_ASSERT_TRUE_MESSAGE(rig.pulseCount() > 0, "no baseline pulses to compare against");
+    TEST_ASSERT_TRUE_MESSAGE(rig.pulseCount() > 3,
+                             "no demand pulses to compare against (3 = pre-dive only)");
 
     // Kill the boost. The pack stays at its charged 3.9 V: this is exactly the
-    // fault the old firmware could not see, and the point of the leg is that
-    // the pack numbers stay quiet while the marker comes up.
+    // fault the old firmware could not see, and the point of the leg is that the
+    // pack numbers stay quiet while the marker comes up. The verdict lands when a
+    // commanded window closes without reaching the line — so the scenario drives
+    // one deliberately (`TEST CELLS`, the same command the bench uses) instead of
+    // waiting on demand that may not come for a minute.
     rig.setRail(0.0f);
-    rig.run(1);   // one more sweep: not enough. LOW is counted in sweeps
-                  // (VRAIL_LOW_SAMPLES) precisely so one pulse-shaped dip is
-                  // not an alarm, and the sim has to honour that too.
-    TEST_ASSERT_FALSE_MESSAGE(rig.alarmOn(alarms::BIT_BATTERY),
-                              "the marker fired with less than the sweep debounce");
-    rig.run(10);
+    rig.requestCellTest();
+    rig.run(15);
+    char dbg[160];
+    std::snprintf(dbg, sizeof dbg,
+                  "no miss witnessed: pulses=%u fires=%u misses=%u state=%d auto=%d",
+                  (unsigned)rig.pulseCount(), (unsigned)rig.railFires(),
+                  (unsigned)rig.railFireMisses(), rig.railState(), (int)rig.autoMode());
+    TEST_ASSERT_TRUE_MESSAGE(rig.railFireMisses() > 0, dbg);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(Rail::kFireMiss, rig.railState(),
+                                  "the published rail code is not the one the fault earns");
     TEST_ASSERT_TRUE_MESSAGE(rig.alarmOn(alarms::BIT_BATTERY),
                              "a dead boost with a healthy pack cleared the battery "
                              "marker — the exact §1 P9 failure");
@@ -363,10 +384,9 @@ void test_dead_boost_alarms_mid_dive_while_the_pack_is_fine() {
 }
 
 // The same fault caught BEFORE the dive: pre-dive BATTERY must refuse, name
-// which rail, and the refusal must come from the settle deadline expiring —
-// the message matters: with the sim's sd.vrail feed broken it would read
-// "never sensed" instead, and the test would still see a FAIL. Asserting the
-// words is what makes this leg mutation-sensitive.
+// which rail and which kind of wrong. The words matter: with the sim's window
+// feed broken the refusal would read "never sensed" instead, and the step would
+// still FAIL — asserting the sentence is what makes this leg mutation-sensitive.
 void test_predive_refuses_a_dead_boost() {
     RigOpts o = simOpts();
     o.predive.vrailSensed = 1;
@@ -375,29 +395,29 @@ void test_predive_refuses_a_dead_boost() {
     rig.setRail(0.0f);                   // has a nominal reading to lose
     prediveHealthy(rig);
     TEST_ASSERT_TRUE_MESSAGE(rig.prediveFailed(),
-                             "pre-dive passed with a 0 V coil rail");
+                             "pre-dive passed with a coil rail that never came up");
     TEST_ASSERT_EQUAL_UINT8(predive::FAIL, rig.prediveStatus(predive::S_BATTERY));
-    TEST_ASSERT_EQUAL_STRING_MESSAGE("coil rail never settled back inside its band",
-                                     rig.prediveSeq().railWhy(),
-                                     "the BATTERY FAIL did not name the rail and the reason");
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(
+        "coil rail stayed below its pull-in line while the valve was driven",
+        rig.prediveSeq().railWhy(),
+        "the BATTERY FAIL did not name the rail and the reason");
     TEST_ASSERT_FALSE_MESSAGE(rig.requestAuto(true),
                               "AUTO unlocked on a dive the pre-dive refused");
 }
 
-// The pair that makes the two tests above mean something: TODAY's build —
-// rail not judged (VRAIL_SENSE=0, mirrored by predive.vrailSensed defaulting
-// to it) — must behave exactly as it did before the rail existed. Same dead
-// boost, same scenario: pre-dive passes, no marker. The sim that mirrors the
-// flashed board is also the only way to rehearse C3-c leg 5 before the
-// divider goes on.
+// The pair that makes the two tests above mean something: a build that does NOT
+// judge the rail (predive.vrailSensed = 0 — what every board before 2026-12-03
+// ran, and what VRAIL_SENSE=0 still builds) must behave exactly as it did before
+// the rail existed. Same dead boost, same scenario: pre-dive passes, no marker.
 void test_unjudged_sim_sees_nothing_of_a_dead_boost() {
-    RigOpts o = simOpts();               // vrailSensed stays VRAIL_SENSE = 0
+    RigOpts o = simOpts();
+    o.predive.vrailSensed = 0;           // the un-judged build, stated not defaulted
     Rig rig(o);
     rig.setRail(0.0f);
     prediveHealthy(rig);
     TEST_ASSERT_TRUE_MESSAGE(rig.predivePassed(),
                              "the un-judged build must still pass on the pack alone, "
-                             "exactly as today's board does — that is the bug, stated");
+                             "exactly as an un-fitted board does — that is the bug, stated");
     startAtSurface(rig);
     descend(rig, 10.0f);
     rig.run(20);

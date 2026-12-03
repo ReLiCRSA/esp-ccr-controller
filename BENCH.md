@@ -2818,7 +2818,11 @@ now keeps.
       every HB line must end `vrail=0.00 railstate=3`. Those sentences are the point
       of this leg: the gap is now a stated fact on the bench instead of an absence,
       and `tools/hw_accept.py`'s batch-E legs redden a missing `vrail=` or a
-      `railstate=3` line that carries a voltage. Graded with the board as-is, this
+      `railstate=3` line that carries a voltage. (Wire shape superseded 2026-12-03
+      by the fire-witness re-spec: HB now carries `railstate=` with no `vrail=`,
+      plus the `rfires=/rmiss=/rmax=` tail — see the fire-witness half below; the
+      2026-11-28 run stands as the dated record of the then-shape.) Graded with the
+      board as-is, this
       half can be closed without touching the hardware. **Seen on the bench
       2026-11-28**, on the flashed `env:esp32` at HEAD: the boot sentence appears
       verbatim (`logs/accept_20261128_185837_console.log`,
@@ -2846,15 +2850,16 @@ now keeps.
       inrush inside the 300 ms window; the inrush also lands on the pack, which is what
       the P1 pulse-leg meter has the best chance of seeing.
 - [ ] Rail, second half — fit and meter the sense path (the metal part of §1 P9).
-      **Status 2026-12-03: a divider IS fitted — 100k/10k, but on the boost INPUT
-      node (relay out), not the boost output** (see the drive-window half below;
-      owner-reported, witnessed by its readings). This breaks the half as written:
-      the pin can never see the ~1.09 V the 12 V band assumes. Either re-route the
-      top leg to boost OUT (then meter: 12.00 V in at the coil should read ~1.09 V
-      at the pin; trim `VRAIL_CAL` — still `1.00f`, never trimmed — so HB's `vrail=`
-      matches the meter within 0.05 V standing), or re-specify the verdict for the
-      input side. Either way the resistors themselves still need metering (the
-      11.0 ratio is nominal, not metered — the pack divider taught that lesson).
+      **Status 2026-12-03: divider fitted, top leg moved to boost OUT, and the
+      whole path verified by the raw 5 Hz pin trace** (drive-window half below):
+      pin 142 mV idle (ADC floor at 0 V), 860–898 mV during fires = boost OUT
+      9.5–9.9 V, agreeing with the operator DMM at the node. What this half still
+      owes: the resistors metered directly (the 11.0 ratio is corroborated by the
+      trace agreeing with the DMM, not yet meter-confirmed per-leg), and a
+      `VRAIL_CAL`/offset decision — the 142 mV ADC floor is a constant the ratio
+      cannot cancel, the same lesson the pack divider writes in `defaults.h`.
+      The flip itself waits on the sampling/drive-window decision (drive-window
+      half): the current 1-per-second median pipeline never sees a pulse.
 - [ ] Rail, third half — the numbers the boost answer needs, none of which exist
       yet: the 2V025-08 coil's **DC resistance** (meter across the coil; the AirTAC
       catalogue's 7.0 VA is the AC110 option and says nothing about this DC12 coil),
@@ -2876,58 +2881,92 @@ now keeps.
       listen/feel for the click, and record the answer here either way before any
       document claims the valve works.
 - [ ] Rail, fifth half — with `VRAIL_SENSE=1` fitted and metered, witness the fault
-      path on metal like the battery halves demand: pulling the boost input should
-      print `[RAIL]`/`rail:` LOW after the sweep debounce (`below 10.20 V for 3
-      sweeps in a row`), take HB to `railstate=1` and raise `BIT_BATTERY` with the
-      pack still reading good — this is the exact scenario §1 P9 says the old
-      firmware was blind to, and seeing the marker come up while `vbat` stays
-      healthy is the witness. Lifting the sense wire off the divider should print
-      the implausible sentence (`check the divider at GPIO39`), and a pre-dive run
-      taken during a held-down rail should fail the BATTERY step with the console
-      saying `coil rail never settled back inside its band`, not `battery` alone.
-      **The chain is sim-witnessed already** (2026-11-28, `test_sim` S8): the rig
-      feeds a scripted rail through the real `sensors/rail.h` at the board's 1 Hz
-      sweep, and the three scenarios — dead boost alarming mid-dive while the pack
-      stays fine, pre-dive BATTERY refusing and naming the reason, and the
-      un-judged build seeing none of it — all pass, each mutation-checked. What
-      this leg still demands is the **metal** witness (and it rehearses the exact
-      sentences to look for). Pulse-sag is NOT simulated: that figure is a
-      third-half measurement this bench still owes, and the rig does not invent
-      it.
+      path on metal like the battery halves demand. **Re-pointed 2026-12-03 by the
+      fire-witness decision (PLAN.md "Rail verdict"):** the fault to witness is no
+      longer "rail LOW for 3 sweeps" — it is **a fire witness miss on metal**: with
+      the boost fed but its input pulled (or the boost clipped), run `TEST CELLS`
+      and expect HB to move to `railstate=1` with `rmiss>0` while `vbat` stays
+      healthy, and the console to print `rail: FIRE WITHOUT RAIL. The gate was high
+      and the node never reached 800 mV...`; a held-dead rail across a `TEST PRE-DIVE`
+      must fail the BATTERY step saying `coil rail stayed below its pull-in line
+      while the valve was driven`. Lifting the sense wire should still land on the
+      divider/over-volt half. **The chain is sim-witnessed** (`test_sim` S8, updated
+      for the window model 2026-12-03): dead boost witnessed as a miss mid-dive
+      while the pack stays fine, pre-dive BATTERY refusing and naming the reason,
+      and the un-judged build seeing none of it — each mutation-checked. What this
+      leg still demands is the **metal** witness: the healthy-side half is now metal
+      (fire-witness half below); the FAULT side needs a way to starve the boost
+      during a commanded window on the bench.
       Publishing the rail on `T,`/dive-file stays deferred until here is green:
       publishing an unmetered number on the wire is how `vbat` became §1 P1.
 
 - [ ] Rail, **drive-window half — pulsed on metal 2026-12-03** (full record:
-      `logs/p9_rail_leg_20261203.md`, raw stream `logs/p9_tcells_run3_20261203.log`).
-      The 100k/10k divider **is fitted**, but on the **boost INPUT node** (relay out),
-      not the boost output as the second half planned — owner-reported and witnessed
-      (idle 0 V with relay open; 278–283 mV at the pin node during a pulse = ~3.1 V at
-      the node, not ~12 V). Consequence written down before any patch: with the divider
-      where it is, `VRAIL_SENSE=1` against the 10.20–13.80 V band would read `vrail≈3`
-      and call the rail untrusted **always** — the band is for the coil's 12 V, the
-      fitted pin sees the ~3.7 V input side. Either the divider moves to boost OUT or
-      the verdict is re-specified as an input-side fire-check; that is a PLAN.md
-      decision, not a patch. Pulses were driven on metal with `TEST CELLS` (the scripted
-      3-pulse test; handset `TEST CELLS`, no gas needed to fire the valve) with seeds
-      `INJ_PULSE_MS=900` + `INJ_MAX_DUTY=25`, both readback-witnessed and reverted to
-      300/11 the same day, readback-witnessed. Witnessed: **three fires heard** (valve
-      clicks at ambient ΔP — the relay closes and the valve knocks, the fourth half's
-      first half); the pack reading dips ~0.3 V per pulse and recovers; then ~5 s after
-      the third 900 ms pulse the **supply node gives up**: `E,3058,1,4` (BIT_BATTERY)
-      and a monotonic decay 3.14→2.55→1.85→1.34→**pinned 1.18 V** for the rest of a
-      45 s window, identical in both surviving runs (2/2 reproductions), while the board
-      keeps streaming — it was riding USB back-power, not the pack. A first attempt the
-      same afternoon (17:03) ended in a **controller reset** at the same moment, with
-      the pack reading jumping to an impossible 5.29 V first (ground bounce under
-      ~2 A). None of this happens with the shipping 300 ms pulse — the 24 h P10 soak
-      ran thousands of those without a battery flag — so the finding is scoped to the
-      **900 ms/2 A pulse**: at the coil's 23.0 Ω that pulse pulls ~1.7–2.1 A pack-side
-      and the pack leg (leads + holder + relay) drops ~0.9 V of it, implying ≥0.4 Ω —
-      this is §1 P1's pulse load metering, witnessed by accident, provisional on
-      metering the leads directly. What the leg still owes: what the pack terminals
-      themselves read under one pulse (are the cells sagging or is it all in the
-      wiring?), and panic-vs-brownout for the 17:03 reset (the coredump partition can
-      answer; read not yet run).
+      `logs/p9_rail_leg_20261203.md`, raw streams `logs/p9_tcells_run3_20261203.log`,
+      `logs/p9_tcells_run4_20261203.log`, `logs/p9_vrail_pair_20261203.log`,
+      `logs/p9_railraw_fire_20261203.log`).
+      The divider was first found on the **boost INPUT** (relay out) — witnessed by
+      its readings (0 V idle; 278/283 mV at fires = ~3.1 V at the node) — and the
+      owner then **moved the top leg to boost OUT**; the move was verified by a raw
+      5 Hz pin trace (same-day seed, clean reflash after): idle 142 mV steady (the
+      11 dB ADC floor = the `vrail=1.56` phantom, and proof the pin is not floating),
+      and at `TEST CELLS` 3x900 ms: **three high windows at t0/+2.1/+11.1 s reading
+      860-898 mV at the pin — boost OUT 9.5-9.9 V during a pulse**, matching the
+      operator DMM (~983 mV at the node) and the injector's min-gap/duty-wall
+      schedule pulse-for-pulse. Wiring ruled out: tap, ratio, pin all proven.
+      **The rail sits BELOW the 10.20 V band floor even on a fresh 4.06 V pack**
+      under a 900 ms pulse; the 300 ms figure (the shipping one) is still owed.
+      Witnessed too: three fires heard at ambient dP (fourth-half click = YES);
+      a 900 ms pulse collapses the pack-side node in 2 of 3 runs (decay to a
+      pinned 1.18 V + BIT_BATTERY; >=0.4 ohm pack leg) while run 4 survived; and
+      the 17:03 controller reset wrote **no coredump** (partition byte-identical
+      to Nov-30, `cmp` clean) — brownout-shaped death, not a panic.
+      And the sense pipeline's structural limit is now metal-witnessed: the
+      shipping sampler (1 rail read per 1 s battery burst, median-of-8, EMA) never
+      moved `vrail=`/`railstate` across six drive windows — a fitted rail verdict
+      must sample during/just-after `driveHigh` and judge max-in-window (PLAN
+      decision before any `VRAIL_SENSE=1` flip; the idle `rail:` LOW scream with
+      the relay-fed rail was seen on metal exactly as predicted).
+      Pulses were driven with `TEST CELLS` under seeds `INJ_PULSE_MS=900` +
+      `INJ_MAX_DUTY=25`, all readback-witnessed and reverted the same day; note
+      `settings_apply.cpp:96-103` raises effective duty to fit the pulse test
+      (3x900 ms ran at effective 27%, console said `CLAMPED` out loud).
+
+- [x] Rail, **fire-witness half — implemented, host-gated and metal-witnessed
+      2026-12-03** (owner decision, PLAN.md "Rail verdict": the verdict is per
+      commanded drive window against `VRAIL_FIRE_MIN_MV=800` at the pin, not a
+      standing band; `VRAIL_SENSE=1` is a real build change now, the divider is
+      fitted and the path metal-proven). Sampling moved to ControlTask at the
+      fused solenoid write — window bracketed after `driveHigh`, sampled on
+      later cycles; the 1 Hz SensorTask read survives only as the console
+      diagnostic and the stuck-relay check. `vrail=` was taken OUT of HB the
+      same day (owner): it judged nothing and the idle 142 mV floor × 11 reads
+      as a phantom 1.56 "V"; `SensorData::vrail`/`predive::Inputs::vrail`
+      deleted with it, and `test_heapwatch` pins the absence so re-adding it is
+      a decision with a place to be argued.
+      **Witnessed on metal at shipping config (no seeds: 300 ms / duty 11):**
+      `TEST CELLS` → `rfires=3 == pulses=3` (no blind windows), `rmiss=0`,
+      peaks **1001/927 mV** (20:23 run, stream `logs/p9_firewitness_tcells_20261203.log`)
+      and **899/892 mV** (21:01 run on the no-`vrail=` image,
+      `logs/p9_firewitness_novrail_20261203.log` + raw `.hb` sidecar); boot and
+      idle sit at `railstate=0 al=0x0000` — the old band verdict screamed LOW
+      exactly here, the fire witness does not. The 300 ms peaks meter ABOVE the
+      900 ms figure (860–898): shorter pulses sag less, same fresh 4.06 V pack.
+      **Graders, all exit-graded:** `pio test -e native -e native_o2` 1014/1014;
+      `hw_accept.py --selftest` exit 0 with new fire-tail/coherence fixtures
+      reddened both directions (tail edited out, `railstate=3` beside
+      `rfires>0`, `railstate=1` beside `rmiss=0`, `rfires>0` beside `rmax=0`,
+      out-of-range 9; `railstate=4` and witnessed-good lines pass);
+      `soak_logger.py --selftest` 26 fixtures 0 failures across BOTH wire
+      shapes (batch-E pair, no-`vrail=` line with fire tail);
+      `soak_replay.py` on the old 24 h capture exit 0 including
+      `rail_unseen_lines=17270` — counter keys renamed (`rail_low/high_lines` →
+      `rail_fire/overvolt_lines`) with the rename documented so old captures
+      still replay. Live bytes: 8/8 metal HB lines matched `soak_logger.HB_RE`
+      and all five `hw_accept.grade_watch` rail checks passed on them.
+      Still owed: the FAULT side on metal (fifth half — starve the boost during
+      a commanded window), the low-pack run that tests the 800 mV line's 60 mV
+      margin for nuisance trips, and the per-leg resistor meter (the 11.0 ratio
+      is corroborated, not meter-confirmed).
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

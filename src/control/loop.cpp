@@ -208,7 +208,7 @@ State Loop::cycle(const SensorData& in, uint32_t nowMs) {
         pi.depthValid = in.pressureValid;
         pi.vbat = in.vbat;
         pi.vbatMid = in.vbatMid;
-        pi.vrail = in.vrail;
+        pi.railState = in.railState;
         pi.nowMs = nowMs;
         predive_.update(pi, nowMs);
     }

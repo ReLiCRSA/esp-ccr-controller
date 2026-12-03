@@ -80,20 +80,17 @@ struct Config {
     // power this machine runs on trustworthy" asks it about both rails. What the
     // diver loses is a step number in the surface record; what the console gains
     // is railWhy(), which says which rail and why.
-    float vrailMin = VRAIL_MIN_V;
-    float vrailMax = VRAIL_IMPLAUSIBLE_V;
-    // Whether this build reads the pin at all. 0 is today's truth (no divider
-    // fitted): the question is then not asked, and defaults.h plus the boot
-    // announce are what keep that from being mistaken for a PASS.
+    //
+    // RE-SPECIFIED 2026-12-03. This used to be a level question ("is vrail inside
+    // the coil's rated band, allowing a settle after the solenoid step pulsed the
+    // valve"), and the bench then measured that the boost is fed THROUGH the
+    // injection relay: an idle rail node is 0 V by design, so there is no standing
+    // level to settle into and the question could never be answered. What this
+    // step CAN ask is what the solenoid step's own three pulses just answered —
+    // did the node reach the pull-in line while the valve was driven, and has any
+    // rail fault been witnessed since boot. That is Inputs::railState, computed
+    // where the sampling happens (sensors/rail.h), and 0 is the only pass.
     uint8_t vrailSensed = VRAIL_SENSE;
-    // Patience the pack does not need. The SOLENOID step pulses the valve and
-    // runs BEFORE this step, and SensorTask's sweep can also land on a pulse at
-    // random, so one out-of-band sweep is not evidence about the power supply —
-    // and it is not evidence about it being fine either, which is why this is a
-    // wait with a deadline rather than a retry that never ends. Same shape as
-    // depthGraceMs, including that 0 is the old single-cycle verdict and a test
-    // pins it.
-    uint32_t vrailSettleMs = VRAIL_SETTLE_MS;
 };
 
 struct Inputs {
@@ -119,13 +116,12 @@ struct Inputs {
     // input exists to check. With VBAT_CELLS == 1 the value is ignored.
     float vbatMid = 0.0f;
 
-    // The coil rail (the ~12 V the valve runs on), divider-scaled to rail volts.
-    // 0 means "not sensed", and when vrailSensed is set that is a refusal: the
-    // defect this input exists to close is precisely the one where the machine
-    // has no number for the coil's supply and decides anyway. Default 0 rather
-    // than a plausible 12.0 on purpose — an input a caller forgot to fill must
-    // fail closed, not read as healthy.
-    float vrail = 0.0f;
+    // The rail's verdict code, computed where the pin is sampled (sensors/rail.h):
+    // 0 sensed and no fault witnessed, 1 a commanded drive window whose node never
+    // reached the pull-in line, 2 above the coil's rating (divider open), 3 never
+    // sensed, 4 at drive level with nothing commanded. Default 3 on purpose — an
+    // input a caller forgot to fill must fail closed, not read as healthy.
+    uint8_t railState = 3;
 };
 
 class Sequencer {
@@ -166,26 +162,20 @@ public:
         return "";
     }
 
-    /// The BATTERY step is waiting for the coil rail to come back inside its
-    /// band: RUNNING, and within cfg_.vrailSettleMs of the first out-of-band
-    /// sweep. This exists for the same reason depthBusSilent() does — on the
-    /// `PRE,` line a wait looks exactly like an ordinary pending step, and no
-    /// wire field may change to tell them apart.
-    bool railWaiting() const { return railWaiting_ && st_[S_BATTERY] == RUNNING; }
-
-    /// Why the BATTERY step is waiting on the rail, or why it failed there; ""
-    /// when the rail is not involved. It deliberately says nothing about the pack
-    /// side of the step: that fault has never been ambiguous (HB's vbat and
-    /// batlow name it), and a step that can fail two ways should not describe one
-    /// of them in words that could be read as the other.
+    /// Why the BATTERY step failed on the rail side; "" when the rail is not
+    /// involved. It deliberately says nothing about the pack side of the step:
+    /// that fault has never been ambiguous (HB's vbat and batlow name it), and a
+    /// step that can fail two ways should not describe one of them in words that
+    /// could be read as the other.
     const char* railWhy() const {
-        if (st_[S_BATTERY] == FAIL) {
-            if (railUnwired_) return "coil rail never sensed: the sense input reads 0";
-            if (railSettleExpired_) return "coil rail never settled back inside its band";
-            return "";
+        if (st_[S_BATTERY] != FAIL) return "";
+        switch (railFault_) {
+            case 3: return "coil rail never sensed: the sense input has produced no reading";
+            case 1: return "coil rail stayed below its pull-in line while the valve was driven";
+            case 2: return "coil rail read above this coil's rating: check the divider";
+            case 4: return "coil rail was at drive level with nothing commanded: relay or drive path";
+            default: return "";
         }
-        if (railWaiting_) return "coil rail outside its band, waiting for it to settle";
-        return "";
     }
 
 private:
@@ -204,14 +194,13 @@ private:
     // eventually failed it.
     uint32_t depthSilentSinceMs_ = 0;
     bool depthSilent_ = false, depthGraceExpired_ = false;
-    // The BATTERY step's rail wait (see cfg_.vrailSettleMs): when the first
-    // out-of-band sweep was seen, whether the step is in that wait, whether the
-    // wait is what failed it, and whether the rail was never sensed at all. The
-    // last one is kept separate because "there is no reading" and "the reading is
-    // wrong" are different things for a diver to fix, and the console has to say
-    // which one it is reporting.
-    uint32_t railWaitStart_ = 0;
-    bool railWaiting_ = false, railSettleExpired_ = false, railUnwired_ = false;
+    // The BATTERY step's rail fault: the verdict code it refused on (see
+    // predive::Inputs::railState), 0 when the rail did not decide this step.
+    // Kept as a code, not a bool, because "there is no reading", "the node never
+    // came up when the valve was driven" and "the node is high with nothing
+    // commanded" are three different repairs, and the console has to say which
+    // one it is reporting.
+    uint8_t railFault_ = 0;
 };
 
 } // namespace predive

@@ -366,19 +366,30 @@ void test_the_console_beat_appends_the_heap_fields() {
     TEST_ASSERT_MESSAGE(main.find("\" cfggen=%u/%u\"") != std::string::npos,
                         "the HB format string moved: this test locates the beat by its "
                         "appended tail — update it deliberately, not by deleting it");
-    const size_t rail = main.find("vrail=%s railstate=%d");
+    // `vrail=%s` was REMOVED from HB on 2026-12-03 by owner decision, together
+    // with the band verdict it served: the idle reading is the ADC floor through
+    // an 11:1 divider and reads as a fault to anyone who has not metered it. The
+    // assertion here is that it does not creep back as a lone diagnostic while
+    // the verdict fields stay: if the pair returns, that is a protocol decision
+    // and this test is where it has to be argued.
+    TEST_ASSERT_MESSAGE(main.find("vrail=%s") == std::string::npos,
+                        "vrail= is back in HB without this test being re-argued: "
+                        "the field was taken out deliberately (fire-witness "
+                        "re-spec, 2026-12-03)");
+    const size_t rail = main.find("railstate=%d");
     TEST_ASSERT_TRUE(rail != std::string::npos);
     const std::string tail = main.substr(rail, 400);
     for (const char* f : {"heap=%lu", "heapmin=%lu", "heapbig=%lu", "expref=%lu",
-                          "expab=%lu"})
+                          "expab=%lu", "rfires=%u rmiss=%u rmax=%u"})
         TEST_ASSERT_MESSAGE(tail.find(f) != std::string::npos,
                             (std::string("HB no longer carries ") + f +
-                             ": the memory trace a soak reads is gone").c_str());
+                             ": the trace a soak reads is gone").c_str());
     // Appended, not interleaved: the four must come after railstate= and before
-    // the newline that ends the line.
+    // the newline that ends the line, and the fire witness after the heap tail.
     TEST_ASSERT_TRUE(tail.find("heap=%lu") < tail.find("heapmin=%lu"));
     TEST_ASSERT_TRUE(tail.find("heapbig=%lu") < tail.find("expref=%lu"));
     TEST_ASSERT_TRUE(tail.find("expref=%lu") < tail.find("expab=%lu"));
+    TEST_ASSERT_TRUE(tail.find("expab=%lu") < tail.find("rfires=%u"));
     // The beat must take a sample, and the device read must be the block a
     // big malloc would have come from — MALLOC_CAP_DEFAULT is what std::malloc
     // uses, which is what §1 P13's legs measured against the export block.

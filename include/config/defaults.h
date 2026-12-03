@@ -163,38 +163,97 @@
 //            0-1.0 MPa, activating time <= 0.05 s, permitted coil voltage
 //            variation +/-15%.
 //
-// UNMEASURED, and each one is a BENCH.md C3-c leg rather than a constant to tune:
-// the coil's DC resistance (the page publishes 7.0 VA for the AC110 coil option,
-// which says nothing about the DC12 coil on this bench), the boost module's input
-// range and switch-current limit, its no-load output, and how far the rail sags
-// during a 300 ms pulse. Dive-length margin, boost input current at the pulse and
-// expected sag stay uncomputable until those are written down; that is P9's first
-// step and it has not been done by adding this block.
+// MEASURED on the bench 2026-12-03 (BENCH.md C3-c, logs/p9_rail_leg_20261203.md):
+// the coil meters 23.0 ohm both polarities (0.52 A at 12 V, ~1.7-2.1 A pack-side
+// through the boost), the relay fails closed (0 V at the coil and at the sense
+// node with the gate open), and the divider's tap, ratio and pin are proven by a
+// raw 5 Hz pin trace during three 900 ms fires. STILL UNMEASURED: the boost
+// module's input range and switch-current limit, its no-load output, and the sag
+// of the shipping 300 ms pulse (only the 900 ms case has been metered). Dive-length
+// margin and boost input current are computable now; expected 300 ms sag is not.
 //
 // Same discipline as VBAT_CELLS: ONE rated number, everything else derived.
 #define VRAIL_NOMINAL_V                     12.0f   // the coil's rated voltage
 
-// The trusted band. The family's published +/-15% permitted voltage variation is
-// the only bound this coil has, so it is the bound the verdict uses — and that is
-// all it is: a bound taken from the coil's supply tolerance, NOT a measured
-// pull-in voltage for this valve (that measurement is C3-c, and when it exists it
-// replaces this fraction). Below the band the boost is not giving the coil what it
-// is rated for; above it, the coil is outside its rating or the divider has fallen
-// open — an open bottom leg drifts the pin to its rail and reads tens of volts
-// through an 11:1 divider, which is the exact failure `vbat=34.71` was on the pack
-// side (1 P1).
+// The diagnostic band, and the implausible ceiling. NOTE what this is NOT any
+// more: it is not the verdict. See VRAIL_FIRE_MIN_MV — the boost is fed THROUGH
+// the injection relay, so with the relay open the boost output node is 0 V by
+// design (measured twice, 2026-12-03), and a standing "is the rail inside its
+// band" check therefore has nothing to pass between pulses. What survives here is
+// the HIGH side, which is a sense-path fault either way: an open bottom leg parks
+// the pin on its rail and reads tens of volts through an 11:1 divider — the exact
+// failure `vbat=34.71` was on the pack side (1 P1).
 #define VRAIL_TOLERANCE_PCT                 15.0f
 #define VRAIL_MIN_V                         (VRAIL_NOMINAL_V * (100.0f - VRAIL_TOLERANCE_PCT) * 0.01f)
 #define VRAIL_IMPLAUSIBLE_V                 (VRAIL_NOMINAL_V * (100.0f + VRAIL_TOLERANCE_PCT) * 0.01f)
 
-// Is the rail sensed at all? 0 = no divider fitted on this board yet. This is the
-// same switch shape as VBAT_CELLS guarding the midpoint tap: a check that reads a
-// pin with nothing on it is a check that judges an artifact, and the answer must
-// not be "PASS". With 0 the rail is not judged anywhere in the machine, the boot
-// line says so out loud, HB reports `vrail=0.00` as "not sensed", and a host test
-// pins both of those sentences so nobody later reads the absence of a complaint as
-// evidence the rail was checked. Flip to 1 when the divider goes on GPIO39.
-#define VRAIL_SENSE                         0
+// THE VERDICT: a fire witness, not a standing level. Owner's decision 2026-12-03,
+// after the divider was moved to the boost OUT node and traced on metal. Each
+// commanded drive window, did the node come up to this line? That is the question
+// P9 was written about: `pulses=` counts what the firmware commanded the valve,
+// not what the valve was given, and this is the field that tells them apart.
+//
+// The line is a PULL-IN margin, not a presence detector: below 8.0 V at a DC12
+// coil the valve may simply not open, so a window that never reaches it is a fault
+// whether or not something knocked. It is stated in PIN MILLIVOLTS, not rail
+// volts, deliberately: the ADC's own zero floor is a pin-domain constant (142 mV,
+// dead steady at a true 0 V node, measured the same day) and the divider's two
+// legs are still unmetered, so the judgement happens in the domain that was
+// actually measured. VRAIL_DIVIDER_RATIO only scales the console `rail:`
+// diagnostic — the divider-scaled volts left HB with the band verdict
+// (2026-12-03, see §1 P9), and nothing that judges reads the ratio now.
+//
+// MARGIN, and the run this constant still owes. The 5 Hz trace (metal, fresh 4.06
+// V pack, 900 ms pulses) put the node at 860-898 mV inside every fire: this line
+// sits 60 mV under the worst fire metered so far, which is the widest, most
+// pack-hungry case this bench has run. A weak or cold pack may sit under 800 mV
+// and still click fine. If that run shows nuisance trips, THIS number moves — the
+// alarm shape does not.
+//
+// What 800 mV is AT THE COIL, honestly: between 7.2 V and 8.0 V depending on
+// whether VRAIL_ADC_FLOOR_MV is an additive offset at the pin or an artifact of
+// the divider's loading — (800-142)*11 vs 800*11. Both readings keep this a
+// pull-in-line check either way, and the metered pair plus one known node voltage
+// (BENCH.md C3-c) settles which. Until then no document here claims the line is
+// exactly 8.00 V at the coil.
+#define VRAIL_FIRE_MIN_MV                   800
+
+// The ADC's own floor at a TRUE 0 V node, measured at the pin (2026-12-03: 142
+// mV steady across 26 idle reads and most of a 324-sample trace, on an 11 dB
+// attenuated input). A constant at the pin, which a divider ratio cannot cancel
+// — the same lesson the pack block writes about. It is written down because the
+// sim has to model it for the idle node to read what the bench sees, and because
+// any future VRAIL_CAL trim has to account for it.
+#define VRAIL_ADC_FLOOR_MV                  142
+
+// The same line used the other way round: the node above the pull-in line while
+// NOTHING is commanded means the relay is closed or the drive path has failed
+// closed-side-up. Debounced by 1 Hz samples rather than judged on one — the coil
+// and the boost's output capacitance hold the node up for a short while after the
+// gate goes low (measured: back to the floor inside 200 ms), and a stuck relay is
+// a steady condition that no amount of patience hides.
+#define VRAIL_STUCK_SAMPLES                 2
+
+// How many clean windows retire a witnessed fire-miss. One sag-shaped window on a
+// cold or half-drained pack is not a permanent fault, and a battery marker that
+// can never be retired without a power cycle is how a diver learns to ignore the
+// bit. Five is "a whole pulse test went well", not one lucky fire.
+#define VRAIL_FIRE_CLEAR_FIRES              5
+
+// Is the rail sensed at all? 0 = the pin is not read anywhere in the machine.
+// This is the same switch shape as VBAT_CELLS guarding the midpoint tap: a check
+// that reads a pin with nothing on it judges an artifact, and the answer must not
+// be "PASS". With 0 the rail is not judged anywhere, the boot line says so out
+// loud, HB reports `vrail=0.00 railstate=3`, and host tests pin those sentences so
+// nobody reads the absence of a complaint as evidence the rail was checked.
+//
+// 1 from 2026-12-03: the divider IS fitted (100k/10k, top leg on the boost OUTPUT)
+// and the whole path is proven on metal — idle floor 142 mV steady, 860-898 mV
+// inside three commanded fires, matching the operator's meter at the node. The
+// reason the flip is safe now and was not before is the verdict above: the shipped
+// band verdict would have raised BIT_BATTERY on every idle second of a correctly
+// wired board, because an idle boost OUT is 0 V by design here.
+#define VRAIL_SENSE                         1
 
 // 100k/10k: the same pair, and the same ratio, as the pack sense — so the two
 // numbers arrive with the same scale error and the same ~9.1k Thevenin, and one
@@ -202,26 +261,26 @@
 // ~3.1 V usable top of the default 11 dB attenuation: a 12 V rail occupies the
 // middle of the range instead of its edge, which is where a sense node that has
 // fallen open can still be told apart from a rail that has really over-volted.
-#define VRAIL_DIVIDER_RATIO                 11.0f   // (100k+10k)/10k
+#define VRAIL_DIVIDER_RATIO                 11.0f   // (100k/10k + 1) — nominal, legs not metered yet
 #define VRAIL_CAL                           1.00f   // trim with the pack divider, on the meter
 
-// The rail moves when the valve moves; the pack does not. SensorTask sweeps the
-// ADC once a second in an 8-sample burst, and a 300 ms pulse under a <=5% duty
-// limit will be caught by roughly one burst in seven, so a LOW rail has to be seen
-// repeatedly before it is an alarm — one sag-shaped sample becomes a mid-dive
-// nuisance alarm, and a nuisance alarm on the battery marker is how a diver
-// learns to ignore the one bit that means "do not trust this power". The HIGH
-// (implausible) side has no debounce: an open divider is steady, and a steady
-// fault needs no patience.
-#define VRAIL_LOW_SAMPLES                   3
+// A window peak above the coil's rating is not a strong rail: it is the divider's
+// bottom leg open, or a supply outside the coil's rating. Derived from the same
+// rated number as the band, so it moves with it.
+#define VRAIL_OVERVOLT_MAX_MV               ((int)(VRAIL_IMPLAUSIBLE_V * 1000.0f / VRAIL_DIVIDER_RATIO + 0.5f))
 
-// The pre-dive settle. The SOLENOID step pulses the valve and runs BEFORE the
-// battery step, so the rail can be genuinely recovery-limited at the moment the
-// battery step looks at it. The step therefore gets this much patience, in the
-// same shape the DEPTH step already uses: wait, say why while waiting, FAIL at the
-// end rather than hang. The number is one second of the 1 Hz sweep plus margin,
-// not a measured recovery time.
-#define VRAIL_SETTLE_MS                     3000
+// WHERE the rail is sampled, and why the old place could not work. SensorTask's
+// 1 Hz eight-sample burst structurally cannot see a drive window: a 300 ms pulse
+// lands in about one sweep in seven, and six commanded 900 ms fires in 26 s moved
+// neither HB's `vrail=` nor its verdict on metal (logs/p9_vrail_pair_20261203.log).
+// So the CONTROL task owns this pin now, at the solenoid pin write: the window is
+// bracketed by the fused drive level, sampled on every later cycle while it is
+// high (a 300 ms pulse = 2-3 reads, a 900 ms pulse = 9), and only the cycles with
+// nothing commanded feed the old 1 Hz burst — which is now a diagnostic reading of
+// a node that is legitimately at 0 V, plus the stuck-relay check. The sample is
+// taken at the TOP of a cycle, never in the same cycle as the drive write, so the
+// first read of a window is at least one control period (100 ms) after the gate
+// went high and is not measuring the relay's own pull time.
 
 // --- Cell calibration (raw -> ppO2) ------------------------------------------
 // Factory-fallback slope so an uncalibrated rig still shows plausible numbers;

@@ -127,11 +127,11 @@ Battery     g_battery;
 // pre-dive step skips the comparison instead of judging an unwired pin.
 static float       g_vbatMidV = 0.0f;
 // The ~12 V the valve actually runs on. Whether this pin is read at all is a
-// build decision (VRAIL_SENSE in defaults.h) and today the answer is no: the
-// divider is not fitted. What must not happen is the silent version of that —
-// the boot line, HB's `vrail=0.00` and the pre-dive step all say the rail is not
-// judged, because "no number" is exactly how a dead boost stage used to look
-// healthy (docs/REVIEW.md 1 P9).
+// build decision (VRAIL_SENSE in defaults.h); the divider is fitted and the
+// verdict is a FIRE WITNESS as of 2026-12-03. What must not happen is the
+// silent version of the flag — the boot line, HB's `railstate=3` and the
+// pre-dive step all say the rail is not judged, because "no number" is exactly
+// how a dead boost stage used to look healthy (docs/REVIEW.md 1 P9).
 static Rail        g_rail;
 static volatile bool g_sensorStale = false;
 static HudState    g_systemState = HudState::STANDBY;
@@ -460,13 +460,14 @@ static void sensorTask(void*) {
             g_vbatMidV = analogReadMilliVolts(PIN_VBAT_MID_SENSE) * 1e-3f
                          * VBAT_DIVIDER_RATIO * VBAT_CAL;
 #endif
-#if VRAIL_SENSE
-            // Same sweep, same instant, same ratio: the pack and the rail are two
-            // halves of one power chain, and comparing a pack from t with a rail
-            // from t+1s is how a sag gets blamed on the cell or a flat cell
-            // blamed on the boost.
-            g_rail.addSample(analogReadMilliVolts(PIN_VRAIL_SENSE));
-#endif
+            // The coil rail is NOT sampled here. It used to be — one read in the
+            // 1 Hz battery burst — and that is the shape that could not see a
+            // drive window: six commanded 900 ms fires in 26 s moved neither HB's
+            // `vrail=` nor its verdict (BENCH.md C3-c, logs/p9_vrail_pair_20261203
+            // .log). The CONTROL task owns this pin now, at the solenoid write,
+            // because that is the only place that knows when the valve is being
+            // driven. The idle sentence below stayed here for two years because
+            // that is where the sampling used to be.
         }
 
         g_sensorStale = g_ads.anyStale(now);
@@ -506,38 +507,8 @@ static void sensorTask(void*) {
             }
         }
 
-        // The coil rail gets the same treatment and its own words: a rail that has
-        // never been sensed and a rail that left its band are different faults for
-        // different hands, and neither is useful described as a battery complaint.
-        // Edges only, and numfmt only — same reason as the block above.
-        //   0 sensed and in band, 1 low, 2 implausible, 3 not sensed at all
-        static int lastRailState = -1;
-        const int railState = !VRAIL_SENSE ? 3
-                              : g_rail.implausible() ? 2
-                              : g_rail.low() ? 1
-                              : (g_rail.sensed() ? 0 : 3);
-        if (railState != lastRailState) {
-            lastRailState = railState;
-            static char loTxt[12], hiTxt[12], rvTxt[12];
-            numfmt::fixed(loTxt, sizeof loTxt, VRAIL_MIN_V, 2);
-            numfmt::fixed(hiTxt, sizeof hiTxt, VRAIL_IMPLAUSIBLE_V, 2);
-            numfmt::fixed(rvTxt, sizeof rvTxt, g_rail.volts(), 2);
-            if (railState == 3) {
-                Serial.println("rail: coil rail NOT SENSED - no divider on this board "
-                               "(VRAIL_SENSE=0), so no check in this firmware has ever "
-                               "looked at the 12 V the valve actually runs on");
-            } else if (railState == 2) {
-                Serial.printf("rail: %s V is outside this coil's band (%s-%s V). Check "
-                              "the divider at GPIO39, not the boost.\n",
-                              rvTxt, loTxt, hiTxt);
-            } else if (railState == 1) {
-                Serial.printf("rail: below %s V for %d sweeps in a row (reading %s V). "
-                              "The boost is not giving the valve what it is rated for.\n",
-                              loTxt, VRAIL_LOW_SAMPLES, rvTxt);
-            } else {
-                Serial.printf("rail: back inside its band (reading %s V)\n", rvTxt);
-            }
-        }
+        // The coil rail's words live with the code that samples it — the control
+        // task, at the solenoid write. See the note above where the sampling was.
         g_hbSensor.seq++;
         esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(SENSOR_TASK_PERIOD_MS));
@@ -598,7 +569,7 @@ static void hudTask(void*) {
         if (now - lastStatus >= 5000) {
             lastStatus = now;
             const auto& st = g_ads.stats();
-            char vb[16], vt[16], sp[16], rl[16];
+            char vb[16], vt[16], sp[16];
             uint8_t stackSlot = 0;
             const uint32_t stackFree = stackwatch::worstFree(&stackSlot);
             // uart2 gets its own field rather than being folded into the
@@ -642,15 +613,33 @@ static void hudTask(void*) {
             //             is not reading, which is the same failure the supervisor
             //             reboots for — now visible on the beat before it happens.
             //
-            // Batch E (docs/REVIEW.md 1 P9): `vrail=<volts> railstate=<n>` appended
-            // after cfggen= under the same append-only rule. The rail the valve
-            // actually runs on, and its verdict: 0 sensed and in band, 1 low for
-            // VRAIL_LOW_SAMPLES sweeps in a row, 2 implausible (a sense node on its
-            // rail), 3 NOT SENSED — either this build does not read the pin
-            // (VRAIL_SENSE=0, today's bench) or the input has never produced a
-            // reading. `vrail=0.00 railstate=3` on the bench today is the review
-            // item written as a number: the pack reads fine and nothing here has
-            // ever looked at the boost.
+            // Batch E (docs/REVIEW.md 1 P9): `railstate=<n>` after cfggen=. The
+            // pair published with batch E was `vrail=<volts> railstate=<n>`;
+            // RE-SPECIFIED 2026-12-03 from a standing band check to a FIRE
+            // WITNESS (the boost is fed through the injection relay, so an idle
+            // node at 0 V is correct, and a 1 Hz sweep cannot see a 300 ms drive
+            // window; see sensors/rail.h), and the owner took `vrail=` out the
+            // same day: it judged nothing, and on correct wiring its idle value
+            // is the ADC floor through an 11:1 divider (~1.56 "V") — a number
+            // that reads as a fault to anyone who has not metered the floor.
+            // The diagnostic reading lives in the console `rail:` sentence, in
+            // integer pin millivolts. Captures taken before this change carry
+            // `vrail=` and the graders must still parse them. Verdict codes:
+            //   0 sense path alive, no fault witnessed
+            //   1 FIRE WITHOUT RAIL — a commanded window whose node never reached
+            //     VRAIL_FIRE_MIN_MV (dead boost, relay contact, broken lead)
+            //   2 above the coil's rating — divider fault, not a strong supply
+            //   3 NOT SENSED — this build does not read the pin (VRAIL_SENSE=0),
+            //     or the input has never produced a reading
+            //   4 rail at drive level with NOTHING commanded — output stage not
+            //     failing closed
+            // Appended after the heap tail (§1 P12/P15) on 2026-12-03: the fire
+            // witness counters — `rfires=` windows judged since boot, `rmiss=`
+            // of them that never reached the pull-in line, `rmax=` the peak of
+            // the last judged window in pin millivolts. This is what makes
+            // `pulses=` a witnessed claim instead of a count of commands:
+            // pulses=3 next to rfires=3 rmiss=0 is the console saying the valve
+            // was actually fed when it was commanded.
             //
             // docs/REVIEW.md §1 P12, appended after railstate= on 2026-11-29:
             //   heap=     total free bytes at this beat.
@@ -695,8 +684,9 @@ static void hudTask(void*) {
                           " vote=%s sp=%s al=0x%04x mode=%d pulses=%lu sol=%d ctrl=%d"
                           " stk=%u u2stk=%u worst=%u logskip=%u surfskip=%u contskip=%u"
                           " cfggen=%u/%u"
-                          " vrail=%s railstate=%d"
-                          " heap=%lu heapmin=%lu heapbig=%lu expref=%lu expab=%lu\n",
+                          " railstate=%d"
+                          " heap=%lu heapmin=%lu heapbig=%lu expref=%lu expab=%lu"
+                          " rfires=%u rmiss=%u rmax=%u\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -718,12 +708,12 @@ static void hudTask(void*) {
                           (unsigned)comms::continuitySkipped(),
                           (unsigned)ctrl::configGeneration(),
                           (unsigned)g_chainCfgGen,
-                          numfmt::fixed(rl, sizeof(rl), g_rail.volts(), 2),
-                          !VRAIL_SENSE ? 3 : (g_rail.implausible() ? 2
-                                              : (g_rail.low() ? 1 : (g_rail.sensed() ? 0 : 3))),
+                          VRAIL_SENSE ? g_rail.state() : Rail::kNotSensed,
                           (unsigned long)mem.freeHeap, (unsigned long)mem.minFreeHeap,
                           (unsigned long)mem.largestBlock, (unsigned long)mem.exportRefusals,
-                          (unsigned long)mem.exportAborts);
+                          (unsigned long)mem.exportAborts,
+                          (unsigned)g_rail.fires(), (unsigned)g_rail.fireMisses(),
+                          (unsigned)g_rail.lastFireMaxMv());
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {
@@ -1099,19 +1089,42 @@ static void controlTask(void*) {
         // pre-dive step ignores, and the one place the two pack numbers travel
         // together is worth more than an #if at the use site.
         sd.vbatMid = g_vbatMidV;
-        // The coil rail and its verdict, both published by SensorTask's sweep.
-        // `railUntrusted` is computed there (sensors/rail.h counts SWEEPS, which is
-        // the rate the rail is actually observed at) and merely carried here:
-        // ControlTask sees this struct every 100 ms, and a debounce that counted
-        // cycles would call one 300 ms pulse three consecutive faults.
-        sd.vrail = g_rail.volts();
+        // ---- the coil rail (docs/REVIEW.md 1 P9) --------------------------
+        // Sampled HERE, not in SensorTask's 1 Hz burst, because the verdict is a
+        // fire witness and only this task knows when the valve is being driven.
+        // A window left open from the previous cycle's write is sampled FIRST:
+        // the pin has then been high for a whole control period, so the first read
+        // of a window is never measuring the relay's own pull time. With no window
+        // open, the pin still gets its 1 Hz look: that is the diagnostic `vrail=`
+        // (an idle node at 0 V is CORRECT here — the boost is fed through the
+        // injection relay) and the stuck-relay check.
+#if VRAIL_SENSE
+        if (g_rail.fireWindowOpen()) {
+            g_rail.fireSample(analogReadMilliVolts(PIN_VRAIL_SENSE));
+        } else {
+            static uint32_t s_railSweepMs = 0;
+            if (now - s_railSweepMs >= 1000) {
+                s_railSweepMs = now;
+                g_rail.noteUndriven(analogReadMilliVolts(PIN_VRAIL_SENSE));
+            }
+        }
+#endif
+
+        // The coil rail and its verdict, both computed above on this thread.
+        // `railUntrusted` is the ALARM's question (has this rail been witnessed
+        // wrong); `railState` is the code the pre-dive step, HB and the console
+        // use. They differ on purpose: an input this build has not read yet is not
+        // evidence to alarm a diver about, and it is certainly not evidence the
+        // coil has voltage. See sensors/rail.h. The diagnostic volts stay inside
+        // g_rail: the console `rail:` sentence prints them, nothing else consumes
+        // them, and a field that judges nothing is how `vrail=0.00` became P9.
         // VRAIL_SENSE gates the ALARM, not just the sampling: on a build with no
-        // divider the input was never read, and `untrustworthy()` answers "never
-        // read" with true — correct for a fitted-but-dead input, and a phantom
-        // BIT_BATTERY on every dive for an input this board never had. The
-        // not-sensed build says so at boot and in HB instead of raising an alarm
-        // the diver cannot clear.
-        sd.railUntrusted = VRAIL_SENSE && g_rail.untrustworthy();
+        // divider the input was never read, and answering "never read" with an
+        // alarm is a phantom BIT_BATTERY on every dive for an input this board
+        // never had. The not-sensed build says so at boot and in HB instead.
+        sd.railUntrusted = VRAIL_SENSE && g_rail.faulted();
+        sd.railState = VRAIL_SENSE ? static_cast<uint8_t>(g_rail.state())
+                                   : static_cast<uint8_t>(Rail::kNotSensed);
 
         const ctrl::State st = g_loop->cycle(sd, now);
 
@@ -1120,6 +1133,55 @@ static void controlTask(void*) {
         // or buggy cycle cannot re-assert HIGH through the back door.
         const bool driveHigh = g_solFuse.drive(now, st.solenoid);
         digitalWrite(PIN_SOLENOID, driveHigh ? HIGH : LOW);
+
+        // The fire witness brackets the level the pin ACTUALLY got — the fused
+        // level, not what some logic path wanted — so a stuck-valve fuse trip
+        // stops the witness rather than making it cry: that fault has its own
+        // marker (BIT_STUCK_OPEN). Judged when the window closes, one cycle after
+        // the last sample of it, and announced on the state edge it produces.
+#if VRAIL_SENSE
+        if (driveHigh) {
+            if (!g_rail.fireWindowOpen()) g_rail.fireBegin();
+        } else if (g_rail.fireWindowOpen()) {
+            g_rail.fireEnd();
+        }
+
+        static int lastRailState = -1;
+        const int railState = g_rail.state();
+        if (railState != lastRailState) {
+            lastRailState = railState;
+            // Integers only: this is a fixed-stack task and the fire verdict is
+            // stated in pin millivolts anyway (tools/float_audit.py gates the rule).
+            if (railState == Rail::kNotSensed) {
+                Serial.println("rail: sensed build, but GPIO39 has produced no reading yet: "
+                               "nothing here can vouch for the 12 V the valve runs on");
+            } else if (railState == Rail::kFireMiss) {
+                Serial.printf("rail: FIRE WITHOUT RAIL. The gate was high and the node never "
+                              "reached %u mV (worst window peaked at %u mV; %u of %u windows "
+                              "failed). Check the boost, the relay contact and the lead to the "
+                              "coil - and note this says the node was not fed, not that no "
+                              "current flowed.\n",
+                              (unsigned)VRAIL_FIRE_MIN_MV,
+                              (unsigned)g_rail.lastFireMaxMv(),
+                              (unsigned)g_rail.fireMisses(), (unsigned)g_rail.fires());
+            } else if (railState == Rail::kOverVolt) {
+                Serial.printf("rail: a drive window peaked above %u mV, which is past this "
+                              "coil's rating: check the divider at GPIO39, not the boost.\n",
+                              (unsigned)VRAIL_OVERVOLT_MAX_MV);
+            } else if (railState == Rail::kStuckHigh) {
+                Serial.printf("rail: the node has sat above %u mV with NOTHING commanded for "
+                              "%d samples: the output stage is not failing closed.\n",
+                              (unsigned)VRAIL_FIRE_MIN_MV, VRAIL_STUCK_SAMPLES);
+            } else {
+                Serial.printf("rail: sense path alive. %u commanded drive window(s) "
+                              "witnessed, none failed (last peaked %u mV; the pull-in line "
+                              "is %u mV).\n",
+                              (unsigned)g_rail.fires(),
+                              (unsigned)g_rail.lastFireMaxMv(),
+                              (unsigned)VRAIL_FIRE_MIN_MV);
+            }
+        }
+#endif
 
         // CAL AIR: sample the raw cells at air, commit the air point.
         // Refused before warmup: an un-polarised cell's "average" is fiction.
@@ -1516,19 +1578,12 @@ static void controlTask(void*) {
             Serial.println("pre-dive depth: bus answering again");
         prevDepthSilent = depthSilent;
 
-        // The rail side of the same step, said the same way (docs/REVIEW.md 1 P9):
-        // on `PRE,` a battery step waiting for the coil rail to settle is
-        // indistinguishable from one that has already decided, and the wire may
-        // not change to tell them apart. Rising edge, and the clearing edge, so
-        // the wait is visible while it is happening, not only after it fails.
-        static bool prevRailWaiting = false;
-        const bool railWaiting = pseq.railWaiting();
-        if (railWaiting && !prevRailWaiting)
-            Serial.printf("pre-dive battery: %s (deadline %u s)\n", pseq.railWhy(),
-                          (unsigned)(g_controlRules.predive.vrailSettleMs / 1000u));
-        else if (!railWaiting && prevRailWaiting && !pseq.failed())
-            Serial.println("pre-dive battery: coil rail back inside its band");
-        prevRailWaiting = railWaiting;
+        // The rail side of the same step (docs/REVIEW.md 1 P9) used to need its
+        // own edge here, because it could sit in a settle WAIT that the `PRE,`
+        // line could not distinguish from an ordinary pending step. There is no
+        // wait any more: the rail verdict is a fire witness judged on the
+        // SOLENOID step's own pulses, decided in one cycle, and the FAIL path
+        // below prints railWhy() with the reason.
 
         if (preFail && !prevPreFail) {
             uint16_t step = static_cast<uint16_t>(g_loop->prediveSeq().current());
@@ -1799,7 +1854,7 @@ static void supervisorTask(void*) {
         // raw sensor signals.
         if (g_controlRunning) continue;
         if (g_sensorStale) hudSetError(ErrLevel::ALARM);
-        else if (g_battery.low() || g_rail.low()) hudSetError(ErrLevel::WARNING);
+        else if (g_battery.low() || (VRAIL_SENSE && g_rail.faulted())) hudSetError(ErrLevel::WARNING);
         else if (g_ads.stats().recoveries > ADS_RECOVERY_WARN_PER_MIN) hudSetError(ErrLevel::WARNING);
         else hudSetError(ErrLevel::NONE);
     }
@@ -2137,8 +2192,10 @@ void setup() {
     // as evidence it was checked (docs/REVIEW.md 1 P9). One line either way: the
     // judged build says what it judges, the un-judged build says that out loud.
 #if VRAIL_SENSE
-    Serial.println("rail: coil rail IS sensed at GPIO39: the pre-dive BATTERY step "
-                   "and BIT_BATTERY judge it against the coil's rated band");
+    Serial.println("rail: coil rail IS sensed at GPIO39, as a FIRE WITNESS: every commanded "
+                   "drive window must bring the node up to the pull-in line (VRAIL_FIRE_MIN_MV "
+                   "at the pin). An idle node reads 0 V here BY DESIGN - the boost is fed "
+                   "through the injection relay - so no verdict is taken between pulses.");
 #else
     Serial.println("rail: coil rail NOT SENSED (VRAIL_SENSE=0, no divider fitted): "
                    "no check here has looked at the 12 V the valve runs on");

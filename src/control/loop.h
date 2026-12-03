@@ -83,20 +83,18 @@ struct SensorData {
     /// Series packs only: midpoint volts, divider-scaled like `vbat`. 0 = not
     /// sensed, which with VBAT_CELLS >= 2 is a refusal, not a free pass.
     float vbatMid = 0.0f;
-    /// The coil rail (the ~12 V the valve actually runs on), in rail volts.
-    /// 0 = not sensed, and with VRAIL_SENSE set that is a refusal rather than a
-    /// free pass: the whole reason this field exists is that the machine used to
-    /// decide "the power is fine" from a number that only ever described the cell
-    /// (docs/REVIEW.md 1 P9).
-    float vrail = 0.0f;
-    /// The rail's own verdict, computed once where the sampling rate is known
-    /// (sensors/rail.h, on SensorTask's 1 Hz sweeps — not here, where this struct
+    /// The rail's ALARM rule: has this rail actually been witnessed wrong?
+    /// Computed where the pin is sampled (sensors/rail.h), not here — this struct
     /// arrives every control cycle and counting cycles would be counting the wrong
-    /// thing). Two judgements of one input exist on purpose and they answer
-    /// different questions: the pre-dive step asks "is the rail in band, allowing
-    /// it time to settle after the solenoid step pulsed the valve", the alarm asks
-    /// "has this been wrong for several sweeps in a row".
+    /// thing. Kept separate from railState below because the two answer different
+    /// questions: the alarm asks "should the diver be told not to trust this
+    /// power", and a build that has simply not read the pin yet is not an answer
+    /// to that.
     bool railUntrusted = false;
+    /// The rail's verdict CODE (see sensors/rail.h and predive::Inputs::railState):
+    /// 0 no fault witnessed, 1 fire without rail, 2 above the coil's rating, 3 not
+    /// sensed, 4 rail high with nothing commanded. Default 3 — fail closed.
+    uint8_t railState = 3;
 };
 
 /// Chain outputs: the valve command plus everything telemetry reads.

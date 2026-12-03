@@ -3094,6 +3094,29 @@ Three owner rulings landed together; each carries its own witness.
       must lift ppO₂ by ≥0.03 bar per cell, which an open loop cannot hold. Until then
       `TEST CELLS` (masks per cell) and the FIRE witness are the bench-visible probes.
 
+- [x] **Live settings diff, and two keys reset to default** (owner: "reset it to
+      defaults"). Read through the handset transport as `GET SCHEMA` (the compiled
+      defaults) diffed against `GET *` (what the board runs), 36 keys both sides.
+      Reset with write-then-read-back on the wire:
+      `SET SP2=0.7` → `OK SAFETY`, `GET SP2` → `SP2=0.700`;
+      `SET VBAT_MIN=3.65` → `OK SAFETY`, `GET VBAT_MIN` → `VBAT_MIN=3.650`.
+      Witness that it persisted: after a console RTS reset the boot banner prints
+      `SP=0.40/0.70/1.00/1.30` (it read `0.40/0.55/1.00/1.30` before), and the diff
+      drops those two keys. (`VBAT_MIN`'s compiled default is
+      `VBAT_CELLS * (3.40 + 0.25) = 3.65`, so the live 3.400 had been loosened below
+      the shipped floor.)
+      **Four keys are still off default and were NOT reset — they are the owner's
+      bench tuning, and one of them carries bench evidence:**
+      `CELLPROOF_DEPTH=3.000` (default 10), `CELLPROOF_TMO=20` (default 60),
+      `CELL_DRIFT_BAR=0.100` (default 0.05 — and tonight's CELL_DRIFT markers fired
+      even at the loosened 0.10), and
+      **`INJ_MAX_DUTY=11` (default 10)** — the flag here matters: the rail fire
+      witness numbers on this bench (300 ms pulses, `rmax` 924–1001 mV) were metered at
+      duty 11, so a clean run at the shipped duty 10 is owed before the 800 mV line's
+      margin is quoted as shipping-config. A first pass of the diff also cried
+      "differs" about `CELLPROOF_EN=ON` because the schema carries a BOOL default as
+      `1`; ON **is** 1, and the comparison was fixed rather than the report padded.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

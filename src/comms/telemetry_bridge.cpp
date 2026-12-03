@@ -139,6 +139,12 @@ void publishCalAir(CalAir& out, const cal::AirCalOutput& a, uint32_t nowMs,
             case cal::AirCalWhy::DIVING:    code = CALAIR_DIVING; break;
             case cal::AirCalWhy::NOCELLS:   code = CALAIR_NOCELLS; break;
             case cal::AirCalWhy::UNSETTLED: code = CALAIR_UNSETTLED; break;
+            case cal::AirCalWhy::BADCELLS:  code = CALAIR_BADCELLS; break;
+            // A why code with no case here lands on UNSETTLED, which is a real
+            // verdict but NOT this one — the honest failure mode of a mapping that
+            // grows on one side only. test_calair_codes grades that every non-NONE
+            // AirCalWhy has its own code, so this line cannot quietly become the
+            // place a new reason loses its name.
             default:                        code = CALAIR_UNSETTLED; break;
         }
     } else if (a.running) code = CALAIR_RUNNING;

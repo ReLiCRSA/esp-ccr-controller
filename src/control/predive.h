@@ -27,7 +27,12 @@ enum Step : uint8_t { S_WARMUP = 0, S_AIR, S_SOLENOID, S_DEPTH, S_BATTERY, S_COU
 enum Status : uint8_t { PENDING, RUNNING, PASS, FAIL };
 
 struct Config {
-    uint32_t warmupMs = 120000;      // cell polarisation
+    // Cell polarisation. Defaulted from defaults.h rather than restating a
+    // number here: the board's value comes from main.cpp wiring the same define,
+    // and a second copy in this struct is how a host rig ends up testing a
+    // warm-up the firmware no longer has (the budget moved 120 s -> 30 s on
+    // 2026-12-03 with one edit, precisely because there is one number).
+    uint32_t warmupMs = PREDIVE_WARMUP_MS;
     float airTargetBar = 0.21f;
     float airTolPct = 8.0f;          // all cells within X% of target
     uint8_t airStableSamples = 10;   // held consecutively

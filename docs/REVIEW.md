@@ -1944,6 +1944,79 @@ question.**
 
 ---
 
+### P18 — a calibration write re-scales every cell at once, and the collapse gate reads a scale step as a falling loop — **open, deferred by the owner 2026-12-03 until the rig is on gas; the size of the step is metered, the trip is not**
+
+**What was seen.** On 2026-12-03 evening the handset sat showing `FLAGS0x08`. Read back
+off the controller it was `al=0x200` — alarm bit 9, **HYPOXIA** — the only bit in the
+word that an event latch holds (`alarms.h`'s `kLatchAck` is true for HYPOXIA alone), and
+it was latched while the loop was demonstrably not falling: `vote=0.199` (above the 0.18
+low bar, so bit 0 was clear), cells dead steady at 1593–1605 counts, `fresh=111`,
+`i2cerr=0`, `stale=0`. A CRITICAL whose evidence had walked away, held by the latch until
+ACK or a reboot. The 24 h soak before it (17 270 HB lines, the 2026-12-02 replay) never
+showed bit 9 once, so this is one occurrence, not a pattern.
+
+**The candidate mechanism, and how big the step actually is.** The air point is
+per-power-up RAM: boot installs the factory slope and nags `[CELLS UNCALIBRATED: run
+CAL AIR]` (`main.cpp`), and committing a point assigns `rawAir`/`airBar` per cell, so
+from that instruction on, `apply()` maps the same raw counts to different bar values.
+`voting.cpp` computes `slope[i] = (ppo2[i] - st_[i].last) / dtS` on the control loop's
+own dt (0.1 s) and calls a cell collapsing below `dropoutRateBarS` = 0.15 bar/s — i.e.
+**0.015 bar inside one cycle is, to this gate, a vertical collapse**. A calibration step
+moves all three cells simultaneously, which is exactly the shape that turns a dropout
+verdict into the `collapsingAll` → `hypoxiaSuspect` path.
+
+Measured on the bench, not inferred (`logs/calair_step_measure_20261203.log`, board
+reset then `CAL AIR` at t+45 s): the cells sat at raws ~1590–1622 against a factory air
+point of 1490, so before the apply they read **0.224 / 0.225 / 0.224**; the point
+committed at t+56.9 s (`cal air: OK raw cell0=1591 cell1=1594 cell2=1608`) and the next
+wire sample, one second later, read **0.210 / 0.214 / 0.207**. Simultaneous steps of
+**−0.014, −0.011, −0.017 bar**, largest per-cell step of the run −0.021 bar. Held to the
+100 ms control period that is **0.11–0.21 bar/s against a 0.15 line**: tonight's air
+point landed straddling the threshold, cell for cell.
+
+**What did not happen, and that matters.** No HYPOXIA: that run's summary line is
+`HYPOXIA (bit 9) witnessed: False`, and `al` never gained `0x200`. The alarm word that
+*was* live around the apply was `al=0x0004` CELL_DRIFT, raised at t+55.5 s — **before**
+the apply, while cell 2 wandered 1622 → 1589 → 1624 counts — and it cleared at t+57.0 s.
+So tonight's calibration step did not fake a collapse, and tonight's drift marker was a
+real cell excursion, not the step.
+
+**What is still not proven** (say it, don't round it away): the wire's `T,` stream
+samples at ~2 Hz while the control loop runs at 10 Hz, so the per-**cycle** delta is not
+observable from outside — a −0.014 bar step seen across 0.5 s of wire could be one 100 ms
+cycle at −0.14 bar/s or two cycles at −0.07. Whether a larger offset trips the gate is
+therefore still an inference: an earlier session tonight implied an air point near 1688
+counts (≈198 above the factory point, a ≈0.028 bar step = −0.28 bar/s), which would sit
+well past the line, but those numbers are pre-reset and cannot be re-metered. The host
+test that answers the question deterministically — shipping `Config`, all three cells
+stepped by the measured 0.021 bar in one cycle, read what the engine returns — is listed
+as a BENCH.md leg and has not been written yet.
+
+**Two related transients, metered the same night** (`logs/boot_hypoxia_watch_20261203.log`,
+a 110 s untouched boot): `FLAGS0x08` appears at t+1.8 s and self-clears at t+3.3 s — that
+is the sensor-class aggregate (bit 3) while no cell sample is fresh yet, not hypoxia; and
+a CELL_DRIFT marker at t+69 s self-clears at t+107 s. Both behave the way the owner's
+2026-12-03 ruling requires — a low-or-high ppO2 or a drifting cell is a transient state,
+not a sensor failure, and does not latch. HYPOXIA is the one bit that does hold.
+
+**Deferred by the owner, deliberately, 2026-12-03** — "remember this point so we can
+answer this after the unit is ready for full tests and observe this behaviour again":
+
+1. Should a scale change (`CAL AIR` apply, `CAL O2` solver) **re-anchor**
+   `voting::Engine::st_[i].last` so the write cannot be seen as a rate? The edit is
+   small, but it reaches into the memory the dropout and glitch gates also run on — that
+   is a PLAN.md decision, not a patch.
+2. What should the **HYPOXIA event latch** do? It is the only bit that survives its own
+   evidence going away, which is what made tonight's marker outlive a healthy loop. Either
+   it stays (a collapse verdict is a moment in time and the diver should have to
+   acknowledge it) or it self-clears like the level alarms.
+
+**Bench legs owed** (in BENCH.md): the cold-start settling curve behind the 30 s warm-up
+budget; a `CAL AIR` run mid-power-up watching `al` for `0x200` and the handset for
+`FLAGS0x09`; and a deliberately larger air-point offset (a same-day bench seed of
+`CELL_AIR_RAW_NOMINAL`, reverted and re-flashed clean) to find out whether the step can
+be made to trip the collapse gate at all.
+
 ## 2. The finding index
 
 One row per finding. The review's own labels are **M-2, M-3, m-1, m-2, m-4 and N1**; the
@@ -1990,6 +2063,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | a flooded board's biggest contiguous block sits under the export block while 160 KB is free, and whether it comes back is not predictable — **and no client had to be served for it to happen** | 162 228 B free with 36 852 B in the biggest piece and both web exports refused; in another boot that number crossed the 65 536 line five times inside one 40 s flood — sighted only because §1 P12 put it on the wire | **closed, 2026-11-29** | the six-row four-boot table, plus nine labelled five-phase legs (`logs/p13_fragment_20261129_a…_i`): the load takes the block under the ruler on every leg where the load graded and the refusals match; **and a 2026-12-02 idle soak did it unasked — block 1 716 B for 443 beats, released in the same second `WIFI_IDLE_MIN` took the radio stack down (≈40 KB), so 110 580 was a radio-up sample, not a resting value** the clients' 503s; the post-load window comes back on some legs and not on others; a low block that survives the whole post-load window came back when the access point was taken down, witnessed on both transports, while `ap-up` changed nothing on any leg. Closed on two legs: the evidence is console-wire (immune to the §1 P16 PC fault, flood-reached gates passed board-side), and §1 P15 removed the allocation that made the dip actionable; attribution and the squeeze battery stay described, not queued | §1 P13 |
 | under a storm shape the board's AP appeared to stop answering this PC (368/392 `EHOSTUNREACH` on legs b/c) while its `WIFI,` line kept claiming an associated station | the PC's own Wi-Fi (Intel 9260 `iwlwifi`) crashed 209× on 2026-11-29 — `Queue … stuck for 10000 ms` + `Microcode SW error` restarts: association and ICMP survive, TCP blacks out ~10 s at a time | **closed as this PC's hardware fault, 2026-11-29 — not the bench tooling, not the controller** | §1 P16 names it with kernel evidence; P13 legs' client tallies re-labelled as floors (firmware counters unaffected); repair or replace the card, then one rerun if any client-side heavy-shape number is ever needed again | §1 P14, §1 P16 |
 | an unsolicited `IllegalInstruction` panic at idle, 63 min into a soak — and no way on the bench to get its address | first unexpected panic in any log here (`logs/soak_20261130_204214.log` 21:45:27); every witness at the last beat healthy (`worst=3 ms`, `stk=1996`, `heapmin=169824`, `i2cerr=0`, `vbat=4.08`); the fail-closed chain passed cleanly (TASK_WDT → SAFE, solenoid high-Z, web AP offline, back via `ACK`). The console copy of the dump was cut on the wire (28 NUL bytes, panic header before `rst:0x7`) and the pre-fix decoder would have garbled what survived | **open; the coredump read executed 2026-12-02 and the crash left no dump — which is now a second defect** — byte-level round-trip + verbatim `soak_<stamp>_capture.bin` sidecar + `panic_lines` in the exit gate (selftest 17→25, 5 mutations reddened); `tools/soak_replay.py` grades counters against real captures; **the flashed build already writes an ELF coredump to flash** (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`/`_ELF`/`_CHECK_BOOT`, 36 `esp_core_dump*` symbols, `coredump,data,coredump,0x3f0000,64K` in the flashed table). The partition read (exit 0) holds an intact ELF core — but `ESP_CORE_DUMP_INFO` says `8ac1bbe42a35f2ee` while the flashed app's own descriptor at `0x10020` says `07c296f1b8a2f13a`: **the dump belongs to an older build, and the 21:45 crash's write never started** (TG0WDT_SYS_RESET cuts the panic path before the flash writer). Named non-reproduction is now unblocked; the UART-dump probe is the open lever | §1 P17 |
+| a calibration write re-scales all three cells at once and the 0.15 bar/s collapse gate can read that step as a falling loop (HYPOXIA — the word's only event-latched bit) | a latched `al=0x200` on a loop metering 0.199 bar with cells steady at 1593–1605 counts, `i2cerr=0`, `fresh=111`; the step is now metered: a `CAL AIR` apply moved the three cells −0.014 / −0.011 / −0.017 bar inside one second (largest per-cell step −0.021 bar = **0.11–0.21 bar/s against a 0.15 line**), `logs/calair_step_measure_20261203.log`. **No trip witnessed**: that run's `al` never gained `0x200`, and the `0x0004` live around it was a real cell excursion (1622→1589→1624 counts) that self-cleared | **open; deferred by the owner 2026-12-03 until the unit is on gas and the behaviour has been seen again** — the two questions (re-anchor `voting::Engine::st_[i].last` on a scale write; keep or drop the HYPOXIA event latch) recorded with the numbers. The per-**cycle** delta is not observable through the ~2 Hz wire, so the trip question is still an inference; the host test that settles it is a BENCH.md leg | §1 P18 |
 | the air-calibration leg graded a **stale** answer as its verdict | `--cal-air` reddened five checks on firmware whose console said `cal air: sampling (1 Hz x 12, trend-band-limited)`: `OK CAL AIR` is a receipt, ControlTask publishes the state on its next cycle, so the leg's first `GET CALAIR` after the receipt read the warm-up refusal the leg had just waited out — `CALAIR,3,64,0,0,0,0,0,61`, 64 s old — and its loop broke on the first answer whose code was not `1`. The calibration itself succeeded 11 s later (`cal air: OK … (12 samples)` at +134.72 s of `logs/p12_accept_full_stdout_20261129.log`) | **closed 2026-11-29** | the leg waits for a **terminal** code (2/4/5/6) and re-reads the state after the verdict instead of trusting the verdict's own code; the `E,<t>,7,<code>` check now carries the verdict's code, so a code-5 bench condition reddens once, not twice; 14 fixtures in `--selftest` plant the stale window, and mutation C1 in `logs/p12_mutation_20261129.log` reddens when the stale break returns. Re-run clean the same day: 190 checks, 0 failures | §1 P12's battery, BENCH.md's calibration item |
 | the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (witnessed on metal the same day) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
 | the dashboard flaps "board down" → green under no load, and heavy flood legs lose connects — and 209 kernel `iwlwifi Microcode SW error` / `Queue … stuck for 10000 ms` crashes on this bench PC on 2026-11-29 explain both | the page's socket survives and only its 3 s silence rule trips; the board's beats never blink; TCP to the board blacks out ~10 s at a time while ICMP answers at 7–13 ms, at −28 dBm; the same cadence as P14's EHOSTUNREACH | **closed as this PC's hardware fault, 2026-11-29** — neither the bench tooling nor the controller | BENCH.md names the card's signature; P13/P15 client-side tallies re-labelled as floors; firmware counters unaffected; P14 closed on this | §1 P16 |

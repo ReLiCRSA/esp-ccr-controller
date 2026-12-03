@@ -1208,12 +1208,12 @@ static void controlTask(void*) {
             g_calAirRequest = false;
             // The warm-up verdict is a LATCH, not a clock subtraction. The
             // original form (`now < PREDIVE_WARMUP_MS`) went true again for
-            // the first 120 s after the 32-bit millis() wrap — 49.7 days of
-            // uptime, which a soak or a bench board nobody power-cycles
+            // the first warm-up budget after the 32-bit millis() wrap — 49.7
+            // days of uptime, which a soak or a bench board nobody power-cycles
             // reaches — and refused a diver's air calibration with "cells
             // still warming up" on a machine two months past warm-up. Batch A
             // "fixed" this with a signed difference, which extraction and a
-            // test showed was ALSO wrong: `int32_t(120000 - now)` wraps
+            // test showed was ALSO wrong: `int32_t(warmupMs - now)` wraps
             // positive once `now` passes ~24.9 days, so the signed form
             // refused even earlier than the original did, and still refused
             // after the wrap. util::WarmupGate latches the verdict in the
@@ -1272,7 +1272,25 @@ static void controlTask(void*) {
                               numfmt::fixed(ws, sizeof(ws), a.spreadWorst, 0),
                               (unsigned)a.samples);
             } else if (a.failed) {
-                Serial.printf("cal air: FAILED (%s)\n", a.why);
+                // The reason words come from the engine (one copy), but a refusal
+                // that does not say WHICH cell and at what reading sends the bench
+                // back to a multimeter to find out. Numbers only for the cells the
+                // engine actually judged: the mask is the claim, and an unfitted
+                // cell's raw is nobody's evidence.
+                Serial.printf("cal air: FAILED (%s)", a.why);
+                if (a.whyCode == cal::AirCalWhy::BADCELLS) {
+                    char r0[16], r1[16];
+                    Serial.printf("  floor %s counts = %s mV",
+                                  numfmt::fixed(r0, sizeof(r0), CELL_AIR_MIN_COUNTS, 0),
+                                  numfmt::fixed(r1, sizeof(r1), CELL_AIR_MIN_MV, 1));
+                    for (int i = 0; i < 3; i++)
+                        if (a.badMask & (1u << i)) {
+                            char rv[16];
+                            Serial.printf("  cell%d=%s", i,
+                                          numfmt::fixed(rv, sizeof(rv), a.rawAvg[i], 0));
+                        }
+                }
+                Serial.println();
             }
         }
 

@@ -107,6 +107,7 @@ struct CalAir {
         DIVING = 4,      // aborted: a dive started (CAL AIR is a pre-dive act)
         UNSETTLED = 5,   // failed: no window stayed inside its stability band
         NOCELLS = 6,     // failed: no fitted cells to sample
+        BADCELLS = 7,    // failed: a fitted cell cannot produce its air floor
     };
     int code;
     uint32_t ageS;       // seconds since that verdict, 0 while running
@@ -127,6 +128,7 @@ inline const char* calAirText(int code) {
         case CalAir::DIVING:    return "aborted: a dive started";
         case CalAir::UNSETTLED: return "failed: cells never settled";
         case CalAir::NOCELLS:   return "failed: no cells fitted";
+        case CalAir::BADCELLS:  return "failed: bad cells (under the air floor)";
         default:                return "unknown verdict";
     }
 }

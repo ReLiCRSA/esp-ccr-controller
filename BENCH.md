@@ -1620,7 +1620,7 @@ The full verdict leg costs about two minutes and is opt-in:
 tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 --cal-air
 ```
 
-It does not guess the 120 s warm-up clock: it asks inside the gate, reads
+It does not guess the warm-up clock (30 s since 2026-12-03; `PREDIVE_WARMUP_MS`): it asks inside the gate, reads
 `warmup_left_s` back off the protocol and waits exactly that long — the honest
 refusal schedules the check. Then it samples and asserts `CALAIR,2,0,12,<spread>,
 <raw0>,<raw1>,<raw2>,0` arrives, that it ended unprompted as `E,<t>,7,<code>` —
@@ -1668,7 +1668,7 @@ is done and graded, the gas half is a bench item with parts owed (P7 family).
 
 The leg, when the rig is back:
 
-1. Warm the cells out (≥120 s), run `CAL AIR` to a `CALAIR,2,0,12,…` verdict —
+1. Warm the cells out (≥30 s since 2026-12-03), run `CAL AIR` to a `CALAIR,2,0,12,…` verdict —
    the arm gate refuses without an air point (`CALO2,4`), and that refusal is
    itself graded, by `hw_accept.py`'s matrix.
 2. `CAL O2` → `OK CAL O2 ARMED`, then `GET CALO2` → `CALO2,1,…`. The receipt
@@ -1721,7 +1721,7 @@ by a machine that had lost its clock). `--predive` then runs the pre-dive checks
 for real, reads the verdict twice (polled `PRE,` on the handset, then the row out
 of flash) and requires both to name **the same failing step**. It pulses the
 solenoid on the bench, so the jar and the wiring must be as you want them; run it
-after `--cal-air` and the 120 s warm-up is already paid for.
+after `--cal-air` and the 30 s warm-up is already paid for.
 
 The sequence aborts at its first failure, so the step it names is whichever one
 the bench actually defeats. As configured today (no pressure rig on the solenoid,
@@ -2968,6 +2968,103 @@ now keeps.
       margin for nuisance trips, and the per-leg resistor meter (the 11.0 ratio
       is corroborated, not meter-confirmed).
 
+## 2026-12-03 evening — the 30 s gate, hypoxia on wire bit 0, and the 9 mV air-cal floor
+
+Three owner rulings landed together; each carries its own witness.
+
+- [x] **Warm-up budget 120 s → 30 s** (owner: "nothing needs 120 to settle before we
+      start checks"). One number: `PREDIVE_WARMUP_MS` in `defaults.h`, with
+      `predive::Config::warmupMs` defaulting **from the define**, and
+      `util/warmup.h` / the boot banner made number-free.
+      **Metal:** boot banner says `warmup=30s`; a `CAL AIR` at t+12 s is refused with
+      `CALAIR,3,…,17` — **17 s left**, the number the client is told to wait — and the
+      same command after the gate completes:
+      `cal air: OK raw cell0=1594 cell1=1597 cell2=1605 worst spread 22 (12 samples)`
+      (`logs/warmup30_calair_20261203.log`). `hw_accept.py --cal-air` reads
+      `warmup_left_s` off the wire, so it tracks the new budget without an edit.
+      **Host gate, then the same gate re-witnessed on the shipping image:**
+      `test_the_warmup_budget_is_one_number_and_a_pure_time_gate` pins
+      `Config{}.warmupMs == PREDIVE_WARMUP_MS` and the release boundary
+      (held at budget−1 ms, released at it). Re-witnessed on the shipping image that
+      also carries the air-cal floor (`logs/warmup30_calair_floor_20261203.log`):
+      `warmup=30s`, the gate refusal as `E,12,7,3` + `(17 s left)`, and the healthy path
+      still completing — `cal air: OK raw cell0=1591 cell1=1598 cell2=1620 worst spread
+      36 (12 samples)`. `hw_accept.py --cal-air` is budget-agnostic by construction
+      (`hw_accept.py:5086,5132` read `warmup_left_s` back off the protocol instead of
+      assuming a number), but the full leg was **not** run to completion tonight: a
+      400 s window was not enough (it also wants `--web-host`), and that is recorded
+      rather than glossed. Provenance of 30 s is the owner's
+      judgement; the only settling curve on file is a warm-reset trace, so the
+      cold-start curve is **owed** (below).
+- [x] **Hypoxia now reaches the handset on FLAGS bit 0 as well as bit 3** (owner's
+      choice, 2026-12-03; §4's bit-0 row and the projection paragraph updated the same
+      day). One projection, `comms/flags.h`, graded from both ends:
+      `test/test_flaglabels` joins it to §4's table as an **EXACT bit set per condition**
+      (dropped, narrowed, or lighting a bit no row names all redden, named with numbers),
+      and `test_uartlink` grades the same pair through the transport that builds the
+      `T,` line — HYPOXIA's expected value is the mask `(1<<3)|(1<<0)` and the equality
+      is exact, so an invented bit fails as loudly as a lost one.
+      **Mutation battery** `logs/hypoxia_wire_mutation_20261203.log` (exit 0):
+      M1 hypoxia stops lighting bit 0 → 4 cases redden, incl.
+      `Expected 9 Was 8 … HYPOXIA projects to the wrong FLAGS bits`;
+      M2 §4's bit-0 row stops naming hypoxia → the join reddens by name;
+      M3 hypoxia lights a third bit (0,2,3) → reddens as "the contract says 0,3";
+      M4 `predive.h` restates a 120 s budget of its own → reddens.
+      Each planted fault was asserted applied (`applied=`), each removal returned
+      `failing_cases_seen=[]`, and all three files came back byte-identical (md5).
+- [x] **Air-cal floor: 9 mV, refuse with a name** (owner: "cells below 9 mV should fail
+      air calc with the reason bad cells"). `CELL_AIR_MIN_MV 9.0f` →
+      `CELL_AIR_MIN_COUNTS` derived through `ADS_LSB_UV` (1152 counts at PGA=16), judged
+      on each **fitted** cell's window average at the commit point in
+      `cal::AirCal::update`, refusing **before** the air point exists: new
+      `AirCalWhy::BADCELLS` → wire `CALAIR,7` (also in the handset `CalAir` enum,
+      `calAirText()` and the web `CALAIRW` table), with `badMask` naming the cells and
+      the `rawAvg` payload carrying their numbers, and the console printing
+      `cal air: FAILED (bad cells: …) floor 1152 counts = 9.0 mV cell1=700`.
+      `test/test_cal` gains three cases — refuses and names cell 1 with its average;
+      the boundary at floor−1 / floor / floor+1 counts (flat raws: a ±1 count boundary
+      cannot be judged through jitter bigger than the step); an unfitted channel reading
+      0 never condemns the calibration. `test_uartlink` grades the reason→code mapping as
+      a **completeness loop** over `AirCalWhy::DIVING..kLast` demanding distinct wire
+      codes, so a new reason that falls through to the bridge's `default:` collides with
+      UNSETTLED and reddens rather than silently borrowing its sentence.
+      **Mutation battery** `logs/airfloor_mutation_20261203.log` (exit 0):
+      M5 the floor stops judging (3 cases redden); M6 the constant becomes a rubber
+      stamp, 9 mV → 0.1 mV (2 redden); M7 `BADCELLS` loses its wire case (the completeness
+      loop catches the collision); M8 the range marker `kLast` drifts. Same
+      applied/restored-byte-identical discipline.
+      **Both batteries were re-run once** because the first run graded its verdict with an
+      inverted `if` and printed NOT CAUGHT where the suite had in fact reddened; the
+      labels are corrected in the scripts and the runs above are the witness.
+- [ ] **Air floor, fault side on metal — owed.** It needs a *fitted* cell under
+      1152 counts in air, which this bench can only get by unplugging or killing a
+      cell, so it waits for that setup. The leg to run then: `CAL AIR` and expect
+      `CALAIR,7,…` with the offending cell's average in the payload plus the console
+      `floor 1152 counts = 9.0 mV cellN=…`, and `al` unchanged — a calibration refusal
+      is not a diver alarm.
+- [x] **The scale step, measured** (for §1 P18, the deferred question): `CAL AIR`
+      applied mid-power-up on a board whose cells read ~1590–1622 counts against the
+      factory air point of 1490 moved the three cell values from
+      **0.224 / 0.225 / 0.224 to 0.210 / 0.214 / 0.207** in the second after the apply —
+      steps of −0.014 / −0.011 / −0.017 bar, largest per-cell step of the capture
+      **−0.021 bar**, which at the 100 ms control period is **0.11–0.21 bar/s against
+      `dropoutRateBarS` = 0.15 bar/s**. **HYPOXIA was not raised** (`al` never gained
+      `0x200`); the `al=0x0004` CELL_DRIFT live around the apply was raised *before* it,
+      by cell 2 wandering 1622 → 1589 → 1624 counts, and self-cleared
+      (`logs/calair_step_measure_20261203.log`). A second, untouched 110 s boot capture
+      shows the boot-time `FLAGS0x08` (bit 3, sensor class, not hypoxia) self-clearing at
+      t+1.8 s → t+3.3 s and a CELL_DRIFT episode self-clearing at t+69 → t+107 s
+      (`logs/boot_hypoxia_watch_20261203.log`) — the transient states behave as the
+      owner's ruling requires; HYPOXIA is the one bit that holds.
+- [ ] **Legs owed for the same question:** a cold-start settling curve behind the 30 s
+      budget (per-cell raws every beat from power-on, cells cold, until the spread stops
+      moving); a `CAL AIR` mid-power-up watching `al` for `0x200` and the handset for
+      `FLAGS0x09` on a rig whose air point sits further above the factory point (a
+      same-day seed of `CELL_AIR_RAW_NOMINAL`, reverted and re-flashed clean, is the
+      cheapest way to make the step big on purpose); and the host case that feeds the
+      measured −0.021 bar step into the shipping `voting::Config` and reports what the
+      engine returns — written after the owner decides, not before.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:
@@ -2987,7 +3084,7 @@ now keeps.
    each cell against its own trend, see §3 of `docs/HANDSET_PROTOCOL.md`)
    closed the gap. Result recorded: raw cell0=1503 cell1=1506 cell2=1511
    counts, worst spread 12 (band 40), vote then 0.210–0.212 = true air.
-   Refused before warmup (120 s); the air point is volatile by design —
+   Refused before warmup (30 s as shipped since 2026-12-03); the air point is volatile by design —
    CAL AIR belongs to every dive session, and CAL O2 (slope) comes later.
 4. Descend the jar: SP bands cross at the right depths (±0.2 m),
    CellProof arms >`CELLPROOF_DEPTH` and passes with honest cells.

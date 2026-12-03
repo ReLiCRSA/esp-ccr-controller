@@ -34,6 +34,25 @@
 // Bit 6 is the only one not sourced from the alarm word: it is the cell-proof
 // state, which is not an alarm and does not latch or get ACKed. It has to be
 // passed in separately, and that is why this takes two arguments rather than one.
+//
+// ONE CONDITION NOW LIGHTS TWO BITS, by the owner's decision of 2026-12-03:
+// HYPOXIA (alarm bit 9) lights wire bit 3 as it always did AND wire bit 0, the
+// ppO2-low marker. The reasoning is the owner's, and it is the same reasoning
+// that kept CNS out of the sensor aggregate: a loop that is falling is an
+// OXYGEN fact, not a sensor fault, and a handset built to read only the low-oxygen
+// marker — the one it reacts to fastest, because §4 grades it critical — was blind
+// to the machine's own "your loop is collapsing" verdict. It also fixes a level
+// mismatch: the controller raises HYPOXIA as CRITICAL while the wire could only
+// offer it as bit 3 = major.
+//
+// What did NOT change: bit 3 keeps hypoxia (a client that read bit 3 for a
+// collapsing loop keeps reading bit 3), the controller's alarm word is untouched,
+// and the `E,` alarm rows still carry bit id 9 with its own name. This is the same
+// kind of widening bit 4 has already been through twice (an implausible pack
+// reading 2026-11-30, the coil rail 2026-12-03): a published bit's FAULT FAMILY
+// (bit 0 = "oxygen is low, act") stands; the list of conditions that mean it grows.
+// §4's bit-0 row names both conditions, and test_flaglabels reddens a projection
+// that lights a bit its own documentation does not name, in either direction.
 // ============================================================================
 #pragma once
 
@@ -49,7 +68,15 @@ namespace comms {
 /// boundary in comms/telemetry_bridge.h).
 inline uint8_t flagsFromAlarmWord(uint16_t alarmBits, bool proofFail) {
     uint8_t f = 0;
-    if (alarmBits & (1u << alarms::BIT_LOW_PPO2))   f |= 1 << 0;
+    // Bit 0 is "oxygen is low — act", and since 2026-12-03 two conditions mean
+    // it: the level verdict (voted ppO2 under ALLO_LOW) and the rate verdict
+    // (hypoxia: every still-trusted cell falling together). Owner decision, and
+    // it is the same argument that keeps CNS out of the sensor aggregate below —
+    // a falling loop is an oxygen fact, not a sensor fault, and a handset that
+    // reacts only to the low marker was blind to the machine's own verdict.
+    // Bit 3 keeps hypoxia too, so no client that read bit 3 has to change.
+    if (alarmBits & ((1u << alarms::BIT_LOW_PPO2) | (1u << alarms::BIT_HYPOXIA)))
+        f |= 1 << 0;
     if (alarmBits & (1u << alarms::BIT_HIGH_PPO2))  f |= 1 << 1;
     if (alarmBits & (1u << alarms::BIT_CELL_DRIFT)) f |= 1 << 2;
     if (alarmBits & ((1u << alarms::BIT_SENSOR_FAIL) | (1u << alarms::BIT_SENSOR_STALE) |

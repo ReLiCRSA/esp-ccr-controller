@@ -405,7 +405,9 @@ void test_every_published_flag_bit_is_reachable_and_names_exactly_one_fault() {
     struct Case {
         const char* name;    // the controller's own word, not a nickname
         uint16_t alarmBit;   // bit index in the 10-bit alarm word
-        uint32_t want;       // the one FLAGS bit §4 publishes it as
+        uint32_t want;       // the FLAGS bit(s) §4 publishes it as — a mask, and
+                             // the equality below makes it EXACT: one bit missing
+                             // or one bit invented both redden
     };
     const Case cases[] = {
         {"LOW_PPO2",     alarms::BIT_LOW_PPO2,     1u << 0},
@@ -414,7 +416,12 @@ void test_every_published_flag_bit_is_reachable_and_names_exactly_one_fault() {
         {"SENSOR_FAIL",  alarms::BIT_SENSOR_FAIL,  1u << 3},
         {"SENSOR_STALE", alarms::BIT_SENSOR_STALE, 1u << 3},
         {"STUCK_OPEN",   alarms::BIT_STUCK_OPEN,   1u << 3},
-        {"HYPOXIA",      alarms::BIT_HYPOXIA,      1u << 3},
+        // Two bits by contract (owner, 2026-12-03): the aggregate bit 3 it always
+        // had, plus bit 0, because a collapsing loop is an oxygen fact and a
+        // handset that acts on the low marker must not miss it. test_flaglabels
+        // grades the same pair against §4's rows; this case grades it on the
+        // WIRE, through the transport that builds the `T,` line.
+        {"HYPOXIA",      alarms::BIT_HYPOXIA,      (1u << 3) | (1u << 0)},
         {"BATTERY",      alarms::BIT_BATTERY,      1u << 4},
         {"SP_CLAMP",     alarms::BIT_SP_CLAMP,     1u << 5},
         {"CNS_HIGH",     alarms::BIT_CNS_HIGH,     1u << 7},
@@ -425,11 +432,8 @@ void test_every_published_flag_bit_is_reachable_and_names_exactly_one_fault() {
         f.tel.alarmBits = 1u << c.alarmBit;
         f.tel.cpState = static_cast<uint8_t>(cellproof::State::PASS);
         const uint32_t f_ = flagsOf(tMs += 500);
-        TEST_ASSERT_TRUE_MESSAGE((f_ & (f_ - 1)) == 0 && f_ != 0,
-                                 (std::string(c.name) +
-                                  " projected to something other than exactly one FLAGS bit").c_str());
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(c.want, f_,
-                                         (std::string(c.name) + " projects to the wrong FLAGS bit: "
+                                         (std::string(c.name) + " projects to the wrong FLAGS bits: "
                                           "a pill would name the wrong fault, or the old fault").c_str());
         reach |= f_;
     }
@@ -1117,6 +1121,10 @@ void test_cal_air_verdicts_reach_the_wire_once_each() {
         {cal::AirCalWhy::DIVING, bridge::CALAIR_DIVING},
         {cal::AirCalWhy::UNSETTLED, bridge::CALAIR_UNSETTLED},
         {cal::AirCalWhy::NOCELLS, bridge::CALAIR_NOCELLS},
+        // The air floor (2026-12-03): a bad cell must not arrive on the wire as
+        // "cells never settled". They are different facts, and a handset that
+        // offers words per code says the wrong sentence if they share one.
+        {cal::AirCalWhy::BADCELLS, bridge::CALAIR_BADCELLS},
         {cal::AirCalWhy::NONE, bridge::CALAIR_UNSETTLED},  // unmapped: never code 0
     };
     bridge::EventRing ring;
@@ -1131,6 +1139,38 @@ void test_cal_air_verdicts_reach_the_wire_once_each() {
                                          "failure reason reached the wire as the wrong code");
     }
     TEST_ASSERT_FALSE(ring.pop(e));
+
+    // COMPLETENESS, not a hand-copied list. Every reason the engine can name must
+    // arrive with its OWN code: the bridge's `default:` maps an unknown why onto
+    // UNSETTLED, which is a real verdict but never THIS one. So a reason added to
+    // AirCalWhy without a case in that switch lands on somebody else's code, and
+    // this loop reddens on the collision. It also reddens if the range marker
+    // stops pointing at the last real reason, because then the loop silently stops
+    // covering the enum.
+    TEST_ASSERT_EQUAL_INT_MESSAGE(4, static_cast<int>(cal::AirCalWhy::kLast),
+                                  "AirCalWhy grew or its range marker drifted: the mapping below "
+                                  "no longer covers every reason");
+    uint16_t seen[8];
+    int n = 0;
+    for (uint8_t w = static_cast<uint8_t>(cal::AirCalWhy::DIVING);
+         w <= static_cast<uint8_t>(cal::AirCalWhy::kLast); ++w) {
+        bridge::CalAir one;
+        bridge::EventRing r2;
+        cal::AirCalOutput fl;
+        fl.failed = true;
+        fl.whyCode = static_cast<cal::AirCalWhy>(w);
+        bridge::publishCalAir(one, fl, 60000u + w, 60, r2);
+        bridge::Event ev;
+        TEST_ASSERT_TRUE_MESSAGE(r2.pop(ev), "an air-cal reason reached no wire row at all");
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(static_cast<uint16_t>(bridge::CALAIR_NONE), ev.value,
+                                      "a failure reason reached the wire as code 0");
+        for (int p = 0; p < n; ++p)
+            TEST_ASSERT_NOT_EQUAL_MESSAGE(seen[p], ev.value,
+                                          "two air-cal reasons share one wire code: a handset "
+                                          "would say the wrong sentence for one of them");
+        seen[n++] = ev.value;
+        TEST_ASSERT_FALSE_MESSAGE(r2.pop(ev), "one air-cal verdict arrived as more than one row");
+    }
 
     // And through the session's own handset downlink: the ring is not the end of
     // the road, the handset's E, line is.

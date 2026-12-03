@@ -88,6 +88,8 @@ enum CalAirCode : uint8_t {
     CALAIR_DIVING = 4,     // aborted: a dive started (CAL AIR is a pre-dive act)
     CALAIR_UNSETTLED = 5,  // failed: no window stayed inside its stability band
     CALAIR_NOCELLS = 6,    // failed: no fitted cells to sample
+    CALAIR_BADCELLS = 7,   // failed: a fitted cell is under the air floor
+                           // (CELL_AIR_MIN_MV) — a bad cell, not an unsettled one
 };
 
 struct CalAir {

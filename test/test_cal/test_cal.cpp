@@ -431,6 +431,98 @@ void test_aircal_diving_is_refused_and_absent_cells_ignored() {
     TEST_ASSERT_FLOAT_WITHIN(1.0f, 1510.0f, done.rawAvg[1]);
 }
 
+// THE AIR FLOOR (owner, 2026-12-03: "cells below 9 mV should fail air calc with
+// the reason bad cells"). A calibration is a WRITE: the air point becomes the
+// scale every ppO2 is voted with for the rest of the power-up. A fitted cell that
+// cannot produce its air floor IN AIR is tired, shorted, unconnected, or on the
+// wrong input, and the point written from it would be a wrong scale, silently. So
+// the window must not just be STABLE, it must be ALIVE. These cases pin that the
+// refusal happens (a) at the commit point, (b) with a name, (c) naming which cell
+// and with its numbers, (d) without committing anything, and (e) without judging
+// a channel nothing is fitted to.
+void test_aircal_refuses_a_cell_under_the_air_floor_and_names_it() {
+    cal::AirCal ac{airCfg()};
+    ac.start(0);
+    const float base[3] = {1490.0f, 700.0f, 1487.0f};  // cell 1: a dead cell at air
+    cal::AirCalOutput out{};
+    uint32_t t = 0;
+    for (int i = 0; i < 200 && !(out.done || out.failed); i++) {
+        float raw[3];
+        for (int c = 0; c < 3; c++) raw[c] = base[c] + ((i & 1) ? 5.0f : -5.0f);
+        cal::AirCalInput in;
+        in.nowMs = t; in.fresh = true; in.presentMask = 0x7;
+        std::memcpy(in.cellsRaw, raw, sizeof(raw));
+        out = ac.update(in);
+        t += 100;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(out.failed, "a cell reading 700 counts in air was calibrated anyway");
+    TEST_ASSERT_FALSE_MESSAGE(out.done, "the air point was committed AND refused");
+    TEST_ASSERT_FALSE(ac.running());
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(static_cast<uint8_t>(cal::AirCalWhy::BADCELLS),
+                                    static_cast<uint8_t>(out.whyCode),
+                                    "the refusal did not name the bad-cell reason");
+    TEST_ASSERT_NOT_NULL(out.why);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0b010, out.badMask, "the refusal did not name cell 1");
+    // The numbers behind the refusal travel with it: a client must be able to say
+    // how far under the floor the cell is, not just that one was.
+    TEST_ASSERT_TRUE_MESSAGE(out.rawAvg[1] > 600.0f && out.rawAvg[1] < 800.0f,
+                             "the refusal did not carry the offending window average");
+}
+
+// The floor is a threshold, so the boundary is the contract. One count under:
+// refuse. Exactly at it: accept. Without this pin, "under the floor" is a phrase
+// that can drift a whole sample period in either direction unnoticed.
+void test_aircal_floor_boundary_judges_the_exact_count() {
+    const float floorC = CELL_AIR_MIN_COUNTS;
+    struct { const char* name; float cell0; bool wantFail; } b[] = {
+        {"one count under the floor", floorC - 1.0f, true},
+        {"exactly on the floor", floorC, false},
+        {"one count over the floor", floorC + 1.0f, false},
+    };
+    for (auto& c : b) {
+        cal::AirCal ac{airCfg()};
+        ac.start(0);
+        // FLAT raws on purpose: the quantity the floor judges is the window
+        // average, so a fixture that jitters has to be sampled in a way that
+        // averages out — and a ±1 count boundary cannot be judged through
+        // jitter that is bigger than the step being tested.
+        const float base[3] = {c.cell0, 1500.0f, 1500.0f};
+        cal::AirCalOutput out{};
+        uint32_t t = 0;
+        for (int i = 0; i < 200 && !(out.done || out.failed); i++) {
+            cal::AirCalInput in;
+            in.nowMs = t; in.fresh = true; in.presentMask = 0x7;
+            std::memcpy(in.cellsRaw, base, sizeof(base));
+            out = ac.update(in);
+            t += 100;
+        }
+        TEST_ASSERT_EQUAL_MESSAGE(c.wantFail ? 1 : 0, out.failed ? 1 : 0, c.name);
+        if (c.wantFail) TEST_ASSERT_EQUAL_UINT8(0b001, out.badMask);
+    }
+}
+
+// Nothing fitted, nothing judged: a channel the present mask excludes reads what it
+// likes (floating input) and must not condemn a calibration that is otherwise good.
+void test_aircal_floor_judges_fitted_cells_only() {
+    cal::AirCal ac{airCfg()};
+    ac.start(0);
+    const float base[3] = {1490.0f, 1502.0f, 0.0f};  // cell 2 unfitted: floating at 0
+    cal::AirCalOutput out{};
+    uint32_t t = 0;
+    for (int i = 0; i < 200 && !(out.done || out.failed); i++) {
+        float raw[3];
+        for (int c = 0; c < 3; c++) raw[c] = base[c] + ((i & 1) ? 5.0f : -5.0f);
+        cal::AirCalInput in;
+        in.nowMs = t; in.fresh = true; in.presentMask = 0b011;  // cell 2 not fitted
+        std::memcpy(in.cellsRaw, raw, sizeof(raw));
+        out = ac.update(in);
+        t += 100;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(out.done, "an unfitted channel's floating raw refused the calibration");
+    TEST_ASSERT_FALSE(out.failed);
+    TEST_ASSERT_EQUAL_UINT8(0, out.badMask);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_solver_accepts_good_pair);
@@ -447,5 +539,8 @@ int main() {
     RUN_TEST(test_aircal_bench_excursions_complete_and_count);
     RUN_TEST(test_aircal_persistent_excursions_still_fail);
     RUN_TEST(test_aircal_diving_is_refused_and_absent_cells_ignored);
+    RUN_TEST(test_aircal_refuses_a_cell_under_the_air_floor_and_names_it);
+    RUN_TEST(test_aircal_floor_boundary_judges_the_exact_count);
+    RUN_TEST(test_aircal_floor_judges_fitted_cells_only);
     return UNITY_END();
 }

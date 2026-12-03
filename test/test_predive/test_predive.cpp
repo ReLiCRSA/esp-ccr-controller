@@ -37,6 +37,35 @@ static void runUntil(Sequencer& s, Inputs in, Step target, uint32_t& t) {
     }
 }
 
+// The warm-up budget lives in ONE place: `PREDIVE_WARMUP_MS` in defaults.h.
+// predive.h used to carry its own copy in the struct default, which is the shape
+// that lets a host rig grade a warm-up the firmware no longer runs — the budget
+// moved 120 s -> 30 s on 2026-12-03 by the owner, and one edit was enough only
+// because the default is now the define. This case reddens if a literal comes
+// back, and it pins the boundary the WARMUP step judges: held one ms before the
+// budget, released at it, judging nothing but elapsed time (the step has no
+// sensor input — see the AUDIT note in predive.cpp).
+void test_the_warmup_budget_is_one_number_and_a_pure_time_gate() {
+    Config dflt{};
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(PREDIVE_WARMUP_MS, dflt.warmupMs,
+                                     "predive.h carries a warm-up budget of its own: the sequencer and "
+                                     "the CAL AIR gate (util/warmup.h, fed PREDIVE_WARMUP_MS in main.cpp) "
+                                     "then disagree, and only one of them is defaults.h");
+
+    Config c{};  // the shipped default, untouched
+    Sequencer s{c};
+    Inputs in = airGood();
+    uint32_t t = 0;
+    s.start(t);
+    TEST_ASSERT_EQUAL_UINT8(Step::S_WARMUP, s.current());
+    s.update(in, PREDIVE_WARMUP_MS - 1);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(Step::S_WARMUP, s.current(),
+                                    "the warm-up gate released before its budget");
+    s.update(in, PREDIVE_WARMUP_MS);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(Step::S_WARMUP, s.current(),
+                                  "the warm-up gate never released at its budget");
+}
+
 void test_full_pass_sequence() {
     Config c; c.warmupMs = 5000; // accelerated for the test
     Sequencer s{c};
@@ -630,6 +659,7 @@ void test_idle_rail_volts_pass_when_the_witness_says_so() {
 
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(test_the_warmup_budget_is_one_number_and_a_pure_time_gate);
     RUN_TEST(test_full_pass_sequence);
     RUN_TEST(test_air_check_needs_stability_and_two_cells);
     RUN_TEST(test_solenoid_failure_aborts);

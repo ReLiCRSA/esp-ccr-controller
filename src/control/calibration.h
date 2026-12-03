@@ -21,6 +21,8 @@
 
 #include <cstdint>
 
+#include "config/defaults.h"   // the cell-air floor constant the Cfg default carries
+
 namespace cal {
 
 struct Config {
@@ -109,6 +111,15 @@ enum class AirCalWhy : uint8_t {
     DIVING = 1,       // a dive started; CAL AIR is a pre-dive act
     UNSETTLED = 2,    // no window stayed inside its stability band before the timeout
     NOCELLS = 3,      // present mask empty: nothing to average
+    BADCELLS = 4,     // a fitted cell cannot produce its air floor (CELL_AIR_MIN_MV):
+                      // a dead/tired/unconnected cell must not define an air point
+    // The last real reason, kept as a name so the wire mapping can be graded for
+    // COMPLETENESS instead of being a hand-copied list. A new reason added above
+    // without a case in telemetry_bridge.cpp would otherwise fall through to the
+    // default and reach a handset as "cells never settled" — the wrong sentence
+    // for a different fact. test_air_cal_reasons_map_one_to_one grades that every
+    // value in NONE..kLast has its own distinct wire code.
+    kLast = BADCELLS,
 };
 
 struct AirCalOutput {
@@ -120,6 +131,11 @@ struct AirCalOutput {
     uint8_t samples = 0;          // progress
     const char* why = nullptr;    // failure reason (English, console-bound)
     AirCalWhy whyCode = AirCalWhy::NONE;   // the same fact, wire-bound
+    // Which FITTED cells were under the air floor, bit i = cell i, valid with
+    // whyCode == BADCELLS. An integer mask rather than three floats: the caller
+    // that prints the console sentence names the cells, and the numbers it needs
+    // are already in rawAvg — this field says WHO, which no float in the struct does.
+    uint8_t badMask = 0;
 };
 
 class AirCal {
@@ -131,6 +147,11 @@ public:
         float driftMaxPerS = 10.0f;    // raw counts/s the trend itself may carry
         uint8_t outlierMax = 2;        // band-crossing samples per cell the window may carry
         uint32_t timeoutMs = 90000;    // patience before declaring failure
+        // The air floor, in the counts this sampler actually sees. Defaulted from
+        // defaults.h (CELL_AIR_MIN_MV = 9 mV at PGA=16), not a literal here: the
+        // millivolts are the owner's judgement and the counts are a property of the
+        // ADC setup, and neither belongs restated in an engine struct.
+        float minRawCounts = CELL_AIR_MIN_COUNTS;
     };
     explicit AirCal(const Cfg& cfg) : cfg_(cfg) {}
     void setConfig(const Cfg& cfg) { cfg_ = cfg; }

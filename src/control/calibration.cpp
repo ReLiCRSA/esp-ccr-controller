@@ -188,6 +188,39 @@ AirCalOutput AirCal::update(const AirCalInput& in) {
     }
 
     if (n_ >= need) {
+        // THE AIR FLOOR, judged at the commit point and before the commit. The
+        // window is complete and stable here, so these averages ARE the air point
+        // this call would write — which is the only moment the question can be
+        // asked honestly. A fitted cell under its air floor (defaults.h
+        // CELL_AIR_MIN_MV) is tired, shorted, unconnected, or on the wrong input,
+        // and an air point written from it mis-scales every ppO2 this machine
+        // votes with and injects against for the rest of the power-up. So: refuse,
+        // name the cells, write nothing. Judged on the window AVERAGE, not per
+        // sample: one low sample is exactly the excursion this engine already
+        // tolerates (outlierMax); a cell whose average sits under the floor is a
+        // different fact. Unfitted cells are never judged — nothing is fitted
+        // there to be bad.
+        float avg[3];
+        uint8_t bad = 0;
+        for (int i = 0; i < 3; i++) {
+            avg[i] = sum_[i] / static_cast<float>(n_);
+            if ((in.presentMask & (1u << i)) && avg[i] < cfg_.minRawCounts)
+                bad |= static_cast<uint8_t>(1u << i);
+        }
+        if (bad) {
+            st_ = St::IDLE;
+            o.running = false;
+            o.failed = true;
+            o.badMask = bad;
+            o.spreadWorst = worst;
+            // Payload first, verdict last: the caller prints/records these numbers
+            // beside the reason, so a refusal that says "bad cells" without them
+            // would leave the bench to meter the cells again to find out which.
+            for (int i = 0; i < 3; i++) o.rawAvg[i] = avg[i];
+            o.why = "bad cells: a fitted cell is under the air floor";
+            o.whyCode = AirCalWhy::BADCELLS;
+            return o;
+        }
         st_ = St::IDLE;
         o.running = false;
         o.done = true;

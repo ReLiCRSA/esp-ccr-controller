@@ -151,37 +151,60 @@ const char* kBitKeyword[] = {
 };
 constexpr int kPublishedBits = static_cast<int>(sizeof(kBitKeyword) / sizeof(kBitKeyword[0]));
 
-// The controller's own alarm word, with the word each condition is named by. The
-// aggregate members are listed individually on purpose: §4's bit-3 row has to
-// name every one of them, because a row that names three and projects four is
-// the exact shape of the defect that dropped CNS_HIGH while claiming coverage.
+// The controller's own alarm word, with the word each condition is named by and
+// the published FLAGS bit(s) it must light. The aggregate members are listed
+// individually on purpose: §4's bit-3 row has to name every one of them, because
+// a row that names three and projects four is the exact shape of the defect that
+// dropped CNS_HIGH while claiming coverage.
+//
+// `to` is a SET, not a single bit, and the join compares it EXACTLY: a condition
+// lighting a bit this table does not list fails as loudly as one that is dropped.
+// One condition legitimately lights two bits — HYPOXIA, bits 3 and 0, by the
+// owner's decision of 2026-12-03: a loop that is collapsing is an oxygen fact,
+// not a sensor fault, and a handset that reacts to the ppO2-low marker (which §4
+// grades critical) must not be blind to the machine's own "your loop is falling"
+// verdict. Bit 3 keeps it, so no client that read bit 3 changes. Both destination
+// rows must now name hypoxia, and both are checked.
 struct AlarmWordCase {
     const char* name;    // alarms.h's own spelling
     uint8_t bit;
-    const char* word;    // the word §4's destination row must contain
+    const char* word;    // the word each destination row must contain
+    std::vector<int> to;  // the published FLAGS bits it must light, ascending
 };
 const AlarmWordCase kAlarmWord[] = {
-    {"BIT_LOW_PPO2",     alarms::BIT_LOW_PPO2,     "low"},
-    {"BIT_HIGH_PPO2",    alarms::BIT_HIGH_PPO2,    "high"},
-    {"BIT_CELL_DRIFT",   alarms::BIT_CELL_DRIFT,   "drift"},
-    {"BIT_SENSOR_FAIL",  alarms::BIT_SENSOR_FAIL,  "sensor fail"},
-    {"BIT_SENSOR_STALE", alarms::BIT_SENSOR_STALE, "stale"},
-    {"BIT_STUCK_OPEN",   alarms::BIT_STUCK_OPEN,   "stuck"},
-    {"BIT_HYPOXIA",      alarms::BIT_HYPOXIA,      "hypoxia"},
-    {"BIT_BATTERY",      alarms::BIT_BATTERY,      "batt"},
-    {"BIT_SP_CLAMP",     alarms::BIT_SP_CLAMP,     "clamp"},
-    {"BIT_CNS_HIGH",     alarms::BIT_CNS_HIGH,     "cns"},
+    {"BIT_LOW_PPO2",     alarms::BIT_LOW_PPO2,     "low",         {0}},
+    {"BIT_HIGH_PPO2",    alarms::BIT_HIGH_PPO2,    "high",        {1}},
+    {"BIT_CELL_DRIFT",   alarms::BIT_CELL_DRIFT,   "drift",       {2}},
+    {"BIT_SENSOR_FAIL",  alarms::BIT_SENSOR_FAIL,  "sensor fail", {3}},
+    {"BIT_SENSOR_STALE", alarms::BIT_SENSOR_STALE, "stale",       {3}},
+    {"BIT_STUCK_OPEN",   alarms::BIT_STUCK_OPEN,   "stuck",       {3}},
+    {"BIT_HYPOXIA",      alarms::BIT_HYPOXIA,      "hypoxia",     {0, 3}},
+    {"BIT_BATTERY",      alarms::BIT_BATTERY,      "batt",        {4}},
+    {"BIT_SP_CLAMP",     alarms::BIT_SP_CLAMP,     "clamp",       {5}},
+    {"BIT_CNS_HIGH",     alarms::BIT_CNS_HIGH,     "cns",         {7}},
 };
 
-/// Which published FLAGS bit an alarm-word bit lands in, from the firmware's own
-/// projection: one bit set, its index. -1 when nothing or several came out,
-/// which the caller fails loudly.
-int projectedBit(uint16_t alarmBit) {
+/// Which published FLAGS bits one alarm-word bit lights, from the firmware's own
+/// projection: ascending, and empty when the condition is dropped entirely —
+/// which the caller fails loudly, naming the condition.
+std::vector<int> projectedBits(uint16_t alarmBit) {
     const uint8_t f = comms::flagsFromAlarmWord(static_cast<uint16_t>(1u << alarmBit), false);
-    if (f == 0 || (f & (f - 1)) != 0) return -1;
-    int idx = 0;
-    while (!(f & (1u << idx))) ++idx;
-    return idx;
+    std::vector<int> out;
+    for (int i = 0; i < 8; ++i)
+        if (f & (1u << i)) out.push_back(i);
+    return out;
+}
+
+/// "0,3" — a bit set rendered for a failure message, because "the projection
+/// disagrees with the contract" without saying WHICH bits is a message that gets
+/// re-read three times before anyone finds the row.
+std::string joinBits(const std::vector<int>& v) {
+    std::string s;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) s += ",";
+        s += std::to_string(v[i]);
+    }
+    return s.empty() ? std::string("nothing") : s;
 }
 
 }  // namespace
@@ -288,13 +311,14 @@ void test_the_spec_publishes_every_bit_once_and_names_its_own_keyword() {
     }
 }
 
-// The join. Every condition in the controller's alarm word lands in exactly one
-// published FLAGS bit (measured through comms/flags.h, the projection both
-// transports call), and the §4 row of THAT bit must name that condition by its
-// own word. This is the check that would have failed in 2026-11-27's original
-// defect: CNS_HIGH was dropped on both transports while §4-style prose claimed
-// the aggregate covered it. A dropped condition, a doubled condition, or a row
-// that stopped naming one of its own members all fail here, by name.
+// The join. Every condition in the controller's alarm word lands in the published
+// FLAGS bits the contract lists for it (measured through comms/flags.h, the
+// projection both transports call), and the §4 row of EVERY destination bit must
+// name that condition by its own word. This is the check that would have failed in
+// 2026-11-27's original defect: CNS_HIGH was dropped on both transports while
+// §4-style prose claimed the aggregate covered it. A dropped condition, a condition
+// lighting a bit no document gives it, a narrowed condition, or a row that stopped
+// naming one of its own members all fail here, by name and with the bit numbers.
 void test_every_alarm_condition_lands_where_its_documentation_says_it_does() {
     const std::string doc = readFile("docs/HANDSET_PROTOCOL.md");
     const std::vector<SpecRow> rows = specFlagRows(doc);
@@ -303,20 +327,27 @@ void test_every_alarm_condition_lands_where_its_documentation_says_it_does() {
 
     int graded = 0;
     for (const AlarmWordCase& c : kAlarmWord) {
-        const int bit = projectedBit(c.bit);
-        TEST_ASSERT_NOT_EQUAL_MESSAGE(-1, bit,
-                                      (std::string(c.name) + " does not project to exactly one FLAGS "
-                                       "bit — it is dropped, or doubled")
-                                          .c_str());
-        TEST_ASSERT_TRUE_MESSAGE(bit < kPublishedBits,
-                                 (std::string(c.name) + " projects outside the published byte").c_str());
-        const std::string meaning = lower(rows[bit].meaning);
-        TEST_ASSERT_NOT_NULL_MESSAGE(
-            std::strstr(meaning.c_str(), c.word),
-            (std::string(c.name) + " projects to FLAGS bit " + std::to_string(bit) +
-             ", whose §4 row never says \"" + c.word +
-             "\": the row and the projection have drifted apart")
-                .c_str());
+        const std::vector<int> got = projectedBits(c.bit);
+        TEST_ASSERT_TRUE_MESSAGE(!got.empty(),
+                                 (std::string(c.name) + " projects to no published FLAGS bit at all — "
+                                  "it is dropped").c_str());
+        // EXACT set match: a condition that lights a bit this table does not list
+        // is as wrong as one that lost a bit. Both directions, named, with numbers.
+        TEST_ASSERT_TRUE_MESSAGE(got == c.to,
+                                 (std::string(c.name) + " lights " + joinBits(got) + ", but the contract "
+                                  "says " + joinBits(c.to)).c_str());
+        for (const int bit : got) {
+            TEST_ASSERT_TRUE_MESSAGE(bit < kPublishedBits,
+                                     (std::string(c.name) + " projects outside the published byte")
+                                         .c_str());
+            const std::string meaning = lower(rows[bit].meaning);
+            TEST_ASSERT_NOT_NULL_MESSAGE(
+                std::strstr(meaning.c_str(), c.word),
+                (std::string(c.name) + " projects to FLAGS bit " + std::to_string(bit) +
+                 ", whose §4 row never says \"" + c.word +
+                 "\": the row and the projection have drifted apart")
+                    .c_str());
+        }
         ++graded;
     }
     TEST_ASSERT_EQUAL_INT_MESSAGE(10, graded, "the alarm-word table in this test went empty or short");

@@ -200,6 +200,22 @@ task, so the verdict arrives on its own, two ways:
 | 4 | aborted: a dive started (CAL AIR is a pre-dive act) | yes |
 | 5 | failed: no cell window stayed inside its stability band before the patience ran out (see the rule below) | yes |
 | 6 | failed: no fitted cells to sample | yes |
+| 7 | failed: **bad cells** — a fitted cell's window average is under the air floor (`CELL_AIR_MIN_MV`, 9 mV at PGA=16 = 1152 raw counts), so no air point was written (rule below the table) | yes |
+
+**The air floor (code 7, added 2026-12-03).** A calibration is a write, and a
+write needs a gate: every fitted cell's window average must reach `CELL_AIR_MIN_MV`
+(9 mV at the ADC input, which at PGA=16 is 1152 raw counts). A cell that cannot
+make that in air is tired, shorted, not connected, or on the wrong input — and an
+air point written from it would mis-scale every ppO2 this machine votes with and
+injects against for the rest of the power-up. The response is to refuse with code 7
+and **write nothing**: no clamping the reading up, no partial point for the good
+cells, and no diver alarm — this is a gate on a calibration, not a verdict about
+the loop. The `<raw0>,<raw1>,<raw2>` fields of the `CALAIR,` answer carry the
+averages behind the refusal, so the client (and the console's `cal air: FAILED (...)
+cellN=…` sentence) says which cell and by how much; an unfitted channel is never
+judged by this floor. A healthy cell on this bench reads ~1490 counts (11.6 mV) in
+air, so the floor sits at ~78% of a live air signal — it catches a dying cell, not a
+cold one, and cold is what the warm-up gate (code 3) is for.
 
 **What "settled" means** (rewritten 2026-11-26, because the old rule could not be
 met by real cells). Every present cell is judged against **its own least-squares
@@ -412,7 +428,7 @@ alarm flags set, not as `SAFE` on this line. **FLAGS byte bits:**
 
 | bit | meaning |
 |---|---|
-| 0 | ppO2 low |
+| 0 | ppO2 low — the voted loop is under the low-oxygen alarm threshold (`ALLO_LOW`), **or** the loop is collapsing: alarm bit 9 (hypoxia: every still-trusted cell falling together faster than the dropout slope) lights this bit too since 2026-12-03, as well as bit 3. Two conditions, one marker, because from the diver's side they are the same instruction — breathe more / stop — and a handset that reacts only to the low marker was blind to the machine's own "your loop is falling" verdict. It also puts hypoxia at the level the controller raises it (critical), where bit 3 is only major. Both conditions remain distinct in the controller's alarm word, in `E,` alarm rows (id 9 = hypoxia, id 0 = low) and on the console |
 | 1 | ppO2 high |
 | 2 | cell drift (voting excluded a cell / disagreement) |
 | 3 | sensor-class failure — aggregates sensor fail, sensor stale, stuck-open valve, hypoxia |
@@ -429,13 +445,28 @@ CNS was never in that group, and until 2026-11-27 the firmware **dropped it on
 both transports** while its own comment claimed the aggregate covered bits 6..9.
 That silence was the finding, not the grouping: a diver over his CNS limit is
 not reading a sensor fault, and the two facts ask for different actions. Bit 7
-is therefore **newly named**, not renumbered — bits 0..6 keep the meanings
-published above and have kept them since v1, so this is an append inside the
-byte's free top bit and no client needs to re-validate. A handset that ignores
+is therefore **newly named**, not renumbered — the fault each of bits 0..6 means
+has been published since v1, so this is an append inside the byte's free top bit
+and no client needs to re-validate. A handset that ignores
 bit 7 is exactly as correct as one that stops reading at FLAGS: it sees fewer
 facts, never different ones. The controller's alarm word itself is untouched —
 the `E,*,1/2` alarm rows still carry the same 10 bit ids — and the web page's
 pill table now names bit 6 (proof FAIL) and bit 7 (CNS) for what they are.
+
+One alarm condition lights **two** published bits, by the owner's decision of
+2026-12-03: hypoxia (alarm bit 9) arrives as bit 3 as it always did **and** as
+bit 0, the ppO2-low marker. That is a widening of bit 0's *membership*, not of
+its meaning — bit 0 has always said "oxygen is low, act", and a collapsing loop
+is that fact arriving at speed. The same kind of widening bit 4 has already been
+through twice (an implausible pack reading, then the coil rail). What a client
+must know: bit 0 can now be lit while `<voted_ppo2>` is still comfortably above
+`ALLO_LOW`, because the verdict behind it is the **rate**, not the level — a
+handset that asserted "bit 0 means the number is under the threshold" would be
+making a claim the controller never made. Bit 3 keeps hypoxia, so a client that
+already read bit 3 changes nothing; a client that reads only bit 0 stops missing
+a falling loop. `test/test_flaglabels` grades the mapping as an EXACT set per
+condition (dropped, narrowed, or a bit no row names all redden), and §4's bit-0
+and bit-3 rows both have to name hypoxia for the join to pass.
 
 A handset must treat bit 0 and 1 as critical (ppO2 low = act immediately), 3 as
 major; bit 7 is a warning, the same level the controller raises it at.

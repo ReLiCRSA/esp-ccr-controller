@@ -290,6 +290,29 @@
 #define CAL_AIR_REF_BAR             0.21f
 #define CELL_DEFAULT_SLOPE          (CAL_AIR_REF_BAR / CELL_AIR_RAW_NOMINAL)
 
+// The air floor — the least signal a fitted cell may show IN AIR and still be
+// allowed to define an air point. Owner's call, 2026-12-03: "cells below 9 mV
+// should fail air cal with the reason bad cells".
+//
+// Stated in millivolts at the ADC input, on purpose: that is the domain a
+// multimeter on a cell confirms and the domain a dead cell fails, and it does not
+// depend on the divider/ADC bookkeeping that everything downstream does. What it
+// means in counts is derived from the ADC setup, not guessed: at PGA=16 the LSB is
+// `ADS_LSB_UV` (7.8125 uV), so 9 mV is 1152 counts. A healthy cell on this bench
+// reads ~1490 counts = 11.6 mV in air (the nominal above), and the air reference
+// the cell contract is written against is ~11 mV at 21% O2 — so 9 mV sits at ~78%
+// of a live air signal: below it a cell is tired, shorted, not connected, or on
+// the wrong input, and an air point written from it would silently mis-scale every
+// ppO2 the machine then votes with and injects against.
+//
+// What this does is REFUSE, with a name (`bad cells`, `AirCalWhy::BADCELLS` ->
+// `CALAIR_BADCELLS`), and it does NOT commit the air point, does not clamp the
+// reading up, and does not raise a diver alarm: it is a gate on writing a
+// calibration, not a verdict about the loop. An absent cell (not in the present
+// mask) is never judged by this floor — there is nothing fitted there to be bad.
+#define CELL_AIR_MIN_MV             9.0f
+#define CELL_AIR_MIN_COUNTS         (CELL_AIR_MIN_MV * 1000.0f / ADS_LSB_UV)  // 1152 at PGA=16
+
 // --- CAL AIR sampling window (cal::AirCal) ---------------------------------
 // 1 Hz x 12 raw samples. The cells are not solid constants — a little drift,
 // hysteresis, and the odd momentary excursion (a cell crosses a neighbour's
@@ -374,7 +397,24 @@
 #define CNS_ALARM_PCT               80.0f
 
 // --- Pre-dive (PLAN.md 7) -------------------------------------------------------
-#define PREDIVE_WARMUP_MS           120000  // cell polarisation, real cells
+// "Are the cells polarised yet?" — the budget in front of the pre-dive WARMUP
+// step and in front of CAL AIR (util/warmup.h latches it once; the `CALAIR,`
+// refusal's warmup_left_s is the same number, so the bench leg that waits for
+// the gate waits what the machine says rather than what this file says).
+//
+// 120 s -> 30 s on 2026-12-03, by the owner: "nothing needs 120 to settle before
+// we start checks". Stated as the owner's bench judgement, NOT as a metered
+// settling curve — this repo has no cold-start polarisation curve on file, and
+// the 120 s it replaces had no provenance beyond "cell polarisation, real cells".
+// The one settling observation that exists is a WARM reset trace (the 21:44 boot
+// of 2026-12-03, logs/hypoxia_hunt_20261203.log): the three raw cell counts sit
+// within +/-20 counts (0.3% of the air reading) from the first beat 5 s after
+// boot and do not drift across 200 s. That witnesses a warm restart, not a cell
+// that has been unpowered for a week — the cold-start curve is owed, and if it
+// shows the air point still moving at 30 s, this define is the one line to move.
+// Nothing else keys off the 120 s: it is not an alarm delay, not a proof window,
+// and the sequence's own patience (AIR/DEPTH/PULSE timeouts) is separate.
+#define PREDIVE_WARMUP_MS           30000   // cell polarisation, real cells (owner 2026-12-03)
 #define PREDIVE_AIR_TOL_PCT         8.0f
 #define PREDIVE_AIR_STABLE          10
 #define PREDIVE_DEPTH_MAX_M         1.0f

@@ -2828,6 +2828,23 @@ now keeps.
       `HB reports the coil rail (vrail=)` because the board still held a pre-batch-E
       image — the field appeared when the current build was flashed for the pulse-base
       fix. A check about a wire and a check about an image: this one was the image.
+- [ ] Rail, relay topology — **owner-reported 2026-12-03 and a witness this leg owes the
+      bench**: the boost input is fed **through a relay**, not directly off the pack —
+      not engaged ⇒ boost unpowered ⇒ no 12 V at the coil. Witness it plainly: with the
+      board powered and nothing driving, meter across the coil wires: expect ~0 V (the
+      fails-closed posture, strictly better than an always-live rail — keep the relay).
+      Then confirm what closes it (GPIO27 through the MOSFET? relay type? pull-in time?)
+      and record it. Three consequences written here so the later halves don't trip:
+      **(1)** the rail LOW verdict (`below 10.20 V for 3 sweeps`) must be **qualified by
+      the drive window** — between pulses the rail is legitimately 0 V, so flipping
+      `VRAIL_SENSE=1` without that qualification reads `railstate=1` forever on a healthy
+      idle board; the divider stays downstream of the relay because the 12 V the valve
+      sees is the thing being sensed. **(2)** The fifth half's injection test is
+      re-pointed: "pull the boost input" is what the relay itself does between pulses —
+      the fault to witness is the rail absent or sagging **during** `driveHigh`.
+      **(3)** Each pulse now carries relay pull-in + boost soft-start + output-cap
+      inrush inside the 300 ms window; the inrush also lands on the pack, which is what
+      the P1 pulse-leg meter has the best chance of seeing.
 - [ ] Rail, second half — fit and meter the sense path (the metal part of §1 P9).
       Divider 100k/10k from the boost output to GPIO39 (`PIN_VRAIL_SENSE`, ADC1,
       input-only, same ratio as the pack), then the same metering procedure the pack

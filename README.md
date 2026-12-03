@@ -62,9 +62,16 @@ mirror it (and today's fitted state); if they ever disagree, `pins.h` wins.
 ```
  protected 18650 (1S, VBAT_CELLS = 1)
    ├── dedicated 5 V regulator ──► board 5 V / 3 V3   (the brain)
-   └── boost module ("TEAYUEW mini boost 0260508", chip unidentified)
+   └── relay ──► boost module input ("TEAYUEW mini boost 0260508", chip unidentified)
           └── ~12 V ──► valve coil ONLY  (Heschen 2V025-08, AirTAC 2V family, DC12)
 ```
+
+The relay is upstream of the boost: **not engaged = the boost has no input = no 12 V
+anywhere**, which is how a dead brain (GPIO27 `INPUT_PULLDOWN` in SAFE) leaves the valve
+shut twice over. *(Owner-reported 2026-12-03; earlier drawings of this tree showed the
+boost on the pack directly — the rail legs of BENCH.md verify the exact device and what
+drives it, and the planned rail verdict must be qualified by the drive window: with a
+relay-fed boost the rail is legitimately 0 V between pulses.)*
 
 The split is the whole reason GPIO39 exists: a pack at 3.9 V with a dead boost
 passes every battery check while the coil gets nothing (`docs/REVIEW.md` §1 P9).

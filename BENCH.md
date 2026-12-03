@@ -3116,6 +3116,22 @@ Three owner rulings landed together; each carries its own witness.
       margin is quoted as shipping-config. A first pass of the diff also cried
       "differs" about `CELLPROOF_EN=ON` because the schema carries a BOOL default as
       `1`; ON **is** 1, and the comparison was fixed rather than the report padded.
+- [x] **…then everything reset, and the rail re-metered at the shipped duty.** Owner:
+      "reset everything to defaults". The remaining four went the same way —
+      `SET CELLPROOF_DEPTH=10` → `OK`, read back `10.000`; `SET CELLPROOF_TMO=60` →
+      `OK`, read back `60`; `SET CELL_DRIFT_BAR=0.05` → `OK`, read back `0.050`;
+      `SET INJ_MAX_DUTY=10` → `OK SAFETY`, read back `10`. After a console RTS reset the
+      diff is **`differing_keys=0`** across all 36 keys (no credential key was ever in
+      the diff, so nothing was touched there), and the boot banner reads
+      `SP=0.40/0.70/1.00/1.30 … duty=10% pulse=300ms warmup=30s`.
+      The owed rail re-run went in the same breath (`logs/rail_fire_duty10_20261204.log`):
+      `TEST CELLS` → **`pulses=3 rfires=3 rmiss=0 railstate=0 rmax=918 → 931 mV`**,
+      `al=0x0000` throughout — every commanded window witnessed above the 800 mV line,
+      **118–131 mV of margin at the shipping duty and 300 ms**, better than the 60 mV
+      that came out of the 900 ms probe. The same capture shows the pack sagging under
+      the fires (`vbat=4.06 → 3.96`), which is why the low-pack margin leg stays open.
+      A first pass of this driver mis-labelled `vbat=`/`al=` (regex group offset); the
+      re-run named above is the labelled capture.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

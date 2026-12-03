@@ -2846,13 +2846,15 @@ now keeps.
       inrush inside the 300 ms window; the inrush also lands on the pack, which is what
       the P1 pulse-leg meter has the best chance of seeing.
 - [ ] Rail, second half — fit and meter the sense path (the metal part of §1 P9).
-      Divider 100k/10k from the boost output to GPIO39 (`PIN_VRAIL_SENSE`, ADC1,
-      input-only, same ratio as the pack), then the same metering procedure the pack
-      divider needs: 12.00 V in at the coil should read ~1.09 V at the pin; trim
-      `VRAIL_CAL` (still `1.00f`, never trimmed) so HB's `vrail=` matches the meter
-      within 0.05 V standing. Flip `VRAIL_SENSE` to 1 only after the meter agrees —
-      the constant exists so a divider and a verdict move together, and a fitted pin
-      the firmware ignores is a decoration.
+      **Status 2026-12-03: a divider IS fitted — 100k/10k, but on the boost INPUT
+      node (relay out), not the boost output** (see the drive-window half below;
+      owner-reported, witnessed by its readings). This breaks the half as written:
+      the pin can never see the ~1.09 V the 12 V band assumes. Either re-route the
+      top leg to boost OUT (then meter: 12.00 V in at the coil should read ~1.09 V
+      at the pin; trim `VRAIL_CAL` — still `1.00f`, never trimmed — so HB's `vrail=`
+      matches the meter within 0.05 V standing), or re-specify the verdict for the
+      input side. Either way the resistors themselves still need metering (the
+      11.0 ratio is nominal, not metered — the pack divider taught that lesson).
 - [ ] Rail, third half — the numbers the boost answer needs, none of which exist
       yet: the 2V025-08 coil's **DC resistance** (meter across the coil; the AirTAC
       catalogue's 7.0 VA is the AC110 option and says nothing about this DC12 coil),
@@ -2894,6 +2896,38 @@ now keeps.
       it.
       Publishing the rail on `T,`/dive-file stays deferred until here is green:
       publishing an unmetered number on the wire is how `vbat` became §1 P1.
+
+- [ ] Rail, **drive-window half — pulsed on metal 2026-12-03** (full record:
+      `logs/p9_rail_leg_20261203.md`, raw stream `logs/p9_tcells_run3_20261203.log`).
+      The 100k/10k divider **is fitted**, but on the **boost INPUT node** (relay out),
+      not the boost output as the second half planned — owner-reported and witnessed
+      (idle 0 V with relay open; 278–283 mV at the pin node during a pulse = ~3.1 V at
+      the node, not ~12 V). Consequence written down before any patch: with the divider
+      where it is, `VRAIL_SENSE=1` against the 10.20–13.80 V band would read `vrail≈3`
+      and call the rail untrusted **always** — the band is for the coil's 12 V, the
+      fitted pin sees the ~3.7 V input side. Either the divider moves to boost OUT or
+      the verdict is re-specified as an input-side fire-check; that is a PLAN.md
+      decision, not a patch. Pulses were driven on metal with `TEST CELLS` (the scripted
+      3-pulse test; handset `TEST CELLS`, no gas needed to fire the valve) with seeds
+      `INJ_PULSE_MS=900` + `INJ_MAX_DUTY=25`, both readback-witnessed and reverted to
+      300/11 the same day, readback-witnessed. Witnessed: **three fires heard** (valve
+      clicks at ambient ΔP — the relay closes and the valve knocks, the fourth half's
+      first half); the pack reading dips ~0.3 V per pulse and recovers; then ~5 s after
+      the third 900 ms pulse the **supply node gives up**: `E,3058,1,4` (BIT_BATTERY)
+      and a monotonic decay 3.14→2.55→1.85→1.34→**pinned 1.18 V** for the rest of a
+      45 s window, identical in both surviving runs (2/2 reproductions), while the board
+      keeps streaming — it was riding USB back-power, not the pack. A first attempt the
+      same afternoon (17:03) ended in a **controller reset** at the same moment, with
+      the pack reading jumping to an impossible 5.29 V first (ground bounce under
+      ~2 A). None of this happens with the shipping 300 ms pulse — the 24 h P10 soak
+      ran thousands of those without a battery flag — so the finding is scoped to the
+      **900 ms/2 A pulse**: at the coil's 23.0 Ω that pulse pulls ~1.7–2.1 A pack-side
+      and the pack leg (leads + holder + relay) drops ~0.9 V of it, implying ≥0.4 Ω —
+      this is §1 P1's pulse load metering, witnessed by accident, provisional on
+      metering the leads directly. What the leg still owes: what the pack terminals
+      themselves read under one pulse (are the cells sagging or is it all in the
+      wiring?), and panic-vs-brownout for the 17:03 reset (the coredump partition can
+      answer; read not yet run).
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

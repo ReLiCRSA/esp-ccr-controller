@@ -3065,6 +3065,35 @@ Three owner rulings landed together; each carries its own witness.
       measured −0.021 bar step into the shipping `voting::Config` and reports what the
       engine returns — written after the owner decides, not before.
 
+- [x] **Why `CHECK` fails after the solenoid fires 3 times — reproduced on the shipping
+      image, and it is not the coil.** `logs/predive_two_modes_20261203.log` (the capture
+      ran 2026-12-04 00:03–00:07, continuing the 2026-12-03 bench session; ports named
+      first with `tools/port_id.py`): boot (uncalibrated, `warmup=30s`) → `CHECK`
+      at t+6 s → `PRE,` walks `warmup=PASS` (t+41, the 30 s budget) → `air=PASS` (t+51) →
+      `solenoid=running`, and the HB beats carry **`pulses=3 rfires=3 rmiss=0
+      railstate=0 rmax=924 mV`** — every commanded window witnessed above the 800 mV
+      pull-in line — then **`solenoid=FAIL`** at t+61 s, with DEPTH and BATTERY never
+      reached. Re-calibrated (`cal air: OK raw cell0=1584 cell1=1591 cell2=1606 worst
+      spread 32`) and re-run at t+146 s: identical shape, `pulses=6 rfires=6 rmiss=0
+      rmax=931/934`, `solenoid=FAIL`. The step's verdict is `cal::PulseTest`'s **ppO₂
+      rise** (each fitted cell ≥ `riseMinBar` 0.03 bar above its 6-sample baseline inside
+      the pulse window), and an open loop/jar vents the bolus, so all cells land in
+      `failMask` while the electrical half is provably good. `vote` stayed 0.209–0.227
+      throughout, `al=0x0000`. **What this settles:** the pre-dive has one step conflating
+      "the valve fired and got its volts" with "the loop responded to the gas"; the
+      owner's 2026-12-03 sequence split (FIRE judged by pulses + fire witness, the rise
+      test moved after BATTERY) is the fix, and the numbers above show the FIRE half
+      passes on this bench today. **A guess that this capture refutes, recorded so it is
+      not re-made:** the AIR step was expected to stick on a cold uncalibrated boot
+      because cells at 1620 counts map to 0.228 bar, just past its +8 % ceiling of
+      0.2268 — it did not stick (it passed at t+51 s as the cells drifted to
+      1579–1615 counts). A first capture with a filtered console reader appeared to show
+      `GET PRE` going silent after one answer; that was the reader's own de-dup, not the
+      link — the next capture logged every `PRE,` poll.
+- [ ] **Rise leg needs a sealed chamber** (same physics as `CAL O2`): 3 × 300 ms pulses
+      must lift ppO₂ by ≥0.03 bar per cell, which an open loop cannot hold. Until then
+      `TEST CELLS` (masks per cell) and the FIRE witness are the bench-visible probes.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

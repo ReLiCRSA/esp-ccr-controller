@@ -2126,10 +2126,11 @@ exit).
    direction), but a dive's `rfires=` under-reports and the beat cannot say why, because
    `Rail::blind()` is not published on HB.
 
-### P21 — the control task's stack floor is set in the first seconds of boot, and on two of four boots it lands under the firmware's own shout line
+### P21 — the control task's stack floor is set by its command-branch console/flash paths, and on two of four boots it lands under the firmware's own shout line — **attributed 2026-12-04 by the bootstack probe; the remedy decision is open**
 
 **Opened 2026-12-04** by `tools/bench_airpoint_predive.py`, which grades `stk=` from
-every HB beat it captures.
+every HB beat it captures. **Attributed the same day** by the probe build
+(`env:esp32_bootstack` + `tools/bench_bootstack.py`); the remedy is now the open half.
 
 What is metered, same driver, same day, four boots:
 
@@ -2140,29 +2141,57 @@ What is metered, same driver, same day, four boots:
 | `logs/stk_rfires_attrib_20261204.log` (fresh boot, then `TEST CELLS` and nothing else) | 1908 B | none |
 | `logs/check_stk_attrib_20261204.log` (fresh boot, then `CHECK` and nothing else) | 1908 B | none |
 
-Three things follow. **(1)** The floor is reached before the bench sends anything — the
-first shout is at t+15.5 s and that leg's first command goes out at t+46 s — so it is a
-**boot path**, not the calibration path, not the pre-dive walk, not the verdict edge.
-**(2)** It is not stable: 384 B, 592 B and 1908 B free on the same image, a spread of
-~1.5 KB, so something early in boot varies its control-task depth. **(3)** 384 B is
-below `stackwatch::kWarnFreeBytes` (512, `src/util/stackwatch.h`) — the firmware shouts,
-and `hw_accept.py`'s own row `stk= headroom >= 512` would fail that boot.
+What the probe says, metal, 2026-12-04 (all legs exit-graded, `logs/bootstack_*_20261204.log`):
+
+* The probe exploits one free property: `uxTaskGetStackHighWaterMark()` only ever
+  **falls** within a boot, so the first cycle it falls is the first moment the deepest
+  path in the machine's history ran, and the activity tag `main.cpp` held at that sample
+  brackets the branch. The sample is taken at the cycle top **before** the tag resets, so
+  the printed tag is the branch the previous iteration ended on — the first probe run
+  sampled after the reset and blamed `cycle:top` for everything, which is what fixed the
+  ordering (`test/test_bootstack` now pins the order, not just the presence, of the sites).
+* **Idle boot** (`logs/bootstack_idle_20261204.log`, 90 s, no traffic): floor **1520 B**,
+  every drop inside the first 0.4 s, none under the shout line, 0 shouts. So boot itself
+  is not the deep path — the original "it is a boot path" reading, made from `stk=`'s
+  once-per-5 s samples, was wrong.
+* **Deep-boot shape** (`logs/bootstack_cmds2_20261204.log`: CAL AIR in the gate at t+8 s,
+  CAL AIR after the gate at t+40 s, CHECK at t+70 s): floor **384 B**, 8 shouts, and the
+  staircase names the crossings — **592 B at t+8.1 s tagged `aircal:gate`** (0.5 s after
+  the console printed `cal air: REFUSED - cells still warming up`), and **384 B at
+  t+106.5 s tagged `predive:record+console`** (0.4 s after the pre-dive fire line). A
+  first run of the same shape (`logs/bootstack_cmds_20261204.log`, before the ordering
+  fix) put the 384 B drop 6 ms after `cal air: saved to flash` instead — so the deepest
+  set is **{the CAL AIR gate-refusal print, the CAL AIR save-to-flash, the pre-dive
+  record+console path}**, all command-branch console-printf/flash-write paths on the
+  control task, each reaching the same ~3.7 KB of its 4096 B.
+* **The join holds**: in every probe run the probe's floor equals the minimum `stk=` of
+  HB beats in the same window to the byte (1520/1520, 384/384), and the firmware's own
+  shout fires exactly when the staircase crosses 512 B. The two readers of
+  `stackwatch`'s task and the probe agree.
+* This also explains the 1908-vs-384 spread between the four boots above: the floor is a
+  function of **which command branches ran in that boot**. `TEST CELLS`-only and
+  `CHECK`-only boots never entered the CAL AIR branches, and stayed at 1908 B — the
+  earlier single-command attributions were right, and their negative is what forced the
+  probe.
 
 Why it matters here rather than being a number to note: this is the task that drives the
 solenoid pin and holds the fuse, this repo has already had a small-stack printf panic
 (the `%f` rule in AGENTS.md, enforced by `tools/float_audit.py`), and §1 P17 is an
-unsolicited panic at idle that left no dump. A control task booting with 384 B free is
-the same failure shape one notch closer.
+unsolicited panic at idle that left no dump. A control task reaching 384 B free — 12 bytes
+under a tenth of its stack — on an ordinary `CAL AIR` refusal is the same failure shape.
 
-**What would close it:** name the call. The cheap path is a bench env that samples
-`uxTaskGetStackHighWaterMark` per phase of `setup()` rather than only at HB, and a
-second run that walks `setup()`'s sensor/flash/web initialisation one step at a time —
-the attribution style that settled the `TEST CELLS`/`CHECK` question above. Then either
-move the deep call off the control task or raise its stack in `platformio.ini`'s task
-layout, which that file's comments say is load-bearing and is a PLAN.md decision.
-**Not proven, and deliberately not guessed:** which call costs the 1.5 KB.
+**What is proven:** which branches — the CAL AIR print/save paths and the pre-dive
+record+console path — cost the depth, on metal, tagged, with the probe-vs-`stk=` join
+agreeing. **What would close it:** the remedy decision, which is PLAN.md territory (its
+task layout is load-bearing): raise the control task's stack in `platformio.ini`, or move
+the console prints / flash writes of those three branches off the control task. The probe
+build is also now a standing tool: `bench_bootstack.py --selftest` is 14 fixtures, and its
+graded rows were mutation-checked in both directions (5 grader weakenings, all reddened,
+restores byte-identical). **Not proven:** which *callee* inside those branches is the
+single deepest frame — the tag is a bracket, not a call graph — and whether any *unrun*
+branch (fault paths, dive-time web off, web-on mid-dive traffic) goes deeper than 384 B.
 
-### P22 — a control cycle can outlive the pulse the rail fire witness brackets, and the beat that shows the gap cannot explain it
+### P22 — a control cycle can outlive the pulse the rail fire witness brackets, and the beat that shows the gap cannot explain it — **`rblind=` published on HB 2026-12-04 and metal-witnessed; the lost-window shape itself is still unobserved**
 
 **Opened 2026-12-04**, same driver. The fire witness is per-cycle by construction:
 ControlTask samples the rail, runs `Loop::cycle()`, writes the pin, and only then
@@ -2193,12 +2222,38 @@ toward an unproven PASS. What is unprotected is (a) the dive-time witness counte
 under-report, and (b) the loop itself: a 500-660 ms control period is a control period,
 whatever the watchdog budget tolerates.
 
-**What would close it:** publish `rblind=` after `rmax=` on HB (an append, same rule as
-every other field: existing clients untouched), so `pulses − rfires − rblind` becomes an
-identity a bench can grade; and meter the control period where it stretches — the beats
-that stretch are at boot and around flash writes, which points at LittleFS commits and
-the console's own blocking `printf` at 115200 rather than at the control math. Neither
-half has been measured against a call yet: **not proven**.
+**Update the same evening — half of the proposed closure shipped and was witnessed on
+metal.** `rblind=` (the `Rail::blind()` count: drive windows that closed with no sample
+inside them) is appended on HB after `rmax=`, append-only like every other field, and
+three graders own the tail: `soak_logger.py` folds it era-aware (a pre-`rblind=` line
+clears the value instead of carrying it forward, and `fire_pre_blind_lines` counts that
+era), `hw_accept.py` grades its presence on every fire tail plus two coherence rules
+(`pulses >= rfires+rmiss+rblind` per beat; `railstate=3` — never sensed — must report
+`rblind=0`), and `bench_airpoint_predive.py` grades the identity per beat on metal.
+Witnesses: `pio test -e native -e native_o2` **1060/1060** (new: a field-count test that
+walks HB's printf and refuses a format/argument mismatch, plus the append-order guard);
+`hw_accept --selftest` 0 failures, `bench_airpoint_predive --selftest` 0 failures
+(27+ fixtures incl. the honest P22 shape `rfires=6 rblind=3 pulses=9` that must PASS),
+`soak_logger --selftest` green across both wire eras; all new grader rows
+mutation-checked in both directions (12 weakenings, all reddened, restores byte-identical).
+**Metal** (`logs/airpoint_predive_20261204_rblind.log`, shipping image reflashed): every
+fire tail carries `rblind=`, the identity holds on every beat (`pulses=6 rfires=6
+rmiss=0 rblind=0`), the console's own fire line closes `3 delivered, 3 windows witnessed,
+0 never sampled` — so this run needed no blind credit, and `rblind=0` beside a healthy
+witness is the no-false-positive side of the field being proven. The leg still FAILs
+overall for its known unrelated reasons (the pre-dive stops at step 2's rail-rating
+refusal — `rmax=3155` mV, the un-metered divider, §1 P9; and `worst=` max 508 ms > the
+300 ms pulse, this item's own other half).
+
+**Still open:** the lost-window shape itself — a beat where `pulses > rfires+rblind` is
+an arithmetic impossibility now, so the next time drives vanish the beat will *say so by
+number*, but no capture has shown `rblind>0` yet; and metering where the control period
+stretches. The beats that stretch (445-662 ms, and 508 ms in the run just cited) cluster
+at boot and around flash writes, which points at LittleFS commits and the console's own
+blocking `printf` at 115200 rather than at the control math — and §1 P21's probe run
+lands on the same clusters from the other side (the deep console/flash branches and the
+stretched periods are the same sites). Neither half has been measured against a call
+yet: **not proven**.
 
 ## 2. The finding index
 
@@ -2254,8 +2309,8 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P19** (2026-12-04) | CAL AIR's air point died with every power cycle, so the reordered pre-dive's "is there a valid calibration?" was unanswerable — and a stored point is a new way for an unverified number to reach every ppO2 the machine votes and injects against | **built + host-graded; the metal leg and a discard path are open (§1 P19)** | versioned, checksummed record in NVS `cellcal`/`air`, save verified by reading it back through the same reader boot uses; the BELIEF rule is host-tested `cal::judgeAirPoint()` — all-or-nothing, the same floor that refuses to sample a deaf cell, four named refusals each carrying the deciding cell and reading. Four mutations (floor, corrupt raw, air reference, mask) reddened `test_cal` by 3/1/1/1 cases and the file came back byte-identical | §1 P19 |
 | the harness's own safety claim about `CAL O2 CONFIRM` went stale the day the air point became persistent | `web_probe.py` sent confirm unconditionally on the recorded reasoning "the arm is always refused on a cold board"; with a point on flash the arm succeeds and confirm starts enrichment, driving the valve on a bench with no chamber | **closed in the harness (2026-12-04)** | the phase asks the arm's real verdict (`CALO2,1` = armed) and holds the row back, reporting that pair NOT EVALUATED; `coverage_check` counts a deliberate skip as a hole rather than a pass; 4 new `--selftest` cases and 3 mutations reddening 7/8/2 cases, file restored byte-identical | §1 P19 |
 | **P20** (2026-12-04) | the solenoid pre-dive step answered "did the valve move" and "did ppO2 rise" with one verdict, so a bench with no chamber FAILed a provably healthy coil — metered: 3 pulses, 3 witnessed rail windows, `rmiss=0`, peaks 918-931 mV, still FAIL | **split shipped + host-graded; both fault sides owed on metal (§1 P20)** | FIRE step = pulses delivered + the rail's window arithmetic; the rise becomes a 6th step (`S_INJECT`) appended at `PRE,` field 7 with fields 1-5 and the passed bit untouched; the schedule (`predive::kOrder`) is separated from the addresses; planted `PRE,` answer lines in `hw_accept.py --selftest`, mutation-checked in both directions; the reordered run and the 8-field line witnessed on metal (`PRE,2,2,2,2,2,0,3`, fire tail 3/3/0/0) | §1 P20 |
-| **P21** (2026-12-04) | the control task boots with **384 B / 592 B** free on two of four captures and **1908 B** on two others — the floor is set inside the first 15 s, before any bench command, and 384 B is under the firmware's own 512 B shout line (`hw_accept`'s `stk=` row fails that boot) | **open; metered, not attributed** | `tools/bench_airpoint_predive.py` grades `stk=` from every beat and captures the `** stack low:` shout (an echo filter had been dropping it); two single-command attribution runs ruled out `TEST CELLS` and `CHECK` | §1 P21 |
-| **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat has no field that could say so, because `Rail::blind()` is not published on HB | **open; mechanism read from the code, not attributed to a call** | the FIRE step counts blind drives, so the pre-dive direction is a refusal rather than a false PASS; proposed closure is `rblind=` appended to HB plus metering where the period stretches | §1 P22 |
+| **P21** (2026-12-04) | the control task boots with **384 B / 592 B** free on two of four captures and **1908 B** on two others — 384 B is under the firmware's own 512 B shout line (`hw_accept`'s `stk=` row fails that boot) | **attributed 2026-12-04; remedy decision open (PLAN.md task layout)** | `tools/bench_bootstack.py` + `env:esp32_bootstack` (watermark-only-falls probe): idle boot floors at 1520 B with no drop after the first 0.4 s, and the deep-boot shape crosses **592 B tagged `aircal:gate`** (0.5 s after the CAL AIR refusal print) and **384 B tagged `predive:record+console`** — with the CAL AIR save-flash path reaching the same depth on a twin run. The 1908-vs-384 spread is which command branches a boot ran. Probe floor == HB `stk=` floor to the byte in both runs | §1 P21 |
+| **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04; the lost-window shape and the period-stretch metering open** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`) | §1 P22 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 
@@ -3851,6 +3906,7 @@ who has to catch the next one.
 | "under a storm shape the board's access point stops answering this PC" (§1 P14 as filed 2026-11-29, and its "nothing on the board says so") | the side that stopped answering is this PC's Wi-Fi: `iwlwifi` (Intel 9260) logged 209 `Microcode SW error` + `Queue … stuck for 10000 ms` restarts on 2026-11-29, each a ~10 s TCP blackout while the association and ICMP survive — which is also why the station counter kept claiming one station | §1 P16 |
 | a scan written inside the file it scans passed on the broken file | a whole-file `sed` over `tools/heap_fragment.py` replaced the imported `FIRMWARE_EXPORT_BLOCK` with the literal `65536` — which broke the rule that the ruler has one owner — and the tool's own scan, which was checking that same file, was rewritten by the same `sed` and reported **0 failures**; the leg still ran and graded memory against a retyped constant | the durable guard lives on the other side of the language boundary: `test/test_heapwatch` greps both bench tools and reddens if one stops importing the heap-tail regex, stops applying it, grows a `heapmin=(` regex of its own, or grades memory without `FIRMWARE_EXPORT_BLOCK`. Mutations X1/X3 are probed by that C++ test, not by the tool, and both reddened; the in-file scans that survived now build their needles at runtime so a scan cannot contain the code it looks for
 | "the 64 KiB coredump partition has seen exactly one crash since it was flashed — this one", and "a dump read from that partition is decodable against the ELF already on disk" (§1 P17's step 1, written 2026-12-02) | the read itself: the partition **outlives reflashes** (`pio upload` never writes `0x3f0000`), and the intact dump inside it names build `8ac1bbe42a35f2ee` in `ESP_CORE_DUMP_INFO` while the flashed app's own descriptor at `0x10020` names `07c296f1b8a2f13a` — a different build wrote it, and the Nov-30 crash's own write never started. Decoding that dump against the staged ELF would have produced a confidently wrong backtrace; espcoredump's app-SHA refusal is what caught the inference | §1 P17 |
+| "the [control-task stack] floor is reached before the bench sends anything … so it is a **boot path**" (§1 P21 as filed 2026-12-04, read off `stk=`'s once-per-5-s samples) | the probe build says the opposite on two legs: an idle boot floors at **1520 B** with every drop inside the first 0.4 s and no drop afterwards, while the deep crossings land **0.4–0.5 s after console answers** — 592 B tagged `aircal:gate` beside a CAL AIR gate refusal, 384 B tagged `predive:record+console`. And in the very capture the claim was filed from (`logs/airpoint_predive_20261204_run2.log`), the bench's CAL AIR-in-gate command went out at **t+6.0 s**, before the first shout at t+15.5 s — the "first command at t+46 s" was phase C; the phase-B send was in the same log the claim cited. The 5 s sampling window let a t+6 s event masquerade as boot | §1 P21 (attributed 2026-12-04) |
 
 
 ---

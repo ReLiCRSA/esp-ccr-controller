@@ -48,6 +48,7 @@
 #include "util/depthscale.h"
 #include "util/numfmt.h"
 #include "util/stackwatch.h"
+#include "util/bootstack.h"   // §1 P21 probe; compiles to nothing unless -DBOOTSTACK
 #include "util/warmup.h"
 #include "control/cellhist.h"
 #include "comms/uart2_task.h"
@@ -641,6 +642,19 @@ static void hudTask(void*) {
             // `pulses=` a witnessed claim instead of a count of commands:
             // pulses=3 next to rfires=3 rmiss=0 is the console saying the valve
             // was actually fed when it was commanded.
+            //   rblind= appended 2026-12-04 (docs/REVIEW.md §1 P22): windows that
+            //             closed with NO sample inside them — a drive shorter than
+            //             the control period, or a period longer than the drive
+            //             (metered: 445-662 ms beats beside INJ_PULSE_MS 300). A
+            //             blind window is neither a pass nor a fault: the node may
+            //             have come up fine and this task simply never looked.
+            //             Without this field the beat cannot explain its own
+            //             arithmetic — a capture ending `pulses=9 rfires=6 rmiss=0`
+            //             has three drives no field accounts for. With it,
+            //             `pulses >= rfires + rmiss + rblind` is an identity a
+            //             bench can grade, and a gap becomes a named quantity
+            //             instead of a discrepancy. Usefulness is an open question
+            //             (owner, 2026-12-04); the accounting is not.
             //
             // docs/REVIEW.md §1 P12, appended after railstate= on 2026-11-29:
             //   heap=     total free bytes at this beat.
@@ -687,7 +701,7 @@ static void hudTask(void*) {
                           " cfggen=%u/%u"
                           " railstate=%d"
                           " heap=%lu heapmin=%lu heapbig=%lu expref=%lu expab=%lu"
-                          " rfires=%u rmiss=%u rmax=%u\n",
+                          " rfires=%u rmiss=%u rmax=%u rblind=%u\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -714,7 +728,7 @@ static void hudTask(void*) {
                           (unsigned long)mem.largestBlock, (unsigned long)mem.exportRefusals,
                           (unsigned long)mem.exportAborts,
                           (unsigned)g_rail.fires(), (unsigned)g_rail.fireMisses(),
-                          (unsigned)g_rail.lastFireMaxMv());
+                          (unsigned)g_rail.lastFireMaxMv(), (unsigned)g_rail.blind());
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {
@@ -1000,6 +1014,10 @@ static void controlTask(void*) {
     pinMode(PIN_SOLENOID, OUTPUT);  // owned from here on; SAFE mode never gets here
     digitalWrite(PIN_SOLENOID, LOW);
     g_controlRunning = true;
+    // §1 P21 probe: the first sample of this task's own watermark, taken before
+    // any of its work. Every later drop is a path that ran AFTER this point.
+    BOOTSTACK_ACT("boot:entry");
+    BOOTSTACK_BEGIN();
 
     int64_t cycleStartUs = (int64_t)esp_timer_get_time();
     uint32_t next = millis() + CONTROL_TASK_PERIOD_MS;
@@ -1037,6 +1055,18 @@ static void controlTask(void*) {
     }
     for (;;) {
         stackwatch::sample(stackwatch::SLOT_CONTROL);
+        // Bench probe only (docs/REVIEW.md §1 P21, env:esp32_bootstack): the
+        // cycle ladder + activity tags that attribute the control task's stack
+        // floor. Nothing here exists in a shipping build. The sample goes
+        // BEFORE the tag is reset, on purpose: a deep branch shows its extra
+        // depth only on the NEXT iteration's watermark, so sampling first and
+        // still holding the previous iteration's tag means the printed tag is
+        // the last branch that iteration ended on — the drop reads as
+        // "somewhere after <tag N-1> and before this sample", a bracket around
+        // the named branch. Sampling after the reset would blame `cycle:top`
+        // for everything, which the 2026-12-04 first run proved.
+        BOOTSTACK_BEAT();
+        BOOTSTACK_ACT("cycle:top");
         const uint32_t now = millis();
         // Latch the warm-up verdict every cycle, while `now` is small and
         // monotone; the CAL AIR path below then never compares boot epochs.
@@ -1139,7 +1169,9 @@ static void controlTask(void*) {
         sd.railMisses = VRAIL_SENSE ? g_rail.fireMisses() : 0;
         sd.railBlind = VRAIL_SENSE ? g_rail.blind() : 0;
 
+        BOOTSTACK_ACT("cycle:loop");
         const ctrl::State st = g_loop->cycle(sd, now);
+        BOOTSTACK_ACT("cycle:fuse+pin");
 
         // The pin write goes through the fuse: after a trip, the desired
         // level from ANY logic path is refused and LOW is driven — a stalled
@@ -1215,9 +1247,14 @@ static void controlTask(void*) {
         // exits the iteration early (the only `continue` in this loop is above
         // the beginTx), so a staged batch never outlives the cycle that staged it.
         g_bridgeEvents.beginTx();
+        // Region default for the tail of the iteration: publish/plan/log work.
+        // Branch tags below override it only where the branch actually runs, so
+        // an idle branch never steals the attribution.
+        BOOTSTACK_ACT("cycle:publish+log");
 
         const uint32_t calTSec = (now - g_bridgeTel.diveStartMs) / 1000u;
         if (g_calAirRequest) {
+            BOOTSTACK_ACT("aircal:gate");
             g_calAirRequest = false;
             // The warm-up verdict is a LATCH, not a clock subtraction. The
             // original form (`now < PREDIVE_WARMUP_MS`) went true again for
@@ -1253,6 +1290,7 @@ static void controlTask(void*) {
             }
         }
         if (g_airCal.running()) {
+            BOOTSTACK_ACT("aircal:sample+flash");
             cal::AirCalInput ai;
             ai.diving = st.diveActive;
             ai.injecting = st.solenoid;
@@ -1294,6 +1332,7 @@ static void controlTask(void*) {
                 pt.mask = g_controlRules.presentMask;
                 pt.airBar = CAL_AIR_REF_BAR;
                 for (int i = 0; i < 3; i++) pt.raw[i] = a.rawAvg[i];
+                BOOTSTACK_ACT("aircal:save-flash");
                 if (comms::calstore::saveAirPoint(pt))
                     Serial.println("cal air: saved to flash — the next boot starts calibrated");
                 else
@@ -1329,6 +1368,7 @@ static void controlTask(void*) {
         // every outcome below reaches the wire too: `GET CALO2` for the
         // current state, `E,<t>,8,<code>` per verdict, and the surface record.
         if (g_calO2ArmRequest) {
+            BOOTSTACK_ACT("calo2:arm");
             g_calO2ArmRequest = false;
             g_o2Seq.setConfig(g_controlRules.calO2);  // one generation, at arm
             g_o2Seq.setAirCal(g_cellCal);             // the arm gate: an air point must exist
@@ -1344,6 +1384,7 @@ static void controlTask(void*) {
             }
         }
         if (g_calO2ConfirmRequest) {
+            BOOTSTACK_ACT("calo2:confirm");
             g_calO2ConfirmRequest = false;
             if (g_o2Seq.confirm(now)) {
                 Serial.println("cal o2: enriching - valve paced by the injector's own walls, "
@@ -1359,6 +1400,7 @@ static void controlTask(void*) {
         }
         if (g_o2Seq.state() == cal::O2State::ENRICHING ||
             g_o2Seq.state() == cal::O2State::SETTLING) {
+            BOOTSTACK_ACT("calo2:enrich+solve");
             // The air-cal rule applies to the span point too: a stale ADC must
             // not advance the window, and a tick with no fresh cells pauses
             // both the sampling AND the gas. The sequencer's wall-clock
@@ -1650,6 +1692,7 @@ static void controlTask(void*) {
         }
 
         if (preFail && !prevPreFail) {
+            BOOTSTACK_ACT("predive:record+console");
             uint16_t step = static_cast<uint16_t>(g_loop->prediveSeq().current());
             for (int s = 0; s < predive::S_COUNT; ++s)
                 if (g_loop->prediveStatus(static_cast<predive::Step>(s)) == predive::FAIL) {
@@ -1762,6 +1805,7 @@ static void controlTask(void*) {
             // (HB `logskip=`, rowgate.h says what a file reader can and cannot
             // tell).
             comms::diveLogRetryGrid();  // zero-wait retry of a deferred row
+            BOOTSTACK_ACT("dive:log+rows");
             // Same policy, surface records. A deferred verdict still gets its
             // console line when it lands — `surface: record <seq>` is the join
             // key the bench proves console↔file agreement on, and the seq only
@@ -2332,13 +2376,18 @@ void setup() {
                    "no check here has looked at the 12 V the valve runs on");
 #endif
 
-    xTaskCreatePinnedToCore(sensorTask,    "sensor",     4096, nullptr, 24, nullptr, 0);
-    xTaskCreatePinnedToCore(hudTask,       "hud",        4096, nullptr, 10, nullptr, 1);
-    xTaskCreatePinnedToCore(supervisorTask,"supervisor", 3072, nullptr, 25, nullptr, 0);
+    TaskHandle_t hSensor = nullptr, hHud = nullptr, hSup = nullptr, hControl = nullptr;
+    xTaskCreatePinnedToCore(sensorTask,    "sensor",     4096, nullptr, 24, &hSensor, 0);
+    xTaskCreatePinnedToCore(hudTask,       "hud",        4096, nullptr, 10, &hHud, 1);
+    xTaskCreatePinnedToCore(supervisorTask,"supervisor", 3072, nullptr, 25, &hSup, 0);
+    BOOTSTACK_CREATOR("sensor", 4096, hSensor != nullptr);
+    BOOTSTACK_CREATOR("hud", 4096, hHud != nullptr);
+    BOOTSTACK_CREATOR("supervisor", 3072, hSup != nullptr);
     // The controller owns the valve, so it is created last and only when the
     // boot is clean: SAFE mode never starts it, and the pin stays pulled down.
     if (!forceSafe) {
-        xTaskCreatePinnedToCore(controlTask, "control", 4096, nullptr, 22, nullptr, 1);
+        xTaskCreatePinnedToCore(controlTask, "control", 4096, nullptr, 22, &hControl, 1);
+        BOOTSTACK_CREATOR("control", 4096, hControl != nullptr);
     } else {
         g_controlRunning = false;
     }

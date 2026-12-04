@@ -84,7 +84,7 @@ HB_RE = re.compile(
     # "was the valve actually fed when it was commanded" instead of trusting
     # pulses=; a line with railstate= but no tail is pre-re-spec firmware, and
     # the soak says how long that was true (rail_pre_fire_lines).
-    r"(?:.*? rfires=(\d+) rmiss=(\d+) rmax=(\d+))?"
+    r"(?:.*? rfires=(\d+) rmiss=(\d+) rmax=(\d+)(?: rblind=(\d+))?)?"
 )
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
@@ -161,14 +161,24 @@ def apply_hb(m, stats) -> dict:
     # valve fed when it was commanded". rmiss is watched as a MAX: one window
     # under the pull-in line anywhere in 24 h is a fact the summary has to
     # surface, not one line in 17 000.
+    #   group 24 (2026-12-04, docs/REVIEW.md §1 P22): `rblind=`, windows that
+    # closed with no sample inside them — a drive shorter than the control
+    # period. Optional for the same reason the other tails are: a soak that
+    # straddles that reflash must keep reading, and a pre-rblind line CLEARS
+    # the key rather than carrying a stale count forward.
     fires, misses, rmax = m.group(21), m.group(22), m.group(23)
     if railstate is not None and fires is None:
         stats["rail_pre_fire_lines"] += 1
     elif fires is not None:
         last["rfires"], last["rmiss"], last["rmax"] = (int(fires), int(misses),
                                                        int(rmax))
+        last["rblind"] = int(m.group(24)) if m.group(24) is not None else None
+        if m.group(24) is None:
+            stats["fire_pre_blind_lines"] += 1
         stats["max_rmiss"] = max(stats["max_rmiss"], int(misses))
         stats["max_rmax"] = max(stats["max_rmax"], int(rmax))
+        if m.group(24) is not None:
+            stats["max_rblind"] = max(stats["max_rblind"], int(m.group(24)))
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -317,7 +327,7 @@ def selftest() -> int:
         "rail_fire_lines": 0, "rail_overvolt_lines": 0, "rail_unseen_lines": 0,
         "rail_stuck_lines": 0,
         "rail_pre_batch_e_lines": 0, "rail_pre_fire_lines": 0,
-        "max_rmiss": 0, "max_rmax": 0,
+        "max_rmiss": 0, "max_rmax": 0, "max_rblind": 0, "fire_pre_blind_lines": 0,
         "heap_pre_p12_lines": 0, "heap_pre_p15_lines": 0, "heap_min_free": None,
         "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
         "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
@@ -337,7 +347,7 @@ def selftest() -> int:
                "mode=0 pulses=4 sol=0 ctrl=1 stk=1408 u2stk=1536 worst=45 "
                "logskip=0 surfskip=0 contskip=0 cfggen=4/4 railstate={r}"
                " heap=181234 heapmin=96000 heapbig=70000 expref=0 expab=0"
-               " rfires={f} rmiss={mi} rmax={mx}")
+               " rfires={f} rmiss={mi} rmax={mx}{blind}")
     shapes = [("3", "rail_unseen_lines"), ("0", None), ("1", "rail_fire_lines"),
               ("2", "rail_overvolt_lines")]
     stats = copy.deepcopy(base_stats)
@@ -366,7 +376,8 @@ def selftest() -> int:
     # in one line is a fact the summary has to be able to surface.
     stats["hb_lines"] += 1
     fixtures += 1
-    m = HB_RE.match(hb_fire.format(r="4", f="7", mi="2", mx="912"))
+    m = HB_RE.match(hb_fire.format(r="4", f="7", mi="2", mx="912",
+                                   blind=" rblind=3"))
     if not m:
         fails.append("post-re-spec line (no vrail=, fire tail) did not match HB_RE")
     else:
@@ -377,9 +388,31 @@ def selftest() -> int:
             fails.append("a line with no vrail= reported one anyway")
         if (last.get("rfires"), last.get("rmiss"), last.get("rmax")) != (7, 2, 912):
             fails.append(f"fire tail not folded into last_stats: {last}")
+        if last.get("rblind") != 3:
+            fails.append(f"rblind= tail not folded into last_stats: {last}")
         if stats["max_rmiss"] != 2 or stats["max_rmax"] != 912:
             fails.append(f"fire maxima drifted: {stats['max_rmiss']}/"
                          f"{stats['max_rmax']}")
+        if stats["max_rblind"] != 3:
+            fails.append(f"max_rblind drifted: {stats['max_rblind']}")
+    # A fire tail WITHOUT rblind= is an image from before 2026-12-04 (§1 P22):
+    # it must still parse, it must count as pre-blind rather than as blind=0, and
+    # it must CLEAR last_stats' rblind rather than carry the previous beat's
+    # count forward across the reflash.
+    stats["hb_lines"] += 1
+    fixtures += 1
+    m = HB_RE.match(hb_fire.format(r="0", f="7", mi="2", mx="912", blind=""))
+    if not m:
+        fails.append("fire tail without rblind= (pre-P22 image) did not match HB_RE")
+    else:
+        last = apply_hb(m, stats)
+        if last.get("rfires") != 7:
+            fails.append(f"pre-blind fire tail lost its counters: {last}")
+        if "rblind" in last and last["rblind"] is not None:
+            fails.append(f"pre-blind line carried a stale rblind forward: {last}")
+        if stats["fire_pre_blind_lines"] != 1:
+            fails.append(f"pre-blind fire lines miscounted: "
+                         f"{stats['fire_pre_blind_lines']} of 1")
     # the straddle: a pre-batch-E line after a rail line clears the keys
     stats["hb_lines"] += 1
     fixtures += 1
@@ -714,6 +747,12 @@ def main() -> int:
         "rail_pre_fire_lines": 0,  # rail verdict there, fire tail not yet appended
         "max_rmiss": 0,            # most windows that missed the pull-in line
         "max_rmax": 0,             # highest judged window peak, pin mV
+        # docs/REVIEW.md §1 P22, appended 2026-12-04: `rblind=` — windows that
+        # closed with NO sample inside them, i.e. a drive this task never looked
+        # at because the control period outlived the pulse. Watched as a MAX for
+        # the same reason rmiss is: one un-witnessed drive in 24 h is a fact.
+        "max_rblind": 0,
+        "fire_pre_blind_lines": 0,  # fire tail there, rblind= not yet appended
         # Memory (docs/REVIEW.md §1 P12). heap_floor is the board's own floor for
         # the whole boot; heap_min_free/heap_min_block are the SOAK's minima over
         # the beats it saw, and heap_min_block is the one that decides whether a
@@ -879,8 +918,8 @@ def main() -> int:
           f"rail(fire/overvolt/unseen/stuck/pre-fire)={stats['rail_fire_lines']}/"
           f"{stats['rail_overvolt_lines']}/{stats['rail_unseen_lines']}/"
           f"{stats['rail_stuck_lines']}/{stats['rail_pre_fire_lines']} "
-          f"railwindows(missmax/peakmax)={stats['max_rmiss']}/"
-          f"{stats['max_rmax']}mV -> {sum_path}")
+          f"railwindows(missmax/peakmVmax/blindwindowsmax)={stats['max_rmiss']}/"
+          f"{stats['max_rmax']}mV/{stats['max_rblind']} -> {sum_path}")
     print(f"[soak] {stats['heap_note']}")
     print(f"[soak] {stats['capture_note']}")
     if "i2c_note" in stats:

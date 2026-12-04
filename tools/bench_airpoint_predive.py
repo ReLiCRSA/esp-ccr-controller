@@ -72,7 +72,8 @@ PRE = re.compile(r"^PRE,(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)(?:,(\d+))?$")
 CELLS = re.compile(r"^CELLS,(\d+),([0-7]{3}),([0-7]{3}),(\d+)")
 RECORD = re.compile(r"surface: record (\d+) id (\d+)")
 EV_CAL = re.compile(r"^E,\d+,7,(\d+)")
-HB_RAIL = re.compile(r"pulses=(\d+).*?railstate=(\d+).*?rfires=(\d+) rmiss=(\d+) rmax=(\d+)")
+HB_RAIL = re.compile(r"pulses=(\d+).*?railstate=(\d+).*?rfires=(\d+) rmiss=(\d+) "
+                     r"rmax=(\d+)(?: rblind=(\d+))?")
 HB_CYCLE = re.compile(r"stk=(\d+) u2stk=(\d+) worst=(\d+)")
 W = ["pending", "running", "PASS", "FAIL"]
 FIRE_MIN_MV = 800      # VRAIL_FIRE_MIN_MV in include/config/defaults.h
@@ -257,6 +258,26 @@ def grade(ev):
       and int(hb.group(3)) >= 3 and int(hb.group(4)) == 0
       and int(hb.group(5)) >= FIRE_MIN_MV,
       f"last HB rail tail: {hb.groups() if hb else 'no HB line with railstate='}")
+    # The four-counter accounting (§1 P22). `rblind=` — windows that closed with
+    # no sample inside them — is appended after rmax= so a beat can explain a
+    # pulses/rfires gap instead of just showing one. Graded on EVERY beat, not
+    # just the last: the impossible shape (more witnessed windows than commanded
+    # pulses) is a counter bug, and a counter bug is not curable at the tail.
+    no_blind = [l for l in ev.hb if "rfires=" in l and "rblind=" not in l]
+    g("E every fire tail carries the appended rblind= field",
+      ev.hb and not no_blind,
+      f"{len(no_blind)} beat(s) with rfires= and no rblind=: "
+      f"{no_blind[:1]}")
+    bad_acct = []
+    for l in ev.hb:
+        hm = HB_RAIL.search(l)
+        if hm and hm.group(6) is not None:
+            p, f_, mi, bl = (int(hm.group(1)), int(hm.group(3)),
+                             int(hm.group(4)), int(hm.group(6)))
+            if f_ + mi + bl > p:
+                bad_acct.append((p, f_, mi, bl))
+    g("E and pulses >= rfires + rmiss + rblind on every beat",
+      not bad_acct, f"impossible accounting: {bad_acct[:3]}")
     # Two things the rail witness quietly depends on, metered on this bench on
     # 2026-12-04: the witness brackets the pin level ONCE PER CONTROL CYCLE, so a
     # cycle longer than the pulse can close no window at all (471 ms and 660 ms
@@ -446,11 +467,13 @@ def run_live(args):
             log.write(f"# hb: t+{t:6.1f}s " if t is not None else "# hb: ")
             log.write(f"pulses={r.group(1)} stk={c.group(1)} u2stk={c.group(2)} "
                       f"worst={c.group(3)} railstate={r.group(2)} rfires={r.group(3)} "
-                      f"rmiss={r.group(4)} rmax={r.group(5)}\n")
+                      f"rmiss={r.group(4)} rmax={r.group(5)} "
+                      f"rblind={r.group(6) if r.group(6) is not None else 'n/a'}\n")
     for tag, rows in (("console-cal", ev.calair_console), ("console-predive", ev.predive_console),
                       ("wire-calair", ev.calair_wire), ("stack-shout", ev.shouts),
                       ("hb-rail", [l for l in ev.hb if "rfires=" in l
-                                   and not l.rstrip().endswith("rfires=0 rmiss=0 rmax=0")]),
+                                   and not l.rstrip().endswith("rfires=0 rmiss=0 rmax=0")
+                                   and not l.rstrip().endswith("rfires=0 rmiss=0 rmax=0 rblind=0")]),
                       ("surface", [f"record {s} id {i}" for s, i in ev.surface])):
         for r in rows:
             log.write(f"# {tag}: {r}\n")
@@ -479,7 +502,7 @@ def _fixture():
     ] + [f"HB st=0 c0=1561 c1=1588 c2=1592 fresh=111 vote=0.210 sp=0.40 al=0x0000 "
          f"mode=0 pulses={i} stk=1908 u2stk=3900 worst=5 cfggen=1/1 railstate=0 "
          f"heap=143000 heapmin=140000 "
-         f"heapbig=98000 expref=0 expab=0 rfires=0 rmiss=0 rmax=0" for i in range(12)]
+         f"heapbig=98000 expref=0 expab=0 rfires=0 rmiss=0 rmax=0 rblind=0" for i in range(12)]
     for ln in boot1:
         parse_console(ln, ev, "boot1", "A")
     for ln in ["cal air: REFUSED - cells still warming up (24 s left)"]:
@@ -500,7 +523,7 @@ def _fixture():
               f"pulses={i} stk=1908 u2stk=3900 worst=5 cfggen=1/1 railstate=0 "
               f"heap=141000 heapmin=139000 "
               f"heapbig=97000 expref=0 expab=0 rfires={i} rmiss=0 "
-              f"rmax={925 if i else 0}" for i in range(12)]
+              f"rmax={925 if i else 0} rblind=0" for i in range(12)]
     for ln in boot2:
         parse_console(ln, ev, "boot2", "D")
     for ln in ["pre-dive fire: 3 pulse(s) delivered, 3 rail drive window(s) witnessed, "
@@ -625,6 +648,20 @@ def selftest():
     expect("an HB beat that witnessed a missed drive reddens the rail-counters row",
            not n["E and the HB beat's own counters say the same: pulses delivered, "
                  "windows judged, 0 missed, peak over the pull-in line"])
+
+    ev = _fixture()
+    ev.hb = [l.replace(" rblind=0", "") for l in ev.hb]   # the field edited back out
+    n = _names(grade(ev))
+    expect("a fire tail with rblind= edited out is caught, not read as blind=0",
+           not n["E every fire tail carries the appended rblind= field"])
+
+    ev = _fixture()
+    # index 16 = boot 2's beat at pulses=4 / rfires=4 (boot 1's 12 beats come first)
+    ev.hb[16] = ev.hb[16].replace("rfires=4 rmiss=0 rmax=925 rblind=0",
+                                  "rfires=9 rmiss=0 rmax=925 rblind=3")
+    n = _names(grade(ev))
+    expect("more witnessed windows than commanded pulses reddens the accounting row",
+           not n["E and pulses >= rfires + rmiss + rblind on every beat"])
 
     ev = _fixture()
     # the exact harness bug this leg found: HB's rail tail is the LAST field, so a

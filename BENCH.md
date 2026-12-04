@@ -3220,6 +3220,75 @@ the console and wire lines it collected; the exit code is the verdict
       sentence, not re-seed) needs a fitted cell under 1152 counts; and the
       below-512 B boot needs a name on the call that costs the 1.5 KB.
 
+## 2026-12-04 evening — `rblind=` on the beat, and the P21 probe naming its branches
+
+Two closures, one wire field and one bench probe, both witnessed on metal the
+same day. Ports named first with `tools/port_id.py --listen 4` (console
+`/dev/ttyUSB0`, bridge `/dev/ttyACM1`, no `soak_logger` running).
+
+- [x] **`rblind=` published on HB after `rmax=` (§1 P22's field)** — the
+      counter `Rail::blind()` (drive windows that closed with no sample inside
+      them) now rides every fire tail, so `pulses >= rfires + rmiss + rblind` is
+      a gradeable identity instead of a gap with no name. Append-only: the
+      field goes after `rmax=` so pre-change captures still parse. Three
+      graders took it: `soak_logger.py` (optional group 24, era-aware — a
+      pre-`rblind=` line clears rather than carries, `fire_pre_blind_lines`
+      counts that era, summary prints `blindmax`), `hw_accept.py` (presence on
+      every fire tail, the identity per beat, and `railstate=3 ⇒ rblind=0`;
+      honest-run fixture count 13 → 14) and `bench_airpoint_predive.py`
+      (per-beat identity row + per-beat `# hb:` dump). Witnesses:
+      `pio test -e native -e native_o2` **1060/1060** — including a new
+      `test_heapwatch` case that walks HB's printf format and its argument
+      list and refuses a varargs mismatch, and an append-order guard —
+      plus `--selftest` green on all three tools (the honest P22 shape
+      `rfires=6 rblind=3 pulses=9` must PASS, and it does). All ten new
+      grader rows mutation-checked **both directions**
+      (`/tmp/opencode/mutate_rblind_p21.py`: weaken the grader → selftest
+      exit 1; restore byte-identical (`restored_identical=True`) → exit 0;
+      12 mutations, 0 problems). **Metal**, shipping image reflashed:
+      `logs/airpoint_predive_20261204_rblind.log` — every fire tail carries
+      `rblind=`, the identity holds on every beat (`pulses=6 rfires=6
+      rmiss=0 rblind=0`), the fire line closes `3 delivered, 3 windows
+      witnessed, 0 never sampled`. The leg exits 1 for its known unrelated
+      halves (step-2 rail-rating refusal at `rmax=3155` mV — the un-metered
+      divider, §1 P9; `worst=` 508 ms > 300 ms — §1 P22's other half; steps
+      4-5 unreachable behind step 2). No capture has shown `rblind>0` yet:
+      the field's zero-side honesty is witnessed, its nonzero side is host
+      fixtures only so far.
+
+- [x] **§1 P21 attributed: `env:esp32_bootstack` + `tools/bench_bootstack.py`**
+      — the probe exploits the fact that `uxTaskGetStackHighWaterMark()` only
+      ever falls within a boot, so the FIRST cycle it falls names (by activity
+      tag) the branch that ran; the tag vocabulary is pinned by
+      `test/test_bootstack` (6 cases, both native envs), which also calls the
+      probe's own header-only decision table `bootstack::step()` — the graded
+      code and the running code are the same code — and pins the site ORDER
+      (sample before the tag resets, or every drop reads `cycle:top`) and the
+      fact that `-DBOOTSTACK` exists in exactly one env, the probe env, never
+      the shipping one. Metal, probe image flashed to the console port:
+      `logs/bootstack_idle_20261204.log` (90 s idle boot: 11 checks 0 failures,
+      floor **1520 B**, all drops inside the first 0.4 s, 0 shouts — boot is
+      NOT the deep path) and `logs/bootstack_cmds2_20261204.log` (CAL AIR in
+      gate, CAL AIR after gate, CHECK: 11 checks 0 failures, floor **384 B**,
+      8 shouts, crossings **592 B tagged `aircal:gate`** at t+8.1 s and
+      **384 B tagged `predive:record+console`** at t+106.5 s). A first run of
+      the same shape (`logs/bootstack_cmds_20261204.log`, before the site-order
+      fix) put the 384 B crossing 6 ms after `cal air: saved to flash` — so
+      the deep set is the CAL AIR print/save paths and the pre-dive
+      record+console path, and the 1908-vs-384 boot-to-boot spread is simply
+      which command branches a boot ran. In both probe runs the probe's floor
+      equals HB's minimum `stk=` **to the byte** (1520/1520, 384/384) and the
+      firmware's shout fires exactly across the 512 B crossing.
+      `bench_bootstack.py --selftest` is 14 fixtures; five of its graded rows
+      mutation-checked both directions (see the same mutation log). The probe
+      build was reflashed back to `env:esp32` afterwards (float_audit clean
+      on the upload gate) — probe runs are attribution traces, NOT control-
+      period measurements: the probe prints on the control task it measures.
+      Still owed: the remedy decision (raise the control task's stack in
+      `platformio.ini` vs move those three branches' console/flash work off
+      it — a PLAN.md call), and which *callee* inside the tagged branches is
+      the deepest frame.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

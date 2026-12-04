@@ -45,6 +45,7 @@
 #include <unity.h>
 
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -380,7 +381,7 @@ void test_the_console_beat_appends_the_heap_fields() {
     TEST_ASSERT_TRUE(rail != std::string::npos);
     const std::string tail = main.substr(rail, 400);
     for (const char* f : {"heap=%lu", "heapmin=%lu", "heapbig=%lu", "expref=%lu",
-                          "expab=%lu", "rfires=%u rmiss=%u rmax=%u"})
+                          "expab=%lu", "rfires=%u rmiss=%u rmax=%u rblind=%u"})
         TEST_ASSERT_MESSAGE(tail.find(f) != std::string::npos,
                             (std::string("HB no longer carries ") + f +
                              ": the trace a soak reads is gone").c_str());
@@ -390,6 +391,10 @@ void test_the_console_beat_appends_the_heap_fields() {
     TEST_ASSERT_TRUE(tail.find("heapbig=%lu") < tail.find("expref=%lu"));
     TEST_ASSERT_TRUE(tail.find("expref=%lu") < tail.find("expab=%lu"));
     TEST_ASSERT_TRUE(tail.find("expab=%lu") < tail.find("rfires=%u"));
+    // §1 P22 (2026-12-04): rblind= is APPENDED after rmax=, not slipped inside
+    // the existing triple — a soak straddling this flash reads both eras, and the
+    // old three-counter order is what every pre-P22 line still holds.
+    TEST_ASSERT_TRUE(tail.find("rfires=%u rmiss=%u rmax=%u") < tail.find("rblind=%u"));
     // The beat must take a sample, and the device read must be the block a
     // big malloc would have come from — MALLOC_CAP_DEFAULT is what std::malloc
     // uses, which is what §1 P13's legs measured against the export block.
@@ -401,6 +406,76 @@ void test_the_console_beat_appends_the_heap_fields() {
                         "the biggest block is being read from a capability other than "
                         "MALLOC_CAP_DEFAULT: that is not the block std::malloc — and the "
                         "export routes — would get");
+}
+
+// An appended field is where a format/argument mismatch actually lands: this is
+// an untyped varargs call, so forgetting one argument when `rblind=%u` was added
+// (§1 P22, 2026-12-04) prints garbage or the wrong counter, on the target only,
+// where no host test is running. The compiler will not catch it here —
+// Serial.printf is not printf()-attributed — so the count is graded in source.
+void test_the_beat_prints_as_many_fields_as_it_passes_arguments() {
+    const std::string main = readFile("src/main.cpp");
+    const size_t at = main.find("Serial.printf(\"HB st=");
+    TEST_ASSERT_TRUE_MESSAGE(at != std::string::npos,
+                             "cannot locate the HB beat's printf in src/main.cpp");
+    // The format is a run of adjacent string literals; it ENDS at the literal
+    // that carries the escaped newline, i.e. at the sequence  \n"  written in the
+    // source. Do not scan for `)` or `);` instead: the format itself contains
+    // parentheses, so those searches stop in the middle of the format.
+    const size_t fmtEnd = main.find("\\n\"", at);
+    TEST_ASSERT_TRUE_MESSAGE(fmtEnd != std::string::npos,
+                             "the beat's format no longer ends with a literal newline: "
+                             "this test locates it by that, so update it deliberately");
+    const std::string fmt = main.substr(at, fmtEnd - at + 3);
+    int specs = 0;
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        if (fmt[i] != '%') continue;
+        if (i + 1 >= fmt.size()) break;
+        if (fmt[i + 1] == '%') { ++i; continue; }   // a literal percent, not a field
+        // Skip the conversion's flags, width and length modifier: `%04x` and
+        // `%lu` are ONE field each, and counting `%04x` as two — or rejecting
+        // `%lu` because its conversion letter is not the first letter after the
+        // percent — would make this test lie about the beat.
+        size_t j = i + 1;
+        while (j < fmt.size() && (strchr("-+ #0", fmt[j]) || isdigit(static_cast<unsigned char>(fmt[j]))))
+            ++j;
+        while (j < fmt.size() && strchr("lhjzt", fmt[j])) ++j;
+        TEST_ASSERT_MESSAGE(j < fmt.size(), "the beat format ends inside a conversion");
+        TEST_ASSERT_MESSAGE(strchr("dusfxX", fmt[j]),
+                            (std::string("the beat format carries an unrecognised "
+                                         "conversion at '%") + fmt.substr(i + 1, j - i) +
+                             "': this counter cannot tell what the field prints").c_str());
+        ++specs;
+        i = j;
+    }
+    // Arguments: everything between the parentheses of THIS call. The format is
+    // the first element, so the number of top-level commas equals the number of
+    // conversions: one comma before each argument. Nested calls inside the
+    // argument list — `numfmt::fixed(vb, sizeof vb, g_battery.volts(), 2)`,
+    // `static_cast<int>(...)` — carry their own commas, so the walk tracks paren
+    // depth and only counts commas at depth zero.
+    const size_t open = main.find('(', at);
+    size_t depth = 0, argsEnd = std::string::npos;
+    for (size_t i = open; i < main.size(); ++i) {
+        if (main[i] == '(') ++depth;
+        else if (main[i] == ')') {
+            --depth;
+            if (depth == 0) { argsEnd = i; break; }
+        }
+    }
+    TEST_ASSERT_TRUE(argsEnd != std::string::npos);
+    const std::string arglist = main.substr(open + 1, argsEnd - open - 1);
+    int commas = 0;
+    depth = 0;
+    for (char c : arglist) {
+        if (c == '(') ++depth;
+        else if (c == ')') --depth;
+        else if (c == ',' && depth == 0) ++commas;
+    }
+    TEST_ASSERT_EQUAL_MESSAGE(specs, commas,
+                              "HB's format fields and its argument list no longer match: "
+                              "a varargs printf prints the wrong number in silence, and "
+                              "the bench reads it as a real measurement");
 }
 
 // The web layer must not grow its own minimum again. It had one, exported a
@@ -511,6 +586,7 @@ int main() {
     RUN_TEST(test_the_export_block_is_a_ruler_that_no_route_allocates);
     RUN_TEST(test_a_refused_export_samples_before_it_counts);
     RUN_TEST(test_the_console_beat_appends_the_heap_fields);
+    RUN_TEST(test_the_beat_prints_as_many_fields_as_it_passes_arguments);
     RUN_TEST(test_the_web_layer_samples_and_does_not_own_a_minimum);
     RUN_TEST(test_the_bench_parsers_know_the_new_fields);
     RUN_TEST(test_the_protocol_document_publishes_the_line);

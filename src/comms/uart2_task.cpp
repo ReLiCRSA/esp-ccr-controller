@@ -28,6 +28,7 @@
 
 #include "comms/session.h"
 #include "util/stackwatch.h"
+#include "util/bootstack.h"   // §1 P21 probe; compiles to nothing unless -DBOOTSTACK
 #include "comms/uart_proto.h"
 #include "config/pins.h"
 
@@ -89,8 +90,11 @@ void uart2Task(void*) {
 
 bool startUart2Task() {
     if (!session().ready()) return false;
-    return pdTRUE == xTaskCreatePinnedToCore(uart2Task, "uart2", 6144, nullptr, 12,
-                                             nullptr, 1);
+    TaskHandle_t hUart2 = nullptr;
+    const bool ok = pdTRUE == xTaskCreatePinnedToCore(uart2Task, "uart2", 6144, nullptr, 12,
+                                                      &hUart2, 1);
+    BOOTSTACK_CREATOR("uart2", 6144, hUart2 != nullptr);
+    return ok;
 }
 
 } // namespace comms

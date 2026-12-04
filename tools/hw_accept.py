@@ -450,7 +450,8 @@ HB_RAIL_RE = re.compile(r"railstate=(\d)")
 # pulses=N beside rfires=N rmiss=0 says the valve was fed when it was commanded;
 # without the tail, pulses= is again a count of commands with no witness of
 # flow, which is the §1 P9 defect stated exactly.
-HB_FIRE_RE = re.compile(r"rfires=(\d+) rmiss=(\d+) rmax=(\d+)")
+HB_FIRE_RE = re.compile(r"rfires=(\d+) rmiss=(\d+) rmax=(\d+)(?: rblind=(\d+))?")
+HB_PULSES_RE = re.compile(r"\bpulses=(\d+)")
 
 # docs/REVIEW.md §1 P12, appended after railstate= under the same append-only
 # rule. `heap` is free bytes at the beat, `heapmin` the lowest free this boot has
@@ -2848,14 +2849,17 @@ def grade_watch(lines, boot_lines=None, cal_lines=None):
 
     # Batch E: the coil rail (see HB_RAIL_RE for why the VALUE is not graded).
     rail = []          # (railstate, line index)
-    fire = {}          # line index -> (rfires, rmiss, rmax)
+    fire = {}          # line index -> (rfires, rmiss, rmax, rblind or None, pulses)
     for i, l in enumerate(list(lines) + list(boot_lines or [])):
         m = HB_RAIL_RE.search(l)
         if m:
             rail.append((int(m.group(1)), i))
             f = HB_FIRE_RE.search(l)
             if f:
-                fire[i] = (int(f.group(1)), int(f.group(2)), int(f.group(3)))
+                pm = HB_PULSES_RE.search(l)
+                fire[i] = (int(f.group(1)), int(f.group(2)), int(f.group(3)),
+                           int(f.group(4)) if f.group(4) is not None else None,
+                           int(pm.group(1)) if pm else None)
     if not rail:
         checks.append(("HB reports the coil rail verdict (railstate=)", False,
                        "no railstate= in any HB line: the 12 V the valve actually runs "
@@ -2898,6 +2902,34 @@ def grade_watch(lines, boot_lines=None, cal_lines=None):
                        "rfires= counts judged windows but rmax=0: a window that "
                        "was judged and never sampled cannot both exist and be a "
                        "pass"))
+        # §1 P22 (2026-12-04): `rblind=` — windows that closed with no sample
+        # inside them. Appended AFTER rmax=, so the same two questions apply as
+        # for every other tail: is the field there at all, and do the four
+        # counters add up to something the pulse count can cover?
+        no_blind = [i for rs, i in rail if i in fire and fire[i][3] is None]
+        checks.append((f"fire tails carry the rblind= field "
+                       f"({len(no_blind)} without)",
+                       not no_blind,
+                       "the fire tail stops at rmax=: drives the witness never "
+                       "looked at are unaccounted again, and the beat cannot "
+                       "explain its own pulses/rfires gap (§1 P22)"))
+        over = [i for i in fire
+                if fire[i][4] is not None
+                and fire[i][0] + fire[i][1] + (fire[i][3] or 0) > fire[i][4]]
+        checks.append((f"pulses= covers rfires+rmiss+rblind "
+                       f"({len(over)} impossible lines)",
+                       not over,
+                       "the rail witnessed more drive windows than the chain ever "
+                       "commanded on the same beat: two counters of one event are "
+                       "counting different machines"))
+        blind_unseen = [(rs, i) for rs, i in rail
+                        if rs == 3 and i in fire and (fire[i][3] or 0) > 0]
+        checks.append((f"not-sensed rail reports no blind windows "
+                       f"({len(blind_unseen)} lying lines)",
+                       not blind_unseen,
+                       "railstate=3 says this build never reads the pin while "
+                       "rblind= counts windows it failed to sample: the two "
+                       "halves of one field contradict each other"))
     return checks
 
 
@@ -2915,10 +2947,10 @@ def selftest_control_margin():
     silence). Each must redden the check named for it.
     """
     def hb(worst, lskip, sskip, cont=0, tail="stk=1408 u2stk=1536", cfggen="cfggen=4/4",
-           rail="railstate=3", fire="rfires=0 rmiss=0 rmax=0"):
+           rail="railstate=3", fire="rfires=0 rmiss=0 rmax=0 rblind=0", pulses=4):
         return (f"HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=0 "
                 f"rec=0 vbat=12.40 stale=0 batlow=0 vote=1.320 sp=1.30 "
-                f"al=0x0000 mode=0 pulses=4 sol=0 ctrl=1 {tail}"
+                f"al=0x0000 mode=0 pulses={pulses} sol=0 ctrl=1 {tail}"
                 + (f" worst={worst} logskip={lskip} surfskip={sskip} contskip={cont}"
                    if worst is not None else "")
                 + (f" {cfggen}" if cfggen else "")
@@ -2931,7 +2963,8 @@ def selftest_control_margin():
         keep = ("worst=", "logskip=", "surfskip=", "contskip=", "cfggen=",
                 "(worst=)", "(logskip=)", "(surfskip=)", "(contskip=)",
                 "railstate=", "(railstate=)", "(rfires=)", "fire witness",
-                "judged windows", "miss counted", "recorded a peak")
+                "judged windows", "miss counted", "recorded a peak",
+                "rblind=", "pulses= covers", "blind windows")
         return [c for c in checks if any(s in c[0] for s in keep)]
 
     cases = [
@@ -2984,34 +3017,53 @@ def selftest_control_margin():
          "rail beats carry the fire witness tail"),
         ("a sensed, witnessed-good rail: the honest fitted-build line passes",
          [hb(45, 0, 0, rail="railstate=0",
-             fire="rfires=12 rmiss=0 rmax=950")], None),
+             fire="rfires=12 rmiss=0 rmax=950 rblind=0", pulses=12)], None),
         ("railstate=4 is published now: stuck-high is nameable, not out of range",
          [hb(45, 0, 0, rail="railstate=4",
-             fire="rfires=0 rmiss=0 rmax=0")], None),
+             fire="rfires=0 rmiss=0 rmax=0 rblind=0")], None),
         ("railstate outside the published range: a verdict the firmware cannot produce",
          [hb(45, 0, 0, rail="railstate=9")], "railstate= within the published"),
         ("railstate=3 says 'no reading' while rfires= counts windows: one field lies",
          [hb(45, 0, 0, rail="railstate=3",
-             fire="rfires=6 rmiss=0 rmax=912")], "not-sensed rail reports no judged"),
+             fire="rfires=6 rmiss=0 rmax=912 rblind=0")], "not-sensed rail reports no judged"),
         ("railstate=1 with rmiss=0: the verdict without the witness behind it",
          [hb(45, 0, 0, rail="railstate=1",
-             fire="rfires=4 rmiss=0 rmax=912")], "fire-miss verdict has a miss"),
+             fire="rfires=4 rmiss=0 rmax=912 rblind=0")], "fire-miss verdict has a miss"),
         ("rfires=3 but rmax=0: windows 'judged' that never sampled the pin",
          [hb(45, 0, 0, rail="railstate=0",
-             fire="rfires=3 rmiss=0 rmax=0")], "judged windows recorded a peak"),
+             fire="rfires=3 rmiss=0 rmax=0 rblind=0", pulses=3)],
+         "judged windows recorded a peak"),
+        # §1 P22: the rblind field and the four-counter identity.
+        ("the append-only rule half-broken again: rblind= edited out of the tail",
+         [hb(45, 0, 0, rail="railstate=0",
+             fire="rfires=5 rmiss=0 rmax=918 rblind=0".replace(" rblind=0", ""),
+             pulses=8)],
+         "fire tails carry the rblind= field"),
+        ("the witnessed windows outnumber the commands: 9 windows beside pulses=4",
+         [hb(45, 0, 0, rail="railstate=0",
+             fire="rfires=9 rmiss=1 rmax=927 rblind=0", pulses=4)],
+         "pulses= covers rfires+rmiss+rblind"),
+        ("blind windows under railstate=3: 'never read' and 'never sampled' cannot both hold",
+         [hb(45, 0, 0, rail="railstate=3",
+             fire="rfires=0 rmiss=0 rmax=0 rblind=4", pulses=8)],
+         "not-sensed rail reports no blind"),
+        ("blind windows WITHIN the pulse count: the P22 shape, and it passes",
+         [hb(45, 0, 0, rail="railstate=0",
+             fire="rfires=6 rmiss=0 rmax=913 rblind=3", pulses=9)], None),
     ]
     checks = []
     for name, hb_lines, want in cases:
         got = new_leg(grade_watch(list(hb_lines)))
         failed = [c[0] for c in got if not c[1]]
         if want is None:
-            # An honest capture grades eleven checks in this leg — the four
-            # thresholds, the two cfggen= pair rules, the railstate range,
-            # the fire-tail presence, and the three verdict/counter coherence
-            # rules; the "HB reports ... (field=)" checks only appear when a
-            # field is missing.
-            checks.append((f"control margin: {name}", len(got) == 11 and not failed,
-                           f"expected the eleven threshold checks, none failed: "
+            # An honest capture grades fourteen checks in this leg — the four
+            # thresholds, the two cfggen= pair rules, the railstate range, the
+            # fire-tail presence, the three verdict/counter coherence rules, and
+            # the three §1 P22 rows (rblind= presence, the four-counter identity,
+            # blind-vs-not-sensed coherence); the "HB reports ... (field=)"
+            # checks only appear when a field is missing.
+            checks.append((f"control margin: {name}", len(got) == 14 and not failed,
+                           f"expected the fourteen threshold checks, none failed: "
                            f"{len(got)} seen, {failed}"))
         else:
             checks.append((f"control margin: {name}",
@@ -4606,11 +4658,15 @@ def selftest_soak_contract():
     # §1 P15 (also 2026-11-29): `expab=`, the streams cut after the 200. Same
     # append-only rule, same pinning: both copies of the contract must read it.
     line_p15 = line_p12 + " expab=2"
-    # The 2026-12-03 fire-witness line — the shape the shipping image prints
-    # now: `vrail=` GONE from the rail pair, the fire counters appended after
+    # The 2026-12-03 fire-witness line — the shape the shipping image printed
+    # then: `vrail=` GONE from the rail pair, the fire counters appended after
     # the heap tail. Both shapes must parse from one file: the re-spec shipped
     # by flash, and soaks straddle flashes by design.
-    line_fire = line_p15.replace(" vrail=11.90", "") + " rfires=9 rmiss=1 rmax=927"
+    # The 2026-12-04 shape adds `rblind=` (§1 P22) after rmax=; the soak must
+    # read both, and pulses= has to be big enough for the four counters to be a
+    # possible machine, because hw_accept now grades that identity.
+    line_fire = (line_p15.replace(" vrail=11.90", "").replace("pulses=4", "pulses=12")
+                 + " rfires=9 rmiss=1 rmax=927 rblind=2")
     for name, line in (("batch-E line (rail tail present)", line_e),
                        ("pre-batch-E line (no rail tail)", line_pre),
                        ("§1 P12 line (heap tail present)", line_p12),
@@ -4647,14 +4703,23 @@ def selftest_soak_contract():
     checks.append(("soak_logger extracts railstate= with no vrail= beside it, "
                    "and the fire tail after the heap tail",
                    bool(mf) and grp(mf, 14) is None and grp(mf, 15) == "0"
-                   and (grp(mf, 21), grp(mf, 22), grp(mf, 23))
-                   == ("9", "1", "927"),
-                   "the 2026-12-03 shape did not parse as published"))
+                   and (grp(mf, 21), grp(mf, 22), grp(mf, 23), grp(mf, 24))
+                   == ("9", "1", "927", "2"),
+                   "the 2026-12-04 shape did not parse as published"))
     mhf = HB_FIRE_RE.search(line_fire)
-    checks.append(("hw_accept's HB_FIRE_RE reads the same three counters",
-                   bool(mhf) and mhf.groups() == ("9", "1", "927"),
+    checks.append(("hw_accept's HB_FIRE_RE reads the same four counters",
+                   bool(mhf) and mhf.groups() == ("9", "1", "927", "2"),
                    "hw_accept's copy of the fire-tail contract drifted from "
                    "soak_logger's"))
+    # The pre-rblind era must stay readable: the field is APPENDED, so a soak
+    # that straddles the 2026-12-04 flash sees tails with and without it. Both
+    # copies parse the old shape, and neither invents a blind count for it.
+    line_fire_old = line_p15.replace(" vrail=11.90", "") + " rfires=9 rmiss=1 rmax=927"
+    mfo, mho = soak_logger.HB_RE.match(line_fire_old), HB_FIRE_RE.search(line_fire_old)
+    checks.append(("both copies still read a pre-rblind fire tail, blind as unread",
+                   bool(mfo and mho) and grp(mfo, 24) is None and mho.group(4) is None,
+                   "an appended-field change that breaks the old shape is a broken "
+                   "append-only rule, not an update"))
     # And the heap tail, same discipline: matching past `heap=` while failing to
     # CAPTURE it is the silent half of §1 P12 — the soak reports a healthy machine
     # next to a heap it never read. hw_accept grades the same tail with its own

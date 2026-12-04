@@ -2386,8 +2386,9 @@ void setup() {
     // The controller owns the valve, so it is created last and only when the
     // boot is clean: SAFE mode never starts it, and the pin stays pulled down.
     if (!forceSafe) {
-        xTaskCreatePinnedToCore(controlTask, "control", 4096, nullptr, 22, &hControl, 1);
-        BOOTSTACK_CREATOR("control", 4096, hControl != nullptr);
+        xTaskCreatePinnedToCore(controlTask, "control", TASK_STACK_CONTROL_BYTES,
+                                nullptr, 22, &hControl, 1);
+        BOOTSTACK_CREATOR("control", TASK_STACK_CONTROL_BYTES, hControl != nullptr);
     } else {
         g_controlRunning = false;
     }

@@ -420,9 +420,12 @@ HB_WORST_CYCLE_MS = 800
 # web_storm.py grades `worst=` under load against HB_WORST_CYCLE_MS above and cites
 # this number in its own floor message, so the provenance lives here once instead of
 # being typed into a second tool (docs/REVIEW.md §2, "the same number written three
-# times"). Source of the measurement: logs/accept_20261127_122109_watch.log, a
-# `CAL AIR` leg.
-MEASURED_WORST_RECORD_MS = 505
+# times"). Source of the measurement: logs/airpoint_predive_20261204_stack6144.log,
+# a `CAL AIR` + `CHECK` leg on the 6144 B control stack, 2026-12-04 — the same leg
+# that re-anchored this from 505 ms (logs/accept_20261127_122109_watch.log) after
+# §1 P22 metered 445-662 ms and this run metered 751 ms with `rblind=0` still
+# holding. The record climbing is the finding; the number follows it.
+MEASURED_WORST_RECORD_MS = 751
 
 # Batch D: the applied-rules generation pair, appended after contskip= (again
 # append-only). `<published>/<chain>` is how many control-configuration

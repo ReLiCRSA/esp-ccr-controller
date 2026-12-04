@@ -9,6 +9,9 @@
 #include <unity.h>
 
 #include <cstddef>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 
 #include "util/stackwatch.h"
 
@@ -71,6 +74,46 @@ void test_names_are_defined_for_every_slot() {
     TEST_ASSERT_NOT_EQUAL(0, stackwatch::name(200)[0]);   // out of range: "?"
 }
 
+// §1 P21's remedy, kept single-owner in the same breath the finding closed in:
+// the control task's stack is ONE define, sized from the metered floor, and
+// the site that allocates it reads that define — not a literal. Before 2026-12-04
+// the size was a bare `4096` in main.cpp while the measured depth of the CAL
+// AIR and pre-dive branches reached ~3.7 KB, leaving 384 B free on the task
+// that holds the solenoid fuse. A literal that comes back is how the next
+// deep branch goes unnoticed until it panics.
+void test_the_control_stack_is_one_define_sized_from_the_measurement() {
+    std::ifstream f("include/config/defaults.h");
+    TEST_ASSERT_MESSAGE(f.is_open(), "cannot read include/config/defaults.h");
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string def = ss.str();
+    const size_t at = def.find("#define TASK_STACK_CONTROL_BYTES");
+    TEST_ASSERT_MESSAGE(at != std::string::npos,
+                        "the control task's stack size left defaults.h: it is the "
+                        "one number §1 P21's remedy moved, and it must have a home "
+                        "with the measurement that sized it");
+    const std::string line = def.substr(at, def.find('\n', at) - at);
+    const long bytes = std::atol(line.c_str() + line.find_last_of(" \t") + 1);
+    // 3712 B is the deepest control-task usage metered on metal (a 4096 B task
+    // with a 384 B floor, logs/bootstack_cmds2_20261204.log). Anything under
+    // depth + the 512 B shout margin + another 512 B is re-opening P21.
+    TEST_ASSERT_MESSAGE(bytes >= 3712 + 512 + 512,
+                        "TASK_STACK_CONTROL_BYTES is under depth+margin: §1 P21's "
+                        "measured floor sits under stackwatch's shout line again");
+
+    std::ifstream m("src/main.cpp");
+    TEST_ASSERT_MESSAGE(m.is_open(), "cannot read src/main.cpp");
+    std::stringstream ms;
+    ms << m.rdbuf();
+    const std::string main = ms.str();
+    const size_t create = main.find("xTaskCreatePinnedToCore(controlTask");
+    TEST_ASSERT_TRUE(create != std::string::npos);
+    const std::string site = main.substr(create, main.find(';', create) - create);
+    TEST_ASSERT_MESSAGE(site.find("TASK_STACK_CONTROL_BYTES") != std::string::npos,
+                        "the control task is allocated with a literal again: two "
+                        "owners for one safety number, the shape that hid P21");
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_unsampled_is_not_plenty_of_room);
@@ -78,5 +121,6 @@ int main() {
     RUN_TEST(test_ignores_tasks_that_have_not_sampled_yet);
     RUN_TEST(test_the_minimum_hides_the_task_you_care_about);
     RUN_TEST(test_names_are_defined_for_every_slot);
+    RUN_TEST(test_the_control_stack_is_one_define_sized_from_the_measurement);
     return UNITY_END();
 }

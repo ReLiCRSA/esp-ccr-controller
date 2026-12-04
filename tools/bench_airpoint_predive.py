@@ -290,8 +290,14 @@ def grade(ev):
       "fire witness brackets",
       worst_max is not None and worst_max < PULSE_MS,
       f"worst= max {worst_max} ms vs INJ_PULSE_MS {PULSE_MS} ms")
-    g(f"E and the control task's free-stack floor stays at or above the "
-      f"{STACK_FLOOR} B shout line",
+    # The row grades `stk=`, which the firmware publishes as
+    # stackwatch::worstFree() — the MINIMUM free stack over ALL six tasks, not
+    # the control task alone (that is why bench_bootstack.py, which watches the
+    # control task specifically, can legitimately see a HIGHER floor than HB).
+    # Grading the worst-of-all against the shout line is the safety question;
+    # naming which task it was is bench_bootstack's job.
+    g(f"E and the tightest task's free-stack floor stays at or above the "
+      f"{STACK_FLOOR} B shout line (HB stk= is the worst of all six tasks)",
       stk_floor is not None and stk_floor >= STACK_FLOOR,
       f"stk= floor {stk_floor} B")
     g("E and the firmware's own `** stack low:` shout never arrives",
@@ -683,8 +689,8 @@ def selftest():
     ev.hb[9] = ev.hb[9].replace("stk=1908", "stk=320")    # the 2026-12-04 floor
     n = _names(grade(ev))
     expect("a control-task stack floor under the shout line is caught",
-           not n["E and the control task's free-stack floor stays at or above the "
-                 "512 B shout line"])
+           not n["E and the tightest task's free-stack floor stays at or above the "
+                 "512 B shout line (HB stk= is the worst of all six tasks)"])
 
     ev = _fixture()
     parse_console("** stack low: 320 bytes free in 'control'", ev, "boot2", "E")

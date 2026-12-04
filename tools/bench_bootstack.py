@@ -28,9 +28,13 @@ Checks, all graded on the exit code (0 = the trace is internally honest):
      so "the floor was already fixed at t=…" is backed by samples, not absence;
   5  every DROP line carries a tag from the published vocabulary
      (`cycle:*`, `aircal:*`, `calo2:*`, `predive:*`, `dive:*`, `boot:*`);
-  6  JOIN: the probe's last watermark equals the minimum `stk=` of HB beats in
-     the same window within 64 B — two readers of one FreeRTOS number that
-     disagree mean one of them is sampling the wrong task;
+  6  JOIN against HB's `stk=` — read the firmware first: `stk=` is
+     `stackwatch::worstFree()`, the MINIMUM over all six task slots, not the
+     control task's own number. The probe watches the control task only, so
+     HB's floor may legitimately sit UNDER the probe's (another task runs
+     tighter — which is what P21's fix looks like). The impossible direction
+     is the probe floor BELOW HB's worst-of-all: then the probe is not
+     reading the task it claims, and every tag in the file is worthless.
   7  the crossing, if there is one: the first sample under
      `stackwatch::kWarnFreeBytes` (512 B) must carry a usable tag — a number
      with no name on it is not an attribution — and if the probe's floor is
@@ -137,6 +141,7 @@ def grade(tr):
       tr.bs and not tr.rise, f"rise lines: {tr.rise[:2]}")
 
     cycs = [b[1] for b in tr.bs]
+    notes6 = ""      # set when row 6 passes with the floors legitimately apart
     g("4 the ladder covers the boot: cyc 0 or 1 is sampled, and milestones fired",
       tr.bs and min(cycs) <= 1 and max(cycs) >= 100,
       f"cyc range {min(cycs) if cycs else None}..{max(cycs) if cycs else None}")
@@ -149,20 +154,33 @@ def grade(tr):
     g("5 every sample carries a tag from the published vocabulary",
       tr.bs and not badtag, f"unrecognised tags: {badtag[:3]}")
 
-    # The join against HB: two readers of the same FreeRTOS watermark. hb_stk is
-    # stackwatch's own sample of SLOT_CONTROL (main.cpp prints `stk=` from
-    # freeFor(SLOT_CONTROL)), so a disagreement beyond the tolerance means one
-    # of them is looking at a different task, and the attribution is worthless.
+    # The join against HB. Read the firmware before grading this: HB's `stk=` is
+    # `stackwatch::worstFree()` — the MINIMUM over all six task slots — not the
+    # control task's own number (main.cpp prints it that way since the uart2
+    # panic of 2026-11-23). The probe watches only the control task. So the two
+    # floors may legitimately DIFFER, in exactly one direction: HB's floor can
+    # sit UNDER the probe's when some other task runs tighter (before 2026-12-04
+    # control was always the tightest, which is why old captures matched to the
+    # byte — and why a naive equality rule here is wrong). The impossible
+    # direction is the probe below HB's all-tasks minimum: the control task's
+    # own floor cannot be deeper than the published worst-of-all, and if it is,
+    # the probe is sampling a task other than the one it claims.
     if tr.bs and tr.hb_stk:
         bs_floor = min(hwms)
         hb_floor = min(tr.hb_stk)
-        g(f"6 the probe's floor and HB's stk= floor agree within {JOIN_TOL} B",
-          abs(bs_floor - hb_floor) <= JOIN_TOL,
-          f"probe floor {bs_floor} B vs HB stk= floor {hb_floor} B "
-          f"({len(tr.hb_stk)} beats)")
+        ok6 = bs_floor >= hb_floor - JOIN_TOL
+        g("6 the probe's control floor is consistent with HB's worst-of-all stk=",
+          ok6,
+          f"probe(control) floor {bs_floor} B below HB(worst-of-all) floor "
+          f"{hb_floor} B by more than {JOIN_TOL} B — the probe is not reading "
+          f"the control task, or the capture stitched two boots ({len(tr.hb_stk)} beats)")
+        if ok6 and bs_floor > hb_floor + JOIN_TOL:
+            notes6 = (f"    note: HB's stk= floor {hb_floor} B is BELOW the control "
+                      f"task's {bs_floor} B — some other task is now the tightest. "
+                      f"That is P21 closing, not regressing: control is no longer worst.")
     else:
-        g("6 the probe's floor and HB's stk= floor agree within "
-          f"{JOIN_TOL} B", False,
+        g("6 the probe's control floor is consistent with HB's worst-of-all stk=",
+          False,
           "one of the two readers produced nothing: the join cannot be graded")
 
     # The answer of the leg, printed as a graded line so an unattributed floor
@@ -207,6 +225,8 @@ def grade(tr):
                          f"at t+{crossing[0]/1000:.1f}s, hwm={crossing[3]} B")
         lines.append(f"    floor {floor} B; HB stk= floor {min(tr.hb_stk) if tr.hb_stk else None} B; "
                      f"shouts {len(tr.shouts)}")
+        if notes6:
+            lines.append(notes6)
     return checks, lines
 
 
@@ -267,6 +287,23 @@ def _fixture():
     ]
 
 
+def _fixture_6144():
+    """The 2026-12-04 stack-fix shape: control floors at 2440 B, HB's
+    worst-of-all `stk=` at 2164 B because another task is now tightest."""
+    return [
+        "BOOTSTACK probe: control-task stack attribution "
+        "(-DBOOTSTACK; not a dive image).",
+        "BOOTSTACK-creator name=control stack=6144 ok=1 heap=215448",
+        "BOOTSTACK t=324 cyc=1 tag=boot:entry hwm=4108 heap=266248 DROP MILE",
+        "BOOTSTACK t=8299 cyc=3553 tag=aircal:gate hwm=2440 heap=188008 DROP",
+        "BOOTSTACK t=20778 cyc=10000 tag=cycle:top hwm=2440 heap=188008 MILE",
+        "HB st=0 c0=1558 c1=1561 c2=1558 fresh=111 vote=0.209 al=0x0000 pulses=0 "
+        "stk=2628 u2stk=4380 worst=6 cfggen=1/1 railstate=0 rfires=0 rmiss=0 rmax=0 rblind=0",
+        "HB st=0 c0=1558 c1=1561 c2=1558 fresh=111 vote=0.209 al=0x0000 pulses=0 "
+        "stk=2164 u2stk=4136 worst=6 cfggen=1/1 railstate=0 rfires=0 rmiss=0 rmax=0 rblind=0",
+    ]
+
+
 def _names(checks):
     return {name: ok for name, ok, _ in checks}
 
@@ -324,8 +361,30 @@ def selftest():
     tr = _trace(_fixture())
     tr.hb_stk = [3584, 3584, 3584]
     checks, _ = grade(tr)
-    expect("probe floor and HB stk= floor disagreeing reddens the join",
-           not _names(checks)["6 the probe's floor and HB's stk= floor agree within 64 B"])
+    expect("a control floor BELOW HB's worst-of-all floor reddens the join "
+           "(impossible direction: the control task cannot be deeper than the "
+           "published minimum over all tasks)",
+           not _names(checks)["6 the probe's control floor is consistent with "
+                             "HB's worst-of-all stk="])
+
+    tr = _trace(_fixture())
+    checks, _ = grade(tr)
+    expect("floors equal to the byte — every capture before the 6144 B fix — pass",
+           _names(checks)["6 the probe's control floor is consistent with "
+                          "HB's worst-of-all stk="])
+
+    # The legitimate other direction, witnessed 2026-12-04 after the control
+    # stack went to 6144 B: control floors at 2440 B while HB's worst-of-all
+    # sits at 2164 B because ANOTHER task is now tightest. That must PASS —
+    # with a note — or the tool would misreport P21's own fix as a regression.
+    tr2 = _trace(_fixture_6144())
+    checks, table2 = grade(tr2)
+    expect("an HB worst-of-all floor BELOW the control floor passes with a note "
+           "(control is no longer the tightest task — that is the P21 fix)",
+           _names(checks)["6 the probe's control floor is consistent with "
+                          "HB's worst-of-all stk="]
+           and any("tightest" in l for l in table2),
+           str([n for n, ok, _ in checks if not ok]))
 
     lines = [l.replace("tag=aircal:sample+flash", "tag=unknown")
              .replace("tag=predive:record+console", "tag=unknown") for l in _fixture()]
@@ -362,6 +421,35 @@ def selftest():
            not any(ok for _, ok, _ in checks)
            and table == [], f"{table}")
 
+    # Replay's own trap, witnessed 2026-12-04: this tool writes each console
+    # line twice — an echo with a `10:54:27.061 t+ 0.8s] [con] ` prefix and a
+    # raw copy in the `# the staircase as graded` block. Replaying its own log
+    # once parsed the echoes as silence (anchored regexes, four phantom FAILs);
+    # parsing both copies invented a watermark RISE. A grader that fails on its
+    # own witness is worse than no grader.
+    import os
+    import subprocess
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+        tf.write("# bench_bootstack console=/dev/ttyUSB0 commands=1 start=now\n")
+        for ln in _fixture():
+            tf.write("10:00:00.000 t+  1.0s] [con] " + ln + "\n")
+        tf.write("\n# the staircase as graded\n")
+        for ln in _fixture():
+            if ln.startswith("BOOTSTACK t=") or ln.startswith("HB st="):
+                tf.write(ln + "\n")
+        tpath = tf.name
+    try:
+        p = subprocess.run([sys.executable, __file__, "--replay", tpath],
+                           capture_output=True, text=True)
+        expect("replaying THIS tool's own double-written log re-grades green — "
+               "no phantom silent boot, no invented RISE",
+               p.returncode == 0,
+               f"exit={p.returncode}\n" + "\n".join(
+                   l for l in (p.stdout + p.stderr).splitlines() if "FAIL" in l))
+    finally:
+        os.unlink(tpath)
+
     return 1 if fails else 0
 
 
@@ -389,13 +477,27 @@ def main():
             print("--replay needs a log file", file=sys.stderr)
             return 2
         tr = Trace()
+        ts_prefix = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d{3} t\+\s*[\d.]+s\] ")
+        seen = set()
         with open(args.log, errors="replace") as f:
             for ln in f:
                 ln = ln.strip()
-                # Accept both the echoed form this tool writes ("[con] BOOTSTACK …")
-                # and raw console bytes.
+                if ln.startswith("#") or ln.startswith("[hs] "):
+                    continue      # annotations and handset replies are not evidence
+                # The live run writes each console line as an echo with a
+                # `10:54:27.061 t+ 0.8s] [con] ` prefix, and ALSO re-writes
+                # every BOOTSTACK/HB sample raw under `# the staircase as
+                # graded`. Every parse regex here is anchored, so an unstripped
+                # echo parses as nothing (that mistake graded a live-green boot
+                # as four phantom FAILs), and parsing both copies invents a
+                # watermark RISE — the staircase block repeats the early high
+                # samples after the late low ones. Strip, then dedupe.
+                ln = ts_prefix.sub("", ln)
                 if ln.startswith("[con] "):
                     ln = ln[6:]
+                if ln in seen:
+                    continue
+                seen.add(ln)
                 parse_console(ln, tr)
         checks, table = grade(tr)
         return 1 if print_grade(checks, table) else 0

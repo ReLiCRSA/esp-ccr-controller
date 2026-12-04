@@ -345,6 +345,15 @@
 // One control cycle every 100 ms. The cycle is what feeds the supervisor
 // heartbeat, so a stalled controller reboots the MCU into SAFE.
 #define CONTROL_TASK_PERIOD_MS      100
+// Control task stack, bytes. Raised 4096 -> 6144 on 2026-12-04 (§1 P21, owner
+// decision) after the bootstack probe named the deep paths on metal: the CAL
+// AIR refusal print, the CAL AIR save-to-flash, and the pre-dive record +
+// console path each reach ~3.7 KB of the old 4096 B, leaving a measured floor
+// of 384 B — under stackwatch's 512 B shout line, on this task that drives
+// the solenoid pin and holds the software fuse. 6144 B puts the floor back at
+// ~2.4 KB. Owner's call: the deep paths are ordinary once-per-command work,
+// not something to restructure the console model around; the margin moves.
+#define TASK_STACK_CONTROL_BYTES    6144
 #define TASK_STALL_CONTROL_MS       1500
 // Software fuse on the output path: the solenoid pin may not stay HIGH longer
 // than this, whatever the control logic asked for. A pulse is 300 ms, so this

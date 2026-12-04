@@ -3289,6 +3289,45 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       it — a PLAN.md call), and which *callee* inside the tagged branches is
       the deepest frame.
 
+- [x] **§1 P21's remedy, decided and witnessed the same evening** — owner chose
+      **raise the stack, do not restructure the console model**: `TASK_STACK
+      _CONTROL_BYTES 6144` in `include/config/defaults.h` (out of `main.cpp`'s
+      bare literal; the metered depth is in the define's comment), allocated by
+      `xTaskCreatePinnedToCore` through that define. `test_stackwatch` gained
+      `test_the_control_stack_is_one_define_sized_from_the_measurement`, which
+      reddens a bare literal at the create site AND a define under
+      depth+2×512 B; both directions probed by sed-mutation (6144→4096 reddens,
+      define→literal at the site reddens, `restored_identical=True` each time).
+      Host gate **1062/1062**. Metal, shipping image, the *same* driver and the
+      *same* command shape that produced the 384 B floor:
+      `logs/airpoint_predive_20261204_stack6144.log` — **0 shouts** (the pre-fix
+      boot under this leg: 11), `stk=` floor 2164 B; probe build under the same
+      shape: `logs/bootstack_cmds3_20261204_stack6144.log`, control's own floor
+      **2440 B**, 11 checks 0 failures.
+
+- [x] **A semantics fact that leg forced, and it applies to every `stk=` line
+      ever captured here**: HB's `stk=` is `stackwatch::worstFree()` — the
+      **minimum over all six task slots** (`src/main.cpp:576`) — not the control
+      task's number. It read as control's because control was the tightest task
+      (the probe proves it: control-only watermark equalled HB's floor to the
+      byte, 1520/1520 and 384/384). With control at 6144 B the two legitimately
+      part: HB's floor is now 2164 B, belonging to an unnamed other task.
+      `bench_bootstack.py`'s join was rewritten accordingly — the impossible
+      direction is the probe floor BELOW HB's worst-of-all; HB below the probe
+      is the fix working, and prints as a note — and `bench_airpoint_predive`'s
+      stack row is labelled "the tightest task". Both new join directions are
+      selftest fixtures and mutation-checked. Replay of this tool's own log was
+      fixed the same pass: it writes every console line twice (a timestamped
+      `[con]` echo and a raw staircase block), and anchored regexes turned that
+      into a phantom silent boot on one side and an invented watermark RISE on
+      the other; strip-then-dedupe, with a fixture that replays the tool's own
+      double-written log (`selftest` now 15 fixtures, 15 mutations in the log).
+      Still owed on P21: a `stkslot=`-style append so the floor has a name on
+      the beat, and the deepest callee inside the three tagged branches.
+      The same leg set the control-cycle record to **751 ms** (`worst=`) with
+      `rblind=0` still holding — `hw_accept.MEASURED_WORST_RECORD_MS`
+      re-anchored 505 → 751 from this capture (§1 P22).
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

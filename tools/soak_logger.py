@@ -115,6 +115,32 @@ I2C_FAULT_RE = re.compile(
     r"op=(\S+) len=(\d+)$")
 CORE_I2C_RE = re.compile(r"requestFrom\(\): i2cWriteReadNonStop returned Error")
 
+# docs/REVIEW.md §1 P10's instrument gap, closed 2026-12-04. The P13 crater capture
+# (logs/p13_fragment_20261129_f.log) holds 63 non-`HB` lines and classify_line()
+# counted none of them: it knew boot, SAFE, fatal, panic, I²C and gap shapes, and the
+# radio stack's own error lines were not a shape — so a soak could exit 0 while the
+# Wi-Fi stack printed errors for 40 s. Two shapes, because two layers print, and both
+# come off that capture rather than off a guess:
+#   [26939509][E][AsyncTCP.cpp:2262] tcp_accept(): _accept failed: pcb is NULL
+#   E (27175049) wifi_init_default: netstack cb reg failed with 12308
+# the Arduino-cores form `[ms][E][File.cpp:NN] fn(): msg`, the IDF form `E (us) comp: msg`.
+CORE_ERR_RE = re.compile(r"\[\d+\]\[E\]\[[\w.]+:\d+\]|\bE \(\d+\) ")
+# The radio/transport half of those lines: the files and IDF components that ARE the
+# Wi-Fi stack. The split is graded in both directions by --selftest (benign radio
+# chatter must not count; a core error that is NOT radio must not count as radio),
+# because an allowlist that quietly stops matching is exactly how the cluster went
+# invisible the first time.
+RADIO_COMP_RE = re.compile(
+    r"AsyncTCP|WiFi|esp_wifi|esp_netif|esp_phy|\bwifi[\w:]*")
+# The other thing those captures actually hold. Replaying them (§1 P10's gap witness)
+# counted 296 E-level core lines: 38 radio, and 258 of ONE sentence —
+#   [21602322][E][vfs_api.cpp:105] open(): /littlefs/app.js does not exist, no permits for creation
+# the Arduino core complaining that the web layer asked for a static file this build
+# does not carry (the page ships inside the app image). That is noise with a name, and
+# naming it is what keeps a soak summary's "296 error lines" from reading like a fault
+# and from hiding the one error line that would matter.
+FS_MISSING_RE = re.compile(r"does not exist, no permits for creation")
+
 
 def apply_i2c_fault(m, stats) -> str:
     """Fold one attributable fault line into the counts; returns its key.
@@ -336,6 +362,25 @@ def classify_line(line: str, stats) -> str:
     if CORE_I2C_RE.search(line):
         stats["core_i2c_lines"] += 1
         return "i2c-core"
+
+    # Error-level lines from the ESP core / IDF. Counted AFTER the i2c shapes so a
+    # line that already has a named owner is not double-counted, and split into the
+    # radio stack's own lines versus the rest: the P13 cluster was radio, and "a core
+    # error line appeared" without a component split would let the next finding not
+    # know which stack misbehaved. Not gated, deliberately — see the summary's note:
+    # a soak that shares its window with a deliberate web flood would then be graded
+    # on whether somebody pressed Download.
+    if CORE_ERR_RE.search(line):
+        stats["core_err_lines"] += 1
+        if FS_MISSING_RE.search(line):
+            # Named noise: counted, never shouted. See FS_MISSING_RE.
+            stats["fs_missing_lines"] += 1
+            return ""
+        if RADIO_COMP_RE.search(line):
+            stats["radio_lines"] += 1
+            return "radio-err"
+        stats["other_err_lines"] += 1
+        return "core-err"
     return ""
 
 
@@ -363,6 +408,8 @@ def selftest() -> int:
         "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
         "last_stats": None, "max_i2cerr": 0, "max_rec": 0,
         "i2c_fault_lines": 0, "i2c_faults": {}, "core_i2c_lines": 0,
+        "radio_lines": 0, "core_err_lines": 0, "fs_missing_lines": 0,
+        "other_err_lines": 0,
         "panic_lines": 0, "lossy_lines": 0, "sidecar_lines": 0,
     }
     hb = ("HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=3 "
@@ -726,6 +773,65 @@ def selftest() -> int:
     if stats["panic_lines"] != 1:
         fails.append(f"an intentional abort() counted as a panic: {stats}")
 
+    # §1 P10's instrument gap, 2026-12-04. The three error lines below are copied out
+    # of the capture that exposed the gap (logs/p13_fragment_20261129_f.log: 63 non-HB
+    # lines, none of them counted), so the pattern is pinned to the real shapes and not
+    # to a guess about how the two layers print. Graded in BOTH directions: the error
+    # lines must count, and the radio stack's ordinary sentences — which carry the same
+    # words at a different level — must not, or the counter becomes a radio-noise meter
+    # that shouts on every WIFI OFF and stops meaning anything.
+    radio_stats = dict(base_stats)
+    for line, want in (
+            # the three real shapes out of the crater capture: radio stack errors
+            ("[26939509][E][AsyncTCP.cpp:2262] tcp_accept(): _accept failed: pcb is NULL",
+             dict(radio=1, core=1, nofile=0, other=0)),
+            ("[27758347][E][WiFiUdp.cpp:221] parsePacket(): could not receive data: 9",
+             dict(radio=2, core=2, nofile=0, other=0)),
+            ("E (27175049) wifi_init_default: netstack cb reg failed with 12308",
+             dict(radio=3, core=3, nofile=0, other=0)),
+            # ordinary radio sentences from the same capture: not errors, not counted
+            ("wifi: radio down (diver's WIFI OFF)", dict(radio=3, core=3, nofile=0, other=0)),
+            ("web: radio off", dict(radio=3, core=3, nofile=0, other=0)),
+            ('web: AP "ESP-CCR-3828" on 192.168.4.1 (heap 193012)',
+             dict(radio=3, core=3, nofile=0, other=0)),
+            ("WIFI,1,0,600,1", dict(radio=3, core=3, nofile=0, other=0)),
+            # a warning-level line from the stack is chatter, not an error line
+            ("W (27175049) wifi:station lost beacon, send deauth",
+             dict(radio=3, core=3, nofile=0, other=0)),
+            # the OTHER 258-of-296 lines in those captures: the core complaining about a
+            # static file this build does not carry. Named, so it neither reads as a
+            # fault nor hides one.
+            ("[21602322][E][vfs_api.cpp:105] open(): /littlefs/app.js does not exist, "
+             "no permits for creation", dict(radio=3, core=4, nofile=1, other=0)),
+            # an error line that is neither radio nor that noise: the residual, and the
+            # only one of the three a soak summary should make someone look at
+            ("E (400123) task_wdt: Task watchdog got triggered (CPU0)",
+             dict(radio=3, core=5, nofile=1, other=1)),
+    ):
+        fixtures += 1
+        classify_line(line, radio_stats)
+        got = dict(radio=radio_stats["radio_lines"], core=radio_stats["core_err_lines"],
+                   nofile=radio_stats["fs_missing_lines"],
+                   other=radio_stats["other_err_lines"])
+        if got != want:
+            fails.append(f"{line[:46]!r} counted {got} want {want} "
+                         "(§1 P10 instrument gap)")
+    # And the ordering that keeps one line from being counted twice: the Wire core's
+    # requestFrom error already has a named owner (core_i2c_lines), and it is an
+    # E-level core line, so an error pass that ran FIRST would double-count it and the
+    # two counters would disagree about the same bytes.
+    fixtures += 1
+    classify_line("[26939509][E][Wire.cpp:500] requestFrom(): "
+                  "i2cWriteReadNonStop returned Error -1", radio_stats)
+    if (radio_stats["core_i2c_lines"] != 1 or radio_stats["core_err_lines"] != 5
+            or radio_stats["radio_lines"] != 3):
+        fails.append(f"the core i2c line was counted twice or not at all: "
+                     f"core_i2c={radio_stats['core_i2c_lines']} "
+                     f"core_err={radio_stats['core_err_lines']} "
+                     f"radio={radio_stats['radio_lines']}")
+    if radio_stats["panic_lines"] != 0 or radio_stats["boots"] != 0:
+        fails.append(f"the error-line pass disturbed a pre-existing counter: {radio_stats}")
+
     for f in fails:
         print(f"[soak selftest] FAIL: {f}")
     print(f"[soak selftest] {fixtures} fixtures, {len(fails)} failure(s)")
@@ -863,6 +969,12 @@ def main() -> int:
         "i2c_fault_lines": 0,
         "i2c_faults": {},      # "bus/op/addr" -> count
         "core_i2c_lines": 0,   # the core's own requestFrom error line
+        # §1 P10's instrument gap (2026-12-04): the radio stack's own error lines,
+        # and every other core/IDF error line, counted instead of assumed absent.
+        "radio_lines": 0,
+        "core_err_lines": 0,   # every E-level core/IDF line; split into the three below
+        "fs_missing_lines": 0,  # the core's "no such static file" complaint: named noise
+        "other_err_lines": 0,   # neither radio nor that noise: the one to look at
         # The panic witness (2026-11-30 21:45): the IDF's own panic line, counted
         # under its own name so a crash on a boot-less stretch of log cannot pass
         # the clean gate by hiding a boot inside its own garbled output.
@@ -929,6 +1041,16 @@ def main() -> int:
                         print(f"[soak] {time.strftime('%X')} i2c bus fault "
                               f"attributed: {label[10:]} (§1 P10 — later ones count "
                               "quietly; the raw log carries every timestamp)")
+                    elif label == "radio-err" and stats["radio_lines"] in (1, 10):
+                        # The first one names the line; the 10th names the CLUSTER,
+                        # which is the shape §1 P13's crater actually had (63 lines in
+                        # ~40 s) and the reason a single-line shout would be too quiet.
+                        print(f"[soak] {time.strftime('%X')} ** radio stack error "
+                              f"line ({stats['radio_lines']} so far, §1 P10's instrument "
+                              f"gap): {line.strip()[:88]} **")
+                    elif label == "core-err" and stats["core_err_lines"] == 1:
+                        print(f"[soak] {time.strftime('%X')} ** core/IDF error line, "
+                              f"not the radio stack: {line.strip()[:88]} **")
 
                     m = HB_RE.match(line)
                     if m:
@@ -996,9 +1118,29 @@ def main() -> int:
            if stats["sidecar_lines"] else
            "nothing needed the byte-exact sidecar")
         + f"; IDF panic lines seen: {stats['panic_lines']}")
+    # §1 P10's instrument gap, 2026-12-04: the radio stack's error lines are a named
+    # count now, so "the soak was clean" can never again mean "nothing printed".
+    # Deliberately NOT in the exit-code gate, same reasoning as the heap refusals
+    # below: these lines are what a deliberately flooded board prints, and a soak that
+    # shares its window with a web_storm/web_probe leg would then be graded on whether
+    # somebody else attached a client. Zero at the surface with no client attached is
+    # what this number is for; a 24 h soak with radio errors and no client is a finding.
+    if stats["core_err_lines"] or stats["radio_lines"]:
+        stats["radio_note"] = (
+            f"core/IDF error lines (§1 P10 instrument gap): {stats['core_err_lines']} "
+            f"total = {stats['radio_lines']} radio stack (AsyncTCP / WiFi* / wifi_* / "
+            f"esp_netif) + {stats['fs_missing_lines']} 'no such static file' "
+            f"(named noise) + {stats['other_err_lines']} anything else")
+    else:
+        stats["radio_note"] = ("core/IDF error lines: 0 — the radio stack printed no "
+                               "error line in this window (the gap that used to make "
+                               "this unmeasurable is closed)")
     sum_path.write_text(json.dumps(stats, indent=2))
     print(f"[soak] done. boots={stats['boots']} safe={stats['safe_boots']} "
           f"fatal={stats['fatal']} panic={stats['panic_lines']} gaps={stats['gap_events']} "
+          f"coreerr={stats['core_err_lines']}(radio={stats['radio_lines']} "
+          f"nofile={stats['fs_missing_lines']} other={stats['other_err_lines']}) "
+          f"radioerr={stats['radio_lines']}/{stats['core_err_lines']} "
           f"rail(fire/overvolt/unseen/stuck/pre-fire)={stats['rail_fire_lines']}/"
           f"{stats['rail_overvolt_lines']}/{stats['rail_unseen_lines']}/"
           f"{stats['rail_stuck_lines']}/{stats['rail_pre_fire_lines']} "
@@ -1008,6 +1150,7 @@ def main() -> int:
     print(f"[soak] {stats['capture_note']}")
     if "i2c_note" in stats:
         print(f"[soak] {stats['i2c_note']}")
+    print(f"[soak] {stats['radio_note']}")
     # The clean gate stays boots-and-gaps on purpose. A refused export needs a
     # client to ask for one, and a 24 h soak usually has no browser attached:
     # failing the soak's exit code on a refusal would be a gate about whether

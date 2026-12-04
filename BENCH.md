@@ -3495,6 +3495,36 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       `env:esp32` and re-witnessed by the code-10 sanity leg above — that clean run **is**
       part of the witness.
 
+- [x] **The soak logger's blind spot for radio-stack errors, closed (§1 P10's
+      instrument gap) — no board needed, the evidence was already on disk.**
+      `classify_line()` knew boot/SAFE/fatal/panic/I²C/gap shapes and counted **none** of
+      the radio cluster inside §1 P13's crater, so a 24 h soak could exit 0 with the Wi-Fi
+      stack printing errors for 40 s. Both error shapes are now matched **as the capture
+      prints them** — cores `[26939509][E][AsyncTCP.cpp:2262] …` and IDF
+      `E (27175049) wifi_init_default: …` — and the count is split three ways under one
+      total: `radio_lines`, `fs_missing_lines`, `other_err_lines`.
+      **Replaying the nine P13 captures through the new pass is the witness**
+      (`logs/soak_radio_replay_20261204.log`): 296 E-level core lines =
+      **38 radio-stack + 258 `does not exist, no permits for creation` + 0 other**.
+      The 258 are the core complaining the web layer asked for
+      `/littlefs/app.js`/`style.css`, which this build does not carry (the page ships in
+      the app image) — noise with a name, named so it neither reads as a fault nor hides
+      one. Capture f recounted from its bytes: 156 lines, 70 non-`HB`, 29 E-level (2
+      radio, 27 missing-file) — note this **corrects the "63 non-`HB` lines" figure** in
+      §1 P10, which had never been recounted.
+      `soak_logger.py --selftest` **41 fixtures, exit 0**: real shapes count; benign radio
+      chatter (`wifi: radio down`, `web: radio off`, `WIFI,1,0,600,1`) and a warning-level
+      `W (…) wifi:` do not; the missing-file line stays in its own counter; a non-radio
+      error counts as `other`, never radio; and the Wire `requestFrom` line keeps one owner
+      (the pass runs after i2c — moving it before reddens). Battery **7 mutants, exit 0**
+      (`logs/soak_radio_mutation_20261204.log`): pass deleted, either shape dropped
+      (11/9 fixtures red), radio split widened to any radio word, noise split deleted,
+      components narrowed to `AsyncTCP`, pass reordered — every one caught, restores
+      byte-identical. Limits kept loud: these counters are **not** in the exit gate (a
+      flooded board prints them by design — same reasoning as the heap refusals), and the
+      selftest grades the counting, not the summary print, which is why the number above
+      comes from replaying captures.
+
 - [ ] **Owed from this session.** (a) P19's refusal side: a stored record under
       `CELL_AIR_MIN_COUNTS` must print the boot FLOOR sentence, which needs a fitted cell
       reading below 1152 counts — unreachable from the wire by construction. (b) The

@@ -1086,6 +1086,41 @@ the window. That is not P10's condition (this item is about bus attribution), bu
 mutation in both directions — is the cheap close, and it cannot be added to the logger
 while it holds the port.
 
+**Closed 2026-12-04 (the logger was free — no soak holding the port).** `classify_line()`
+now has an error-level pass over the two shapes the two layers actually print, taken from
+the capture rather than guessed: the Arduino-cores form `[26939509][E][AsyncTCP.cpp:2262] …`
+and the IDF form `E (27175049) wifi_init_default: …`. It counts three named things —
+`radio_lines` (AsyncTCP / WiFi\* / `wifi_*` / esp_netif / esp_phy), `fs_missing_lines`
+and `other_err_lines` — under one `core_err_lines` total, and **replaying the §1 P13
+captures through it is what turned the gap into a number**: across the nine
+`logs/p13_fragment_20261129_[a-i].log` captures, **296 E-level core lines = 38 radio-stack
+errors + 258 `does not exist, no permits for creation` + 0 anything else**
+(`logs/soak_radio_replay_20261204.log`). The 258 are the Arduino core complaining that the
+web layer asked for `/littlefs/app.js` and `/littlefs/style.css`, which this build does not
+carry because the page ships inside the app image — so they are **noise with a name**, and
+naming them is what stops a soak summary from reading "296 error lines" as a fault and from
+hiding the one error line that would matter. In capture f alone: 156 lines, **70 non-`HB`**
+(a fresh count, prefix-stripped — the paragraph above said 63 and that figure was not
+re-measured, so treat 70 as the counted number), of which 29 are E-level: 2 radio, 27
+missing-file, 0 other. Graded: `soak_logger.py --selftest` **41 fixtures, exit 0** (was 30)
+— the three real error shapes must count, the ordinary radio sentences from the same capture
+(`wifi: radio down`, `web: radio off`, `WIFI,1,0,600,1`) and a warning-level `W (…) wifi:`
+line must **not**, the missing-file line must land in its own counter, a non-radio error
+(`E (…) task_wdt:`) must count as `other` and never as radio, and the Wire core's
+`requestFrom` error must keep exactly one owner (the pass runs **after** the i2c pass, and a
+fixture reddens if it is moved before). Mutation battery **7 mutants, exit 0**
+(`logs/soak_radio_mutation_20261204.log`, all restores byte-identical): gap re-opened by
+deleting the pass, either error shape dropped from the pattern (9 and 11 fixtures red),
+the radio split widened so benign chatter counts, the named-noise split deleted, the
+component list narrowed to `AsyncTCP` only, and the pass reordered before i2c.
+**Two limits stated, not papered over:** the counters are not in the exit-code gate —
+these are exactly the lines a deliberately flooded board prints, so gating them would grade
+the soak on whether somebody else attached a client, the same reasoning that keeps heap
+refusals out of the gate; and `--selftest` grades `classify_line()` only, so a mutant that
+deleted the **summary printing** would not redden — the port loop and the summary are
+unreachable without a board, which is why the numbers above come from replaying real
+captures rather than from trusting the print.
+
 ### P11 — `web_probe`'s transport comparison lost one answer and reported every
 later one as a firmware disagreement — **closed, 2026-11-29**
 

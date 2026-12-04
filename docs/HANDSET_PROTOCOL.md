@@ -175,6 +175,7 @@ Refusals are honest `ERR` lines — a handset should display them, not hide them
 | Command | Reply |
 |---|---|
 | `CAL AIR` | `OK CAL AIR` / `ERR cal locked in dive` — **a receipt, not a verdict**: it starts (or queues) a ~12 s sampling window (1 Hz × 12, each cell judged stable against its own trend — see the rule under the codes below). Read the outcome with `GET CALAIR` or from the `E,<t>,7,<code>` event |
+| `CAL AIR CLEAR` | `OK CAL AIR CLEAR` / `ERR cal locked in dive` / `ERR CAL AIR takes CLEAR` — **a receipt** (added 2026-12-04, §1 P19): the stored air point is erased. Destructive and immediate — no confirmation step — so the grammar demands the full word: a truncated `CAL AIR CLEA` is refused and starts nothing |
 | `GET CALAIR` | `CALAIR,<code>,<age_s>,<samples>,<spread>,<raw0>,<raw1>,<raw2>,<warmup_left_s>` |
 | `CAL O2` | `OK CAL O2 ARMED` / `ERR cal locked in dive` — **a receipt, not a verdict** (wired 2026-11-30): it asks the control task to arm the span sequencer. The arm itself can still be refused there (code 4: no air point this power-up). Read the outcome with `GET CALO2` or from the `E,<t>,8,<code>` event |
 | `CAL O2 CONFIRM` | `OK CAL O2` / `ERR cal locked in dive` — **a receipt**: it starts the enrichment. Whether anything was armed, and how the run ended, is `GET CALO2` / `E,<t>,8,<code>` |
@@ -201,6 +202,9 @@ task, so the verdict arrives on its own, two ways:
 | 5 | failed: no cell window stayed inside its stability band before the patience ran out (see the rule below) | yes |
 | 6 | failed: no fitted cells to sample | yes |
 | 7 | failed: **bad cells** — a fitted cell's window average is under the air floor (`CELL_AIR_MIN_MV`, 9 mV at PGA=16 = 1152 raw counts), so no air point was written (rule below the table) | yes |
+| 8 | the stored point was **discarded** by `CAL AIR CLEAR`. Every number except `<code>` and `<age_s>` is 0: an erase has no samples, no spread and no raws to report — and the RAM overlay was reset with the flash record | yes |
+| 9 | the discard **failed**: the flash record did not read back as gone, so a point may still be stored. Treat the calibration as present until a `CAL AIR` says otherwise (never observed on this bench — this is the refusal direction of a destructive act) | yes |
+| 10 | **a state, not a verdict**: this boot loaded a valid air point from flash and nothing has run `CAL AIR` since power-up. `<raw0..2>` are the counts that were loaded — the same numbers the console's `cal air: loaded from flash` line prints — `<samples>`/`<spread>` are 0 because nothing was sampled this power-up, and `<age_s>` reads as **uptime** (the record's instant is the boot). Superseded by code 1/2/5/7 as soon as `CAL AIR` runs | **never** |
 
 **The air floor (code 7, added 2026-12-03).** A calibration is a write, and a
 write needs a gate: every fitted cell's window average must reach `CELL_AIR_MIN_MV`
@@ -232,7 +236,28 @@ window, so a client can see how far the accepted window actually wandered.
 The codes are append-only: never renumbered, new outcomes are added on the right,
 and an unrecognised code means "a verdict this client has no name for", not an
 error. A client that renders code 0 as "no calibration since power-up" is telling
-the truth; one that renders it as a green tick is not.
+the truth; one that renders it as a green tick is not. With code 10 on the books, code 0
+now means the narrower thing: no verdict this power-up **and** no point loaded off flash.
+
+**`CAL AIR CLEAR`, and why a stored point needs an un-store (codes 8/9/10, added
+2026-12-04, §1 P19).** A point that survives power-up is a stored belief, so there has to
+be a way to stop believing it: a diver who swaps a cell pack must be able to discard the
+old counts instead of running a 12 s calibration just to overwrite them. The act erases
+the flash record **and** the RAM overlay together, then re-seats the cells to the factory
+slope — which also drops the **O2 span** derived from that discarded air point, because
+after a pack swap no number coming from the old cells should still be in the chain. It
+cancels an in-flight `CAL AIR` window, refuses if a `CAL O2` arm is waiting, and is locked
+mid-dive like every other calibration act. It is idempotent: a second CLEAR answers code 8
+again, with the console saying there was no point to discard (and naming **no** raws, since
+naming the reseed's floor counts beside a "discarded" verb would show numbers that were
+never thrown away). The erase is verified by reading the record back through the same reader
+a boot uses; if that read-back fails the answer is code 9, never a quiet 8. Code 10 is the
+read side of the same append: a client can ask whether this boot is calibrated **from
+flash**, and the answer carries the counts, so console and wire join by number — witnessed
+on metal as boot line `raw cell0=1616 cell1=1608 cell2=1494` against
+`CALAIR,10,8,0,0,1616,1608,1494,0`. The action bit behind the verb is **`1 << 15`**: bits
+5..8 were retired by the calibration router and are never recycled, so an old handset's
+bit map still means what it meant.
 
 **`CAL O2` — the bench span point, wired 2026-11-30.** The two commands are arm
 and confirm, and BOTH replies are receipts, exactly like `CAL AIR`. The arm's
@@ -512,7 +537,7 @@ the split: only the marked ids are actually published by today's firmware.
 | 4 | setpoint change | setpoint × 100 (0.70 bar → 70) | yes |
 | 5 | cell excluded from vote | channel 0..2 | yes |
 | 6 | cell rejoined the vote | channel 0..2 | yes |
-| 7 | air calibration verdict | the `CALAIR,` status code (2 OK, 3 warm-up, 4 diving, 5 unsettled, 6 no cells) | yes: one row per verdict, never one per sample |
+| 7 | air calibration verdict | the `CALAIR,` status code (2 OK, 3 warm-up, 4 diving, 5 unsettled, 6 no cells, 7 under the air floor, 8 point discarded by `CAL AIR CLEAR`, 9 discard failed — **code 10 never appears here**: a boot-loaded state is not an event, §3) | yes: one row per verdict, never one per sample |
 | 8 | CAL O2 verdict (wired 2026-11-30) | the `CALO2,` status code (1 armed, 2 running, 3 done, 4 no air point, 5 not armed, 6 diving, 7 ceiling, 8 timeout — §3) | yes: one row per verdict, never one per tick (1 and 2 are not verdicts) |
 | 9 | cellproof PASS | unproven-high mask (bit per cell) | yes |
 | 10 | cellproof FAIL | 0 | yes |

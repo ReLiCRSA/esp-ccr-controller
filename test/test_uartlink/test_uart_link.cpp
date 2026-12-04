@@ -48,6 +48,7 @@ bool hasLineStarting(const char* prefix) {
 
 struct Hooks {
     int wifi = 0, calAir = 0, calO2Arm = 0, calO2Confirm = 0, settings = 0, snaps = 0;
+    int calAirClear = 0;   // §1 P19: the discard hook, counted apart from calAir
     bool wifiLast = false, saveFails = false, openFails = false;
     int closes = 0, opens = 0;
     // What the dive file was handed, in call order: "E<t>,<id>,<value>" for an
@@ -165,6 +166,7 @@ struct Fixture {
         };
         h.saveSettings = [](void*) { return g_fix && !g_fix->hooks.saveFails; };
         h.onCalAir = [](void*) { if (g_fix) g_fix->hooks.calAir++; };
+        h.onCalAirClear = [](void*) { if (g_fix) g_fix->hooks.calAirClear++; };
         h.onCalO2Arm = [](void*) { if (g_fix) g_fix->hooks.calO2Arm++; };
         h.onCalO2Confirm = [](void*) { if (g_fix) g_fix->hooks.calO2Confirm++; };
         h.onSettings = [](void*) { if (g_fix) g_fix->hooks.settings++; };
@@ -241,6 +243,21 @@ void test_command_replies_and_hooks_fire() {
 
     out.clear();
     f.send("CAL AIR");
+    TEST_ASSERT_EQUAL(1, f.hooks.calAir);
+
+    // `CAL AIR CLEAR` (§1 P19, 2026-12-04) raises ONLY the discard hook. Counted
+    // apart from calAir on purpose: a link that raised both would answer a
+    // receipt for a discard and then re-measure the point it was asked to throw
+    // away, in the same control cycle.
+    out.clear();
+    f.send("CAL AIR CLEAR");
+    TEST_ASSERT_TRUE(hasLineStarting("OK CAL AIR CLEAR"));
+    TEST_ASSERT_EQUAL(1, f.hooks.calAirClear);
+    TEST_ASSERT_EQUAL(1, f.hooks.calAir);          // the sampling hook did not fire
+    out.clear();
+    f.send("CAL AIR CLEA");                        // truncated: no hook at all
+    TEST_ASSERT_TRUE(hasLineStarting("ERR CAL AIR takes CLEAR"));
+    TEST_ASSERT_EQUAL(1, f.hooks.calAirClear);
     TEST_ASSERT_EQUAL(1, f.hooks.calAir);
 
     // CAL O2 is a two-step request (2026-11-30): each step raises exactly its
@@ -1179,6 +1196,71 @@ void test_cal_air_verdicts_reach_the_wire_once_each() {
     f.pump(41000);
     TEST_ASSERT_TRUE_MESSAGE(hasLineStarting("E,40,7,3"),
                              "the refusal did not reach the handset downlink");
+
+    // §1 P19 (2026-12-04): the DISCARD is a verdict of its own. It must not
+    // arrive as code 0 — "nothing was asked for this power-up" and "a point
+    // existed and someone threw it away" are different facts, and a handset that
+    // shows a word per code says the wrong sentence if they collide. Nor may it
+    // collide with any sampler verdict, and the numbers of the discarded point
+    // must not stay standing beside a verdict that says they are gone.
+    bridge::CalAir cd;
+    cd.code = bridge::CALAIR_OK; cd.samples = 12; cd.spreadWorst = 23.0f;
+    for (int i = 0; i < 3; ++i) cd.rawAvg[i] = 1500.0f + i;
+    bridge::EventRing r3;
+    bridge::publishCalAirCleared(cd, 70000, 70, r3);
+    bridge::Event ev2;
+    TEST_ASSERT_TRUE_MESSAGE(r3.pop(ev2), "the discard verdict reached no wire row");
+    TEST_ASSERT_EQUAL_UINT16(logfmt::EVT_CAL_AIR, ev2.id);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(bridge::CALAIR_CLEARED, ev2.value,
+                                     "the discard reached the wire as the wrong code");
+    TEST_ASSERT_FALSE_MESSAGE(r3.pop(ev2), "one discard arrived as more than one row");
+    TEST_ASSERT_EQUAL_UINT8(bridge::CALAIR_CLEARED, cd.code);
+    TEST_ASSERT_EQUAL_UINT8(0, static_cast<uint8_t>(cd.samples));
+    TEST_ASSERT_EQUAL_INT(0, static_cast<int>(cd.spreadWorst));
+    TEST_ASSERT_EQUAL_INT(0, static_cast<int>(cd.rawAvg[0]));
+    for (int p = 0; p < n; ++p) {
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(seen[p], static_cast<uint16_t>(bridge::CALAIR_CLEARED),
+                                      "a sampler verdict shares the wire code with the discard");
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(seen[p], static_cast<uint16_t>(bridge::CALAIR_CLEARFAILED),
+                                      "a sampler verdict shares the wire code with a failed discard");
+    }
+    TEST_ASSERT_NOT_EQUAL(static_cast<uint16_t>(bridge::CALAIR_CLEARED),
+                          static_cast<uint16_t>(bridge::CALAIR_CLEARFAILED));
+
+    // §1 P19 item 3: the boot-loaded point is a STATE, not a verdict, so it must
+    // be readable (`GET CALAIR`) without pushing an unsolicited `E,` row at every
+    // client on the link. A row for "a record was read" would be an event with no
+    // decision behind it, and a dive file would fill with it.
+    bridge::CalAir st;
+    cal::AirPoint pt;
+    pt.mask = 0x07; pt.raw[0] = 1560.0f; pt.raw[1] = 1561.0f; pt.raw[2] = 1557.0f;
+    pt.airBar = 0.210f;
+    bridge::EventRing r5;
+    bridge::publishCalAirStored(st, pt, 3000u);
+    bridge::Event ev4;
+    TEST_ASSERT_FALSE_MESSAGE(r5.pop(ev4),
+                              "the stored-point state pushed an E, row: it is a state, "
+                              "not something that happened");
+    TEST_ASSERT_EQUAL_UINT8(bridge::CALAIR_STORED, st.code);
+    TEST_ASSERT_EQUAL_INT(1560, static_cast<int>(st.rawAvg[0]));
+    TEST_ASSERT_EQUAL_INT(1557, static_cast<int>(st.rawAvg[2]));
+    TEST_ASSERT_EQUAL_UINT8(0, static_cast<uint8_t>(st.samples));
+    TEST_ASSERT_EQUAL_INT(0, static_cast<int>(st.spreadWorst));
+
+    // A discard the flash REFUSED must be its own row too: the diver has to be
+    // told the calibration is still active, on the same wire that said CLEAR.
+    bridge::CalAir cf;
+    bridge::EventRing r4;
+    bridge::publishCalAirRefused(cf, bridge::CALAIR_CLEARFAILED, 0u, 80000, 80, r4);
+    bridge::Event ev3;
+    TEST_ASSERT_TRUE(r4.pop(ev3));
+    TEST_ASSERT_EQUAL_UINT16(bridge::CALAIR_CLEARFAILED, ev3.value);
+    TEST_ASSERT_EQUAL_UINT8(bridge::CALAIR_CLEARFAILED, cf.code);
+    out.clear();
+    bridge::publishCalAirCleared(cd, 90000, 90, f.events);
+    f.pump(91000);
+    TEST_ASSERT_TRUE_MESSAGE(hasLineStarting("E,90,7,8"),
+                             "the discard verdict did not reach the handset downlink");
 }
 
 // ---- the depth-source snapshot (what `GET DS` answers from) -----------------

@@ -68,13 +68,15 @@ pio test -e native -e native_o2       # host gate, both optimization levels (cas
                                       # is stated in BENCH.md C2 — re-run it, don't quote it)
 python3 tools/<tool>.py --selftest    # for every tool that has one: hw_accept, soak_logger,
                                       # soak_replay, web_probe, web_storm, heap_fragment,
-                                      # pulse_witness, bench_blindhalf_episode
+                                      # pulse_witness, bench_blindhalf_episode,
+                                      # bench_bootstack, bench_airpoint_predive,
+                                      # bench_cairclear, bench_cycleprobe
 pio run -d handset/<name>             # handset/ sketches are their own projects, on purpose
 ```
 
-Extra `esp32_*` envs in `platformio.ini` (stalltest, twdtmeasure, twdtmask, adatten) are
-bench probes, not dive images. `env:native_o2` is the optimizer gate — what it can and
-cannot catch is written in `platformio.ini` itself.
+Extra `esp32_*` envs in `platformio.ini` (stalltest, twdtmeasure, twdtmask, adatten,
+bootstack, cycleprobe) are bench probes, not dive images. `env:native_o2` is the optimizer
+gate — what it can and cannot catch is written in `platformio.ini` itself.
 
 ## Python environment
 

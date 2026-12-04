@@ -90,6 +90,28 @@ enum CalAirCode : uint8_t {
     CALAIR_NOCELLS = 6,    // failed: no fitted cells to sample
     CALAIR_BADCELLS = 7,   // failed: a fitted cell is under the air floor
                            // (CELL_AIR_MIN_MV) — a bad cell, not an unsettled one
+    CALAIR_CLEARED = 8,    // §1 P19 (2026-12-04): `CAL AIR CLEAR` discarded the
+                           // stored point — flash record and RAM overlay both
+                           // gone, verified by re-reading. Appended, never
+                           // renumbered: code 0 means "no point and none asked
+                           // for this power-up", which is NOT the same fact as
+                           // "a point existed and someone threw it away".
+    CALAIR_CLEARFAILED = 9,// §1 P19: the discard was commanded but the flash
+                           // refused — the record is still there and the
+                           // calibration is STILL ACTIVE. The most dangerous
+                           // outcome to leave unnamed: a diver who believes his
+                           // calibration is gone dives on it anyway.
+    CALAIR_STORED = 10,    // §1 P19 item 3 (2026-12-04): the cells are calibrated
+                           // from a point this boot LOADED from flash, and no
+                           // `CAL AIR` has run since power-up. Code 0 has always
+                           // meant "nothing asked for this power-up", which a
+                           // client used to read as "not calibrated" — while the
+                           // votes were running off a real point. `<raw0..2>`
+                           // carry the raw counts that were loaded, the same
+                           // numbers the boot line printed, so the wire and the
+                           // console can be checked against each other. It is a
+                           // STATE, not a verdict: no `E,` row is pushed for it,
+                           // because nothing happened — the point was read.
 };
 
 struct CalAir {
@@ -282,6 +304,18 @@ void publishCalAir(CalAir& out, const cal::AirCalOutput& a, uint32_t nowMs,
 // after an `OK`.
 void publishCalAirRefused(CalAir& out, uint8_t code, uint32_t warmupLeftS,
                           uint32_t nowMs, uint32_t tSec, EventRing& ring);
+
+// The §1 P19 item 3 state: a point this boot loaded from flash and believed.
+// Field order as everywhere (payload first, `code` last). NO ring row: the boot
+// line announced it, and an `E,` row is a verdict about something that happened,
+// not a statement that a record was read.
+void publishCalAirStored(CalAir& out, const cal::AirPoint& p, uint32_t nowMs);
+
+// The §1 P19 discard verdict (`CAL AIR CLEAR`): the same field order and the
+// same one-row-per-verdict rule as a refusal, under its own name because
+// "the gate turned it down" and "the diver threw the point away" are different
+// facts and a caller reading this file must not confuse them.
+void publishCalAirCleared(CalAir& out, uint32_t nowMs, uint32_t tSec, EventRing& ring);
 
 // The CAL O2 publication (see CalO2). ARMED and RUNNING update the struct only
 // — one `E,` row per verdict, never per tick, exactly the CAL AIR rule. The

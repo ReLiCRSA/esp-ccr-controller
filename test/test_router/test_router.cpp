@@ -782,6 +782,42 @@ void test_cal_o2_accepted_and_cal_depth_gone() {
     TEST_ASSERT_TRUE(r.actions & CommandRouter::ACT_CAL_AIR);
 }
 
+// `CAL AIR CLEAR` (§1 P19, 2026-12-04): the discard is a command, not an
+// implication of a settings wipe, and its reply is a RECEIPT like every other
+// calibration verb — the erase happens on the control core and can fail there.
+void test_cal_air_clear_is_a_receipt_on_its_own_bit() {
+    Bench b;
+    CommandRouter::Response r;
+
+    // Its own action bit, and a NEW number: bits 5..8 are retired and never
+    // recycled, so a hook cannot mean something other than what the sender meant.
+    TEST_ASSERT_EQUAL_UINT32(1u << 15, static_cast<uint32_t>(CommandRouter::ACT_CAL_AIR_CLEAR));
+
+    b.run("CAL AIR CLEAR", r);
+    TEST_ASSERT_TRUE_MESSAGE(has(r, "OK CAL AIR CLEAR"),
+                             "the discard did not answer its own receipt");
+    TEST_ASSERT_TRUE(r.actions & CommandRouter::ACT_CAL_AIR_CLEAR);
+    // And it must not drag the sampling run along with it: a client that asks to
+    // throw the point away must not get a 12 s window started in the same cycle.
+    TEST_ASSERT_FALSE_MESSAGE(r.actions & CommandRouter::ACT_CAL_AIR,
+                              "`CAL AIR CLEAR` also raised the CAL AIR request bit");
+
+    // Mid-dive the same lock as every calibration verb: dropping the cell map to
+    // the factory slope while the deco engine reads ppO2 off it is not a thing a
+    // remote command may do.
+    b.run("DIVE START");
+    b.run("CAL AIR CLEAR", r);
+    TEST_ASSERT_TRUE(has(r, "ERR cal locked in dive"));
+    TEST_ASSERT_EQUAL_UINT32(CommandRouter::ACT_NONE, r.actions);
+    b.run("DIVE END");
+
+    // A truncated verb is refused at the grammar, with no bit raised: the client
+    // that typed `CAL AIR CLEA` gets a syntax error, not a sampling run.
+    b.run("CAL AIR CLEA", r);
+    TEST_ASSERT_TRUE(has(r, "ERR CAL AIR takes CLEAR"));
+    TEST_ASSERT_EQUAL_UINT32(CommandRouter::ACT_NONE, r.actions);
+}
+
 // GET CALAIR is how any client learns what the air calibration actually did:
 // `OK CAL AIR` only ever meant "requested", and until 2026-11-24 the verdict
 // (numbers, or the reason it refused) existed only on the USB console.
@@ -810,6 +846,30 @@ void test_get_calair_reports_the_verdict_not_the_request() {
     // In progress, so a client can tell "still sampling" from "refused".
     cal.code = bridge::CALAIR_RUNNING; cal.atMs = b.now; cal.samples = 7;
     TEST_ASSERT_TRUE(std::strstr(b.run("GET CALAIR").text, "CALAIR,1,0,7,23,1502,1488,0,0"));
+
+    // §1 P19: a discarded point is its OWN answer. Code 0 means "nothing has
+    // been asked for this power-up"; a diver who cleared a real calibration and
+    // then asks must be told it was cleared, with no numbers left standing.
+    cal = bridge::CalAir{};
+    cal.code = bridge::CALAIR_CLEARED; cal.atMs = b.now - 5000;
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALAIR").text, "CALAIR,8,5,0,0,0,0,0,0"));
+
+    // §1 P19 item 3: a point LOADED from flash is a state a client can now ask
+    // about. Code 0 used to be the only answer after such a boot, and a handset
+    // that read it as "not calibrated" was wrong: the votes were already running
+    // off the loaded point. Code 10 carries the record's raw counts.
+    cal = bridge::CalAir{};
+    cal.code = bridge::CALAIR_STORED; cal.atMs = b.now - 7000;
+    cal.rawAvg[0] = 1560.0f; cal.rawAvg[1] = 1561.0f; cal.rawAvg[2] = 1557.0f;
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALAIR").text,
+                                 "CALAIR,10,7,0,0,1560,1561,1557,0"));
+
+    // And a discard the flash refused is a different fact again — the calibration
+    // is still active, and a client reading code 0 here would believe the
+    // opposite of the truth.
+    cal = bridge::CalAir{};
+    cal.code = bridge::CALAIR_CLEARFAILED; cal.atMs = b.now;
+    TEST_ASSERT_TRUE(std::strstr(b.run("GET CALAIR").text, "CALAIR,9,0,0,0,0,0,0,0"));
 
     // A session with nothing wired up says so rather than inventing a result.
     b.router.setCalAir(nullptr);
@@ -1373,6 +1433,7 @@ int main() {
     RUN_TEST(test_log_and_calibration_commands_delegations);
     RUN_TEST(test_log_export_is_refused_mid_dive);
     RUN_TEST(test_cal_o2_accepted_and_cal_depth_gone);
+    RUN_TEST(test_cal_air_clear_is_a_receipt_on_its_own_bit);
     RUN_TEST(test_get_calair_reports_the_verdict_not_the_request);
     RUN_TEST(test_get_calo2_reports_the_verdict_not_the_request);
     RUN_TEST(test_time_set_is_range_checked_and_delegated);

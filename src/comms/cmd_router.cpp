@@ -759,6 +759,13 @@ void CommandRouter::exec(const char* line, Response& r) {
                 // reaches the wire too — `E,<t>,7,<code>` as it happens, and
                 // `GET CALAIR` to read it afterwards (bridge::CalAirCode).
                 case CalAction::AIR:    r.actions |= ACT_CAL_AIR;      replyOk(r, "CAL AIR"); break;
+                // `CAL AIR CLEAR` (§1 P19): also a RECEIPT, not a verdict — the
+                // erase runs on the control core, next cycle, and can fail there
+                // (flash refuses). The verdict is `E,<t>,7,8` and `GET CALAIR`
+                // code 8. The dive lock above covers it: discarding the point
+                // mid-dive would drop the cells back to the factory slope while
+                // the deco engine is reading ppO2 from them, so it is refused.
+                case CalAction::AIR_CLEAR: r.actions |= ACT_CAL_AIR_CLEAR; replyOk(r, "CAL AIR CLEAR"); break;
                 case CalAction::O2:         r.actions |= ACT_CAL_O2_ARM;     replyOk(r, "CAL O2 ARMED"); break;
                 case CalAction::O2_CONFIRM: r.actions |= ACT_CAL_O2_CONFIRM; replyOk(r, "CAL O2"); break;
                 default: replyErr(r, "bad cal"); break;

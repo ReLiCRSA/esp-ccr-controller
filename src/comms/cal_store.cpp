@@ -16,9 +16,11 @@ namespace {
 // from the settings store's on purpose — the wipe nvs_store.cpp does on a schema
 // mismatch (its only wipe; there is no factory-reset command on this firmware)
 // must not silently throw away a calibration the diver measured, and the other
-// way round: recalibrating must not be what resets his setpoints. Nothing today
-// erases THIS namespace — CAL AIR overwrites the point, and docs/REVIEW.md 1
-// carries "no wire command discards a stored air point" as an open item.
+// way round: recalibrating must not be what resets his setpoints. Erasing THIS
+// namespace is a deliberate, commanded act only: `CAL AIR CLEAR` (§1 P19,
+// closed 2026-12-04) removes the air key through clearAirPoint() below. There
+// is still no factory-reset command on this firmware, and a settings-schema
+// wipe never touches a calibration.
 const char kNamespace[] = "cellcal";
 const char kAirKey[] = "air";
 
@@ -94,6 +96,36 @@ Load loadAirPoint(cal::AirPoint& out) {
     for (int i = 0; i < 3; ++i) out.raw[i] = getFloat(rec + 2 + i * 4);
     out.airBar = getFloat(rec + 2 + 12);
     return Load::OK;
+}
+
+Clear clearAirPoint() {
+    // Was there anything to discard? Asked separately from the erase because
+    // nvs_erase_key answers NOT_FOUND for an absent key, and that answer must
+    // not become a false failure for a board that is already in the state the
+    // diver asked for. getBytesLength is enough here: it reports the stored
+    // length without a decode, and "some record of any shape is present" is the
+    // question — a FOREIGN-layout record is exactly what a diver may want gone.
+    Preferences probe;
+    bool present = false;
+    if (probe.begin(kNamespace, true)) {
+        present = probe.getBytesLength(kAirKey) > 0;
+        probe.end();
+    }
+    if (!present) return Clear::NONE;
+
+    Preferences prefs;
+    if (!prefs.begin(kNamespace, false)) return Clear::FAILED;
+    const bool erased = prefs.remove(kAirKey);
+    prefs.end();
+    (void)erased;  // not believed on its own: the state, not the call, is graded
+
+    // The mirror of saveAirPoint's read-back: the ONLY evidence the point is
+    // gone is that the boot's own reader now finds nothing. A remove() that
+    // returned true while the record survived would otherwise answer `OK CAL
+    // AIR CLEAR` to a diver whose next boot still calibrates off the dead point.
+    cal::AirPoint back;
+    if (loadAirPoint(back) != Load::NONE) return Clear::FAILED;
+    return Clear::REMOVED;
 }
 
 } // namespace calstore

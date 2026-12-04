@@ -87,6 +87,10 @@ public:
                                    // owns it; the arm can still be refused there
                                    // for want of an air point — see CalO2Code)
         ACT_CAL_O2_CONFIRM = 1 << 14,// `CAL O2 CONFIRM`: start the enrichment
+        // 1 << 15 (§1 P19, 2026-12-04): `CAL AIR CLEAR` discards the stored air
+        // point — flash record and RAM overlay together. A new bit, never a
+        // recycled 5..8, same rule as 13/14 above.
+        ACT_CAL_AIR_CLEAR = 1 << 15,
     };
 
 

@@ -57,9 +57,27 @@ enum class Load : uint8_t {
 };
 
 /// Read the raw record. `out` is only meaningful when this returns OK; every
-/// other path leaves it at its defaults. The caller then runs
-/// cal::judgeAirPoint() on the OK payload — checksum is not calibration.
+/// other path leaves it at its defaults. The caller then runs cal::judgeAirPoint()
+/// on the OK payload — checksum is not calibration.
 Load loadAirPoint(cal::AirPoint& out);
+
+/// Discard the record (§1 P19, 2026-12-04): `CAL AIR CLEAR`. Removes the key,
+/// then RE-READS through the same loadAirPoint() the boot uses and requires
+/// NONE — the mirror of saveAirPoint's write-then-verify. Without the read-back
+/// a "cleared" answer would rest on erase() reporting success while a stale
+/// record still greets the next boot, which is the exact bug this command exists
+/// to avoid.
+/// Three answers because "nothing was there" is not a failure: nvs_erase_key
+/// reports NOT_FOUND for an absent key, and a board whose point was already
+/// gone has reached exactly the state the diver asked for. FAILED means the
+/// record is STILL on flash — the caller keeps its RAM point and must say so,
+/// because a discard that did not happen cannot be reported as one that did.
+enum class Clear : uint8_t {
+    NONE = 0,     // no record on flash to discard (idempotent)
+    REMOVED = 1,  // the record was there and is gone (read-back-verified)
+    FAILED = 2,   // still there: erase or verification failed
+};
+Clear clearAirPoint();
 
 } // namespace calstore
 } // namespace comms

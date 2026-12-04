@@ -3393,6 +3393,126 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       starved pack witnessed as a miss — and that leg still formally demands
       its clean metal witness with the console print in the capture.
 
+       its clean metal witness with the console print in the capture.
+
+## 2026-12-04 night — `CAL AIR CLEAR` reaches the wire, and the control iteration is attributed to two flash writes (§1 P19 closed, §1 P22 half closed)
+
+- [x] **Ports named before anything was trusted**, per the standing rule:
+      `tools/port_id.py --listen 4` → `/dev/ttyUSB0` = the controller's own console
+      (RTS→EN gives a real cold boot), `/dev/ttyACM1` = the handset bridge (live
+      controller UART2 downlink). No `uploadfs` anywhere; the NVS air point is the
+      thing under test, and the leg below is written to **restore** it.
+
+- [x] **§1 P19's missing discard path shipped as a protocol append and run on metal.**
+      `CAL AIR CLEAR` → parser `CalAction::AIR_CLEAR` → router
+      `ACT_CAL_AIR_CLEAR = 1 << 15` (a **new** bit; 5..8 are retired, not recycled) →
+      `hw.onCalAirClear` → `g_calAirClearRequest` → ControlTask, which erases the flash
+      record and the RAM overlay together (`calstore::clearAirPoint()` →
+      `Clear::{NONE,REMOVED,FAILED}`, erase verified by reading the record back through
+      the reader a boot uses) and then re-runs the boot's own `seedCellCal()` — so a
+      discard takes the **O2 span** with it. New codes: `CALAIR,8` cleared, `CALAIR,9`
+      clear-failed. `tools/bench_cairclear.py` (9 phases A–I, exit-0 graded):
+      `~/.platformio/penv/bin/python tools/bench_cairclear.py --con /dev/ttyUSB0
+      --hs /dev/ttyACM1 logs/cairclear_20261204.log` → **run 1 FAILED on its own
+      guard** (it watched the near-miss window for 3 s, found 1 console line and refused
+      to grade a "no sampling started" claim over a window it had barely seen — the easy
+      false pass, caught by the tool); after widening the watch to 12 s with a 2-line
+      floor, **run 2 exit 0**, `logs/cairclear_20261204_run2.log`: boot 1 loads
+      `1616/1608/1494` and answers `CALAIR,10,8,0,0,1616,1608,1494,0`; `CAL AIR CLEA`
+      refused at the grammar with the point intact; `CAL AIR CLEAR` → `OK CAL AIR CLEAR`,
+      console names the discarded raws **equal to the ones the boot loaded**, wire code 8
+      with the payload zeroed, `E,26,7,8` durable; second CLEAR takes the idempotent
+      "no point was on flash to discard" path and still answers 8; cold boot 2 prints
+      `cal air: no point on flash` **and** the `[CELLS UNCALIBRATED]` nag (state and nag
+      agree); `CAL AIR` restores `1608/1588/1489` and cold boot 3 reloads exactly those;
+      `beats=23 min_stk=1956 max_worst=674` across the four boots — the discard path digs
+      no new stack floor. `--selftest` **21 fixtures, exit 0**.
+      Firmware-side honesty fix found by reading the capture, not by a test: the NONE
+      branch used to print the counts it held **after** the reseed beside a "discarded"
+      verb — numbers a diver would read as thrown away when nothing was. It now names no
+      raws when it erased nothing, and the selftest fixture moved with it.
+
+- [x] **§1 P19 item 3 closed on the same append: code 10 makes a boot-loaded point
+      readable.** `CALAIR,10` (`CALAIR_STORED`) answers `GET CALAIR` on a boot that
+      loaded its point off flash, carrying the record's raw counts — the same numbers the
+      boot line printed. It is a **state, not a verdict**, so it pushes no `E,` row
+      (`bridge::publishCalAirStored`, sent by ControlTask off `g_calAirStoredPending`);
+      a boot that loaded nothing still answers code 0. Metal, `logs/sanity_cair_20261204.log`
+      (clean shipping image, no probe define): boot loads `1620/1623/1476`, no nag,
+      `CALAIR,10,11,0,0,1620,1623,1476,0`, 9 beats, `worst=` max 6 ms — **7 checks,
+      exit 0**. Graders follow the contract both ways: `hw_accept.py`'s matrix accepts
+      `CALAIR,0,…` **or** `CALAIR,10,age,0,0,raw,raw,raw,0` on an early `GET CALAIR`
+      (which one is right is decided by that boot's console line) and adds
+      `CAL AIR CLEA` → `ERR CAL AIR takes CLEAR`, while the destructive verb itself never
+      runs inside the acceptance matrix; `bench_airpoint_predive.py`'s phase-D row was
+      **inverted** from "the wire cannot see it (graded gap)" to "code 10 with the boot's
+      own counts", with two planted faults (back to code 0; counts zeroed behind a code 10)
+      both reddening it — `--selftest` **30 fixtures, exit 0**.
+
+- [x] **§1 P22's period stretch now has a name, and the name is not "scheduling".**
+      New probe `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` (`-DCYCLEPROBE`,
+      bench-only, never a dive image): it reuses §1 P21's region tags and **times** them.
+      Per closed control iteration: `span` (start-to-start — the same quantity HB calls
+      `worst=`), `attr` (inside named brackets), `unattr` (not running). Grader:
+      `~/.platformio/penv/bin/python tools/bench_cycleprobe.py logs/<capture>.log
+      --report 200` — exit code graded, `--selftest` **14 fixtures, exit 0**, checks
+      including `attr + unattr == span` on every line and *probe max span == HB max
+      `worst=`* in the same capture (one quantity, two code paths).
+      **The probe went blind, then lied, before it answered.** Capture 1: `kNameLen` was
+      24 and the tag `cycle:fuse-check+sensorcopy` is 27 — the stored name was truncated,
+      `slotFor`'s `strncmp` lookup missed, every ACT registered a **new** slot, the
+      24-slot table filled, and `logs/cycleprobe_20261204_run2.log` holds 1983
+      `CYCLEPROBE-VIOLATION` lines with **zero** attribution lines (it reported being blind
+      rather than inventing numbers — right direction, useless answer). Capture 3 printed
+      `attr=508ms` over four regions listed as `=0ms`: the printer read the live table
+      **after** `step()` had zeroed it. Fixes: width 32, over-long tags **refused and
+      reported** (never truncated), lookup is `strcmp`, the report carries its own
+      per-region microseconds (`rep.topUs`), and `test/test_cycleprobe` refuses any
+      vocabulary outgrowing either table — the blindness is caught on the host now.
+      Capture 4/5 split `predive:record+console` in two to ask *which half* costs, and
+      **`logs/cycleprobe_20261204_run5.log` grades exit 0, 9 checks 0 failures**:
+      `it=28529 span=524ms` = `predive:record+console=508ms` + `predive:announce=11ms`;
+      `it=92386 span=522ms` = `aircal:sample+flash=521ms`; `unattr=0ms` on both, and the
+      probe's max span **equals** HB's max `worst=` (524 ms) in that capture. So the
+      500 ms class is ControlTask committing LittleFS rows inline — the record row the
+      pre-dive writes, and the calibration point `CAL AIR` saves — **not** the scheduler,
+      and the blocking console `printf` every earlier leg suspected is the **11 ms** term.
+      Mutation battery for the probe's own fixes (`/tmp/opencode/mutate_cycleprobe_fixes.py`):
+      **6 mutants, exit 0** — refusal removed, width back to 24, `strcmp`→`strncmp`,
+      `topUs` zeroed, table shrunk to 14, grader's capture-stamp stripping removed — each
+      reddening its named test, every restore byte-identical
+      (`logs/cycleprobe_fixes_mutation_20261204.log`).
+
+- [x] **Gates and mutation batteries for the whole change set** (same day): host
+      `pio test -e native -e native_o2` **1092/1092**; `hw_accept --selftest` **320 rows
+      exit 0**; `web_probe --selftest` 143 rows; `soak_logger --selftest` 30 fixtures;
+      firmware-path battery **8 mutants exit 0** (`logs/p19_clear_mutation_20261204.log`:
+      parser case deleted, a retired action bit recycled, the hook unwired, the store
+      verdict forced to `NONE`, payload left standing, code 10 collapsed to 0, raws dropped
+      from the record line, state pushed as an `E,` row); new-grader battery **10
+      weakenings exit 0** (`logs/graders_mutation_20261204.log`). Every restore verified
+      byte-identical. Probe build un-seeded afterwards: the board was reflashed with clean
+      `env:esp32` and re-witnessed by the code-10 sanity leg above — that clean run **is**
+      part of the witness.
+
+- [ ] **Owed from this session.** (a) P19's refusal side: a stored record under
+      `CELL_AIR_MIN_COUNTS` must print the boot FLOOR sentence, which needs a fitted cell
+      reading below 1152 counts — unreachable from the wire by construction. (b) The
+      dive-locked refusal of `CAL AIR CLEAR` is host-tested at the router but no metal leg
+      has attempted the verb mid-dive. (c) `clearAirPoint()`'s read-back is not
+      host-compiled (`cal_store.cpp` needs `Preferences`), so it is witnessed only by the
+      post-discard cold boot. (d) P22: no capture has ever shown `rblind>0` — the
+      lost-window shape stays unobserved — and nobody has yet metered `worst=` after moving
+      those two flash writes off ControlTask. (e) **The served page's byte agreement is NOT
+      witnessed for this page change.** `src/comms/web_page.h` gained the code 8/9/10 labels
+      and a code-10 detail line (`raw …/…/… loaded at boot (Ns of uptime)`), `data/index.html`
+      was regenerated by `sync_webdata.py` (47338 bytes) and the image was reflashed so the
+      flash matches the repo — but this PC still has no route to the board (`curl
+      192.168.4.1` fails, §1 P16), so `web_probe.py`'s repo/flash/served three-way byte check
+      has not run since the edit. It runs in the first web leg the Wi-Fi allows. No
+      `CAL AIR CLEAR` button was added to the page: the verb is destructive and the handset
+      carries it; that is an owner call, not an omission to paper over.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

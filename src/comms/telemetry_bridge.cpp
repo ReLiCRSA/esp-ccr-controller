@@ -173,6 +173,23 @@ void publishCalAirRefused(CalAir& out, uint8_t code, uint32_t warmupLeftS,
     if (!ring.push({tSec, logfmt::EVT_CAL_AIR, code})) ring.noteDropped();
 }
 
+void publishCalAirStored(CalAir& out, const cal::AirPoint& p, uint32_t nowMs) {
+    for (int i = 0; i < 3; ++i) out.rawAvg[i] = p.raw[i];
+    out.spreadWorst = 0.0f;   // a stored record carries no window spread
+    out.samples = 0;          // nothing was sampled this power-up
+    out.warmupLeftS = 0;
+    out.atMs = nowMs;         // the boot instant: `age` then reads as uptime
+    out.code = CALAIR_STORED;
+    // Deliberately no ring.push(): see the header.
+}
+
+void publishCalAirCleared(CalAir& out, uint32_t nowMs, uint32_t tSec, EventRing& ring) {
+    // Deliberately the refusal's body: a discard carries no payload, so every
+    // number goes to zero and only the code distinguishes it. Kept as its own
+    // function so main.cpp's call site reads as the act it is.
+    publishCalAirRefused(out, CALAIR_CLEARED, 0u, nowMs, tSec, ring);
+}
+
 void publishCalO2(CalO2& out, uint8_t code, uint8_t passMask, uint8_t failMask,
                   const float rawAvg[3], uint32_t nowMs, uint32_t tSec,
                   EventRing& ring) {

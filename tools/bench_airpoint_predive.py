@@ -22,10 +22,10 @@ What it drives, in order, and what each phase has to show:
      the reader a boot uses), and `GET CALAIR` answers code 2 with the raws.
   D  an EN cycle through the console's RTS pin: the boot loads the point
      (same raws as the save — numbers, not adjectives), the nag is gone from a
-     boot that was actually captured, and `GET CALAIR` still answers code 0:
-     the wire cannot see that a boot loaded anything. That last one is a
-     documented gap (§1 P19 item 3), graded here so it cannot quietly become a
-     claim of visibility.
+     boot that was actually captured, and `GET CALAIR` answers code 10 carrying
+     those same counts, so a client CAN ask whether this boot is calibrated from
+     flash (§1 P19 item 3, closed on metal 2026-12-04). Graded by number, so the
+     claim cannot outlive a firmware that goes back to answering code 0.
   E  CHECK on that reboot, with cells calibrated from flash and never
      re-sampled this power-up: `PRE,` walks to its verdict — the five addressed
      steps PASS, field 6 (the passed bit) is 0, and field 7 (the appended
@@ -221,11 +221,22 @@ def grade(ev):
       saved and back and saved.groups() == back.groups(),
       f"saved {saved.groups() if saved else None} vs loaded "
       f"{back.groups() if back else None}")
-    after = [l for l in ev.calair_wire if int(l.split(",")[1]) == 0]
-    g("D the wire still says 'no CAL AIR since this power-up' after a loaded "
-      "boot (the gap in §1 P19 item 3, recorded not glossed)",
-      bool(after) and CAL_LOADED in b2,
-      f"CALAIR answers: {after or ev.calair_wire[-2:]}")
+    # §1 P19 item 3, closed on metal 2026-12-04: a boot that loaded its point off
+    # flash says so on the wire (code 10) and names the SAME counts the boot line
+    # printed. Graded by number, so a firmware that slips back to code 0 reddens
+    # this row instead of quietly satisfying it.
+    seen10 = [l for l in ev.calair_wire if l.startswith("CALAIR,10,")]
+    counts10 = None
+    if seen10:
+        try:
+            counts10 = tuple(int(x) for x in seen10[0].split(",")[5:8])
+        except ValueError:
+            counts10 = None
+    g("D the wire names the boot-loaded point: code 10 with the boot's own counts "
+      "(§1 P19 item 3, closed on metal)",
+      bool(seen10) and CAL_LOADED in b2 and back is not None
+      and counts10 == tuple(int(x) for x in back.groups()),
+      f"CALAIR code-10 answers: {seen10 or ev.calair_wire[-2:]}")
     g("E CHECK was sent and the sequence answered",
       ev.check_sent and ev.pre_final is not None,
       f"check_sent={ev.check_sent}, last PRE answer: {ev.pre_final}")
@@ -514,7 +525,7 @@ def _fixture():
     for ln in ["cal air: REFUSED - cells still warming up (24 s left)"]:
         parse_console(ln, ev, "boot1", "B")
     for ln in ["CALAIR,3,1,0,0,0,0,0,24", "CALAIR,2,8,12,29,1562,1568,1580,0",
-               "CALAIR,0,0,0,0,0,0,0,0"]:
+               "CALAIR,10,8,0,0,1562,1568,1580,0"]:
         parse_handset(ln, ev)
     for ln in ["cal air: sampling (1 Hz x 12, trend-band-limited)",
                "cal air: OK  raw cell0=1562 cell1=1568 cell2=1580  worst spread 29  (12 samples)",
@@ -567,9 +578,9 @@ def selftest():
            h["E the fire tail closes: pulses == windows, 0 missed, 0 blind"])
     expect("...and the loaded raws equal the saved raws",
            h["D the loaded raws are the raws that were saved"])
-    expect("...and the wire's blindness is itself a graded fact",
-           h["D the wire still says 'no CAL AIR since this power-up' after a loaded "
-              "boot (the gap in §1 P19 item 3, recorded not glossed)"])
+    expect("...and the wire naming the loaded point (code 10 + counts) is a graded fact",
+           h["D the wire names the boot-loaded point: code 10 with the boot's own counts "
+              "(§1 P19 item 3, closed on metal)"])
 
     # --- planted faults: each must redden exactly its own claim ---------------
     ev = _fixture()
@@ -719,12 +730,22 @@ def selftest():
            not n["B the gate refusal reached the wire with seconds left"])
 
     ev = _fixture()
-    ev.calair_wire = [l.replace("CALAIR,0,0,0,0,0,0,0,0", "CALAIR,2,8,12,29,1,2,3,0")
+    ev.calair_wire = [l.replace("CALAIR,10,8,0,0,1562,1568,1580,0",
+                                "CALAIR,0,0,0,0,0,0,0,0")
                       for l in ev.calair_wire]
     n = _names(grade(ev))
-    expect("pretending the wire can see a boot-loaded point is caught",
-           not n["D the wire still says 'no CAL AIR since this power-up' after a loaded "
-                 "boot (the gap in §1 P19 item 3, recorded not glossed)"])
+    expect("a wire that cannot see the boot-loaded point is caught",
+           not n["D the wire names the boot-loaded point: code 10 with the boot's own counts "
+                 "(§1 P19 item 3, closed on metal)"])
+
+    ev = _fixture()
+    ev.calair_wire = [l.replace("CALAIR,10,8,0,0,1562,1568,1580,0",
+                                "CALAIR,10,8,0,0,0,0,0,0")
+                      for l in ev.calair_wire]
+    n = _names(grade(ev))
+    expect("a code-10 answer that hides the counts behind zeros is caught",
+           not n["D the wire names the boot-loaded point: code 10 with the boot's own counts "
+                 "(§1 P19 item 3, closed on metal)"])
 
     # parser shape guards: a malformed line must not raise
     ev = Evidence()

@@ -263,8 +263,20 @@ PROTOCOL_CHECKS = [
     # never sends `CAL O2 CONFIRM` (that starts enrichment; its leg is the gas
     # rig in BENCH.md). `CAL DEPTH` was deleted from the grammar the same day:
     # it does not parse, so the answer is a syntax error, not a refusal.
-    ("GET CALAIR", r"^CALAIR,0,0,0,0,0,0,0,0$",
-     "nothing calibrated yet: code 0, not a result invented out of a zero"),
+    # §1 P19 item 3 (2026-12-04): the boot's air state is no longer invisible. A
+    # board with no record answers code 0 — "nothing asked for this power-up",
+    # and NOT a result invented out of a zero. A board that LOADED a point from
+    # flash answers code 10 with that record's raw counts. Which one is correct
+    # is decided by the boot line, and that pairing is graded where the boot is
+    # captured: tools/bench_cairclear.py and bench_airpoint_predive.py. Here the
+    # matrix accepts either exact shape and refuses anything else.
+    ("GET CALAIR", r"^(CALAIR,0,0,0,0,0,0,0,0|CALAIR,10,\d+,0,0,\d+,\d+,\d+,0)$",
+     "air state at boot: code 0 (no point) or 10 (loaded from flash, with its raws)"),
+    # A truncated discard is a grammar error, not a sampling run. Graded here
+    # because the destructive verb itself never runs in the matrix: an acceptance
+    # run must not throw away the bench's calibration. (§1 P19 item 2.)
+    ("CAL AIR CLEA", r"^ERR CAL AIR takes CLEAR$",
+     "a near-miss discard is refused at the grammar: no silent 12 s sampling run"),
     ("CAL DEPTH", r"^ERR unknown CAL target$",
      "the deleted verb does not even parse: no dead door kept open"),
     ("CAL O2", r"^OK CAL O2 ARMED$",

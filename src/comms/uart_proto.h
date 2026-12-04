@@ -61,7 +61,11 @@ enum class Kind : uint8_t {
 // accurate without one, and the pre-dive DEPTH step that does exist is a
 // sensor-health check, not a calibration. Removing the enumerator is what
 // keeps a dead feature from being wired up again by the next person.
-enum class CalAction : uint8_t { NONE, AIR, O2, O2_CONFIRM };
+// `AIR_CLEAR` (2026-12-04, §1 P19): `CAL AIR CLEAR` discards the stored air
+// point — flash record AND the RAM overlay — so a board can answer step 2's
+// "no valid calibration" honestly after a bad CAL AIR was committed. Appended:
+// the existing enumerators keep their values.
+enum class CalAction : uint8_t { NONE, AIR, O2, O2_CONFIRM, AIR_CLEAR };
 
 struct Command {
     Kind kind = Kind::UNKNOWN;

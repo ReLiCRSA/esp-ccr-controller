@@ -55,6 +55,12 @@ public:
                                void* ctx) = nullptr;
         bool (*saveSettings)(void* ctx) = nullptr;
         void (*onCalAir)(void* ctx) = nullptr;
+        // §1 P19 (2026-12-04): `CAL AIR CLEAR`. Same split as onCalAir — the
+        // router raises the bit, the hook flips a ControlTask flag, and the
+        // erase plus the RAM reset happen on the control core where the cell
+        // map lives. It is NOT done in the command task: that task would be
+        // rewriting calibration numbers ControlTask is reading mid-cycle.
+        void (*onCalAirClear)(void* ctx) = nullptr;
         // CAL O2 arm/confirm (2026-11-30): the router raises the action bits,
         // the hook flips the ControlTask flags — same split as onCalAir, and
         // for the same reason: the valve and the raw cells belong to the

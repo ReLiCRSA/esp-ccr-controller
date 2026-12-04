@@ -57,6 +57,29 @@ void test_two_step_cal_confirm() {
     TEST_ASSERT_EQUAL_UINT8(Kind::CAL, c.kind);
     TEST_ASSERT_EQUAL_UINT8(CalAction::AIR, c.cal);
 
+    // `CAL AIR CLEAR` (§1 P19, 2026-12-04): the trailing token selects the
+    // discard, and plain `CAL AIR` above keeps its exact old parse.
+    c = parsed("CAL AIR CLEAR");
+    TEST_ASSERT_EQUAL_UINT8(Kind::CAL, c.kind);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(CalAction::AIR_CLEAR, c.cal,
+                                    "`CAL AIR CLEAR` did not parse as a discard");
+    // Extra whitespace must not turn a discard into a sampling run, or the other
+    // way round.
+    c = parsed("CAL   AIR   CLEAR");
+    TEST_ASSERT_EQUAL_UINT8(CalAction::AIR_CLEAR, c.cal);
+    c = parsed("CAL AIR ");            // trailing space is not a token
+    TEST_ASSERT_EQUAL_UINT8(CalAction::AIR, c.cal);
+
+    // A near-miss tail is a syntax error, never a silent plain-AIR: a client
+    // that typed `CAL AIR CLEA` must not get a 12 s sampling window, and must
+    // not read `OK CAL AIR` as if its discard had been accepted.
+    Command junk;
+    const char* jerr = nullptr;
+    TEST_ASSERT_FALSE_MESSAGE(proto::parseCommand("CAL AIR CLEA", junk, &jerr),
+                              "a truncated CLEAR parsed as plain CAL AIR");
+    TEST_ASSERT_NOT_NULL(jerr);
+    TEST_ASSERT_EQUAL_STRING("CAL AIR takes CLEAR", jerr);
+
     c = parsed("CAL O2");               // arm step
     TEST_ASSERT_EQUAL_UINT8(CalAction::O2, c.cal);
     c = parsed("CAL O2 CONFIRM");       // execute step

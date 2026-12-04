@@ -49,6 +49,7 @@
 #include "util/numfmt.h"
 #include "util/stackwatch.h"
 #include "util/bootstack.h"   // §1 P21 probe; compiles to nothing unless -DBOOTSTACK
+#include "util/cycleprobe.h"  // §1 P22 probe; compiles to nothing unless -DCYCLEPROBE
 #include "util/warmup.h"
 #include "control/cellhist.h"
 #include "comms/uart2_task.h"
@@ -233,6 +234,19 @@ cellhist::Hist g_cellHist;
 // Settings + command surface (referenced by comms/uart2_task.cpp).
 settings::Registry g_settings;
 volatile bool g_calAirRequest = false;
+// `CAL AIR CLEAR` (§1 P19, 2026-12-04): the command task raises it; ControlTask
+// erases the flash record and resets the RAM cell map on ITS cycle, because the
+// cell map is ControlTask's to write (the command tasks only ever read the
+// published view). Declared volatile for the same cross-task reason as below.
+volatile bool g_calAirClearRequest = false;
+// §1 P19 item 3 (2026-12-04): a point this boot LOADED from flash, waiting to be
+// published. setup() reads the record; ControlTask publishes it, because the
+// CalAir struct is ControlTask's single-writer state and the command tasks only
+// read the published view. The latch is not read once at task start: setup() and
+// the task's first cycle have no order between them, so the publish happens on
+// the first cycle that FINDS the latch set, whenever setup() set it.
+volatile bool g_calAirStoredPending = false;
+cal::AirPoint g_calAirStoredPoint;
 // CAL O2 request flags (2026-11-30): the command task raises, ControlTask
 // reads/clears — the g_calAirRequest discipline, declared volatile for the
 // same cross-task reason (see session_wiring.cpp).
@@ -1022,6 +1036,12 @@ util::WarmupGate g_warmupGate;
 // them only in a boot log nobody scrolls back through.
 std::atomic<uint16_t> g_clampPending{0};
 
+// Defined below with the boot paths, called from ControlTask's `CAL AIR CLEAR`
+// branch (§1 P19): the discard returns the cell map to exactly the factory map a
+// board with no point on flash has, and reusing the boot's own seeder is the
+// point — two seeders would be two opinions about what "uncalibrated" means.
+static void seedCellCal();
+
 static void controlTask(void*) {
 #ifdef TEST_TWDT_PANIC
     // Bench-only (env:esp32_twdtmeasure): NOT subscribed, so the control task's
@@ -1035,7 +1055,9 @@ static void controlTask(void*) {
     // §1 P21 probe: the first sample of this task's own watermark, taken before
     // any of its work. Every later drop is a path that ran AFTER this point.
     BOOTSTACK_ACT("boot:entry");
+    CYCLEPROBE_ACT("boot:entry");
     BOOTSTACK_BEGIN();
+    CYCLEPROBE_BEGIN();
 
     int64_t cycleStartUs = (int64_t)esp_timer_get_time();
     uint32_t next = millis() + CONTROL_TASK_PERIOD_MS;
@@ -1085,11 +1107,13 @@ static void controlTask(void*) {
         // for everything, which the 2026-12-04 first run proved.
         BOOTSTACK_BEAT();
         BOOTSTACK_ACT("cycle:top");
+        CYCLEPROBE_ACT("cycle:top");
         const uint32_t now = millis();
         // Latch the warm-up verdict every cycle, while `now` is small and
         // monotone; the CAL AIR path below then never compares boot epochs.
         g_warmupGate.update(PREDIVE_WARMUP_MS, now);
         uint32_t cfgGen = 0;
+        CYCLEPROBE_ACT("cycle:config-read");   // an NVS read every cycle: a P22 suspect
         if (ctrl::configRead(g_controlRules, &cfgGen))
             g_chainCfgGen = cfgGen;   // newest generation; keeps the last on a miss
 
@@ -1101,9 +1125,18 @@ static void controlTask(void*) {
             const uint32_t spanMs = (uint32_t)((nowUs - cycleStartUs) / 1000);
             if (spanMs > g_worstCycleMs) g_worstCycleMs = spanMs;
             cycleStartUs = nowUs;
+            // The §1 P22 probe's iteration boundary, INSIDE the block that
+            // computes HB's `worst=`: the probe's span is the same start-to-start
+            // quantity the beat publishes, so an attribution line and the beat
+            // quote one measurement, not two models of it.
+            CYCLEPROBE_ITERATION();
         }
 
         if ((int32_t)(now - next) < 0) {  // not due yet
+            // Named, or every idle second between control periods would be
+            // blamed on whatever region ended the last iteration: §1 P22's
+            // attributed/unattributed split depends on this bracket existing.
+            CYCLEPROBE_ACT("cycle:idle-wait");
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
@@ -1121,6 +1154,8 @@ static void controlTask(void*) {
                            "before cycle(); output latched until the next dive edge");
         }
 
+        CYCLEPROBE_ACT("cycle:fuse-check+sensorcopy");  // the fused-pin look, the
+        // cell/depth/vbat copies and the rail sample: one bracket, all reads
         ctrl::SensorData sd;
         for (int i = 0; i < 3; i++)
             sd.cells[i] = g_cellCal[i].apply(static_cast<float>(g_ads.raw(i)));
@@ -1188,8 +1223,11 @@ static void controlTask(void*) {
         sd.railBlind = VRAIL_SENSE ? g_rail.blind() : 0;
 
         BOOTSTACK_ACT("cycle:loop");
+
+        CYCLEPROBE_ACT("cycle:loop");
         const ctrl::State st = g_loop->cycle(sd, now);
         BOOTSTACK_ACT("cycle:fuse+pin");
+        CYCLEPROBE_ACT("cycle:fuse+pin");
 
         // The pin write goes through the fuse: after a trip, the desired
         // level from ANY logic path is refused and LOW is driven — a stalled
@@ -1269,10 +1307,110 @@ static void controlTask(void*) {
         // Branch tags below override it only where the branch actually runs, so
         // an idle branch never steals the attribution.
         BOOTSTACK_ACT("cycle:publish+log");
+        CYCLEPROBE_ACT("cycle:publish+log");
 
         const uint32_t calTSec = (now - g_bridgeTel.diveStartMs) / 1000u;
+        // The point this boot loaded from flash, now on the wire (§1 P19 item 3).
+        // Until today `GET CALAIR` answered code 0 after such a boot — literally
+        // true ("no CAL AIR since this power-up") and misleading: the votes were
+        // already running off a real point, and `CALO2,4` read as "no air point"
+        // to a board that had one. Code 10 carries the record's raw counts, the
+        // same numbers the boot line printed, so the two can be checked against
+        // each other. No `E,` row: nothing happened, a record was read.
+        static bool storedPublished = false;
+        if (!storedPublished && g_calAirStoredPending) {
+            g_calAirStoredPending = false;
+            storedPublished = true;
+            bridge::publishCalAirStored(g_calAirStatus, g_calAirStoredPoint, now);
+        }
+        // `CAL AIR CLEAR` (§1 P19, 2026-12-04): throw the air point away — the
+        // flash record AND the RAM overlay. Both, together, because the overlay
+        // is what pre-dive step 2 believes and what the cell votes apply, and the
+        // record is what the next boot believes: clearing one and not the other
+        // produces a board that says "no calibration" now and comes back
+        // calibrated after a power cycle, which is the exact dishonesty P19 was
+        // opened about. Erased here, on the control core, because g_cellCal is
+        // this task's to write and the command task only ever reads the published
+        // view. The dive lock is the router's (`ERR cal locked in dive`): a
+        // discard mid-dive would drop the cells to the factory slope while the
+        // deco engine is reading ppO2 off them.
+        if (g_calAirClearRequest) {
+            BOOTSTACK_ACT("aircal:clear-flash");  // a flash erase: P21's staircase
+            CYCLEPROBE_ACT("aircal:clear-flash");
+            g_calAirClearRequest = false;         // blames this region if it is deep
+            // Name what is being thrown away, BEFORE it is gone: the boot prints
+            // the raws it loaded, and a bench log that shows the SAME numbers
+            // leaving is the difference between "the point was discarded" and
+            // "something was discarded". Integers through numfmt, as everywhere
+            // in this task (tools/float_audit.py).
+            const float goneRaw[3] = {g_cellCal[0].rawAir, g_cellCal[1].rawAir,
+                                      g_cellCal[2].rawAir};
+            const bool hadPoint = g_cellCal[0].hasAir || g_cellCal[1].hasAir
+                               || g_cellCal[2].hasAir;
+            const comms::calstore::Clear got = comms::calstore::clearAirPoint();
+            if (got == comms::calstore::Clear::FAILED) {
+                // The one answer that must never be mistaken: the record is
+                // still on flash, so the calibration is STILL ACTIVE. The RAM
+                // point is left alone — it is what this board will dive on — and
+                // the failure goes on the wire, not just the console, because the
+                // transport already answered `OK CAL AIR CLEAR` for the request.
+                Serial.println("cal air: DISCARD FAILED - the record is still on flash: "
+                               "the calibration is STILL ACTIVE (retry, or reflash to clear it)");
+                bridge::publishCalAirRefused(g_calAirStatus, bridge::CALAIR_CLEARFAILED,
+                                             0u, now, calTSec, g_bridgeEvents);
+                cal::AirCalOutput kept;
+                surfaceCalAir(g_calAirStatus.code, kept);
+            } else {
+                // An in-flight sampling window would commit a point seconds after
+                // this and resurrect exactly what the diver asked to discard, so
+                // the discard wins the race and the window is cancelled out loud.
+                if (g_airCal.running()) {
+                    g_airCal.abort();
+                    Serial.println("cal air: sampling window CANCELLED by the discard "
+                                   "(it would have committed a new point after the clear)");
+                }
+                // An armed CAL O2 span is solved FROM the air point; with the
+                // point gone the arm's reference exists nowhere, so the arm goes
+                // too.
+                g_o2Seq.rejectArm();
+                // Back to exactly the map a board with no point on flash has — the
+                // same seedCellCal() the boot runs, not a second opinion of it.
+                // That drops any O2 span solved this power-up: a slope derived
+                // from an air raw that has been erased is a number whose meaning
+                // nobody can state, and PLAN.md already refuses to split the
+                // air/O2 pair across a reboot — or across a discard.
+                seedCellCal();
+                char d0[16], d1[16], d2[16];
+                if (got == comms::calstore::Clear::REMOVED) {
+                    Serial.printf("cal air: stored point DISCARDED: flash record erased, "
+                                  "read-back-verified  — factory slope until CAL AIR  "
+                                  "raw cell0=%s cell1=%s cell2=%s  cells %03o%s\n",
+                                  numfmt::fixed(d0, sizeof(d0), goneRaw[0], 0),
+                                  numfmt::fixed(d1, sizeof(d1), goneRaw[1], 0),
+                                  numfmt::fixed(d2, sizeof(d2), goneRaw[2], 0),
+                                  (unsigned)g_controlRules.presentMask,
+                                  hadPoint ? "  (RAM overlay reset with it)"
+                                           : "  (nothing in RAM to reset either)");
+                } else {
+                    // Nothing was erased, so NOTHING is named as discarded numbers:
+                    // the raws this task holds after the reseed are the floor seed's,
+                    // and printing them beside a 'discarded' verb would show a diver
+                    // counts that were never thrown away.
+                    Serial.printf("cal air: no point was on flash to discard  — factory "
+                                  "slope until CAL AIR  (no stored raws to name) "
+                                  "cells %03o%s\n",
+                                  (unsigned)g_controlRules.presentMask,
+                                  hadPoint ? "  (RAM overlay reset anyway)"
+                                           : "  (nothing in RAM to reset either)");
+                }
+                bridge::publishCalAirCleared(g_calAirStatus, now, calTSec, g_bridgeEvents);
+                cal::AirCalOutput none;
+                surfaceCalAir(g_calAirStatus.code, none);
+            }
+        }
         if (g_calAirRequest) {
             BOOTSTACK_ACT("aircal:gate");
+            CYCLEPROBE_ACT("aircal:gate");
             g_calAirRequest = false;
             // The warm-up verdict is a LATCH, not a clock subtraction. The
             // original form (`now < PREDIVE_WARMUP_MS`) went true again for
@@ -1309,6 +1447,7 @@ static void controlTask(void*) {
         }
         if (g_airCal.running()) {
             BOOTSTACK_ACT("aircal:sample+flash");
+            CYCLEPROBE_ACT("aircal:sample+flash");
             cal::AirCalInput ai;
             ai.diving = st.diveActive;
             ai.injecting = st.solenoid;
@@ -1351,6 +1490,7 @@ static void controlTask(void*) {
                 pt.airBar = CAL_AIR_REF_BAR;
                 for (int i = 0; i < 3; i++) pt.raw[i] = a.rawAvg[i];
                 BOOTSTACK_ACT("aircal:save-flash");
+                CYCLEPROBE_ACT("aircal:save-flash");
                 if (comms::calstore::saveAirPoint(pt))
                     Serial.println("cal air: saved to flash — the next boot starts calibrated");
                 else
@@ -1387,6 +1527,7 @@ static void controlTask(void*) {
         // current state, `E,<t>,8,<code>` per verdict, and the surface record.
         if (g_calO2ArmRequest) {
             BOOTSTACK_ACT("calo2:arm");
+            CYCLEPROBE_ACT("calo2:arm");
             g_calO2ArmRequest = false;
             g_o2Seq.setConfig(g_controlRules.calO2);  // one generation, at arm
             g_o2Seq.setAirCal(g_cellCal);             // the arm gate: an air point must exist
@@ -1403,6 +1544,7 @@ static void controlTask(void*) {
         }
         if (g_calO2ConfirmRequest) {
             BOOTSTACK_ACT("calo2:confirm");
+            CYCLEPROBE_ACT("calo2:confirm");
             g_calO2ConfirmRequest = false;
             if (g_o2Seq.confirm(now)) {
                 Serial.println("cal o2: enriching - valve paced by the injector's own walls, "
@@ -1419,6 +1561,7 @@ static void controlTask(void*) {
         if (g_o2Seq.state() == cal::O2State::ENRICHING ||
             g_o2Seq.state() == cal::O2State::SETTLING) {
             BOOTSTACK_ACT("calo2:enrich+solve");
+            CYCLEPROBE_ACT("calo2:enrich+solve");
             // The air-cal rule applies to the span point too: a stale ADC must
             // not advance the window, and a tick with no fresh cells pauses
             // both the sampling AND the gas. The sequencer's wall-clock
@@ -1711,6 +1854,7 @@ static void controlTask(void*) {
 
         if (preFail && !prevPreFail) {
             BOOTSTACK_ACT("predive:record+console");
+            CYCLEPROBE_ACT("predive:record+console");
             uint16_t step = static_cast<uint16_t>(g_loop->prediveSeq().current());
             for (int s = 0; s < predive::S_COUNT; ++s)
                 if (g_loop->prediveStatus(static_cast<predive::Step>(s)) == predive::FAIL) {
@@ -1726,6 +1870,13 @@ static void controlTask(void*) {
             // has its own sentence: FIRE (the valve or its rail), DEPTH (the bus)
             // and INJECT (the gas response); the BATTERY step is already named by
             // HB's vbat= and the batlow bit, so it has no sentence here.
+            // Split in two, because §1 P22's first metal attribution put 688 ms of a
+            // 692 ms control period inside this block and could not say WHICH half:
+            // the durable record row, or the sentences printed to the console. They
+            // cost completely different things (flash write vs blocking UART), so the
+            // fix depends on which one it is.
+            BOOTSTACK_ACT("predive:announce");
+            CYCLEPROBE_ACT("predive:announce");
             const predive::Sequencer& pseq2 = g_loop->prediveSeq();
             const char* why = pseq2.depthWhy();
             if (!why[0]) why = pseq2.fireWhy();
@@ -1824,6 +1975,7 @@ static void controlTask(void*) {
             // tell).
             comms::diveLogRetryGrid();  // zero-wait retry of a deferred row
             BOOTSTACK_ACT("dive:log+rows");
+            CYCLEPROBE_ACT("dive:log+rows");
             // Same policy, surface records. A deferred verdict still gets its
             // console line when it lands — `surface: record <seq>` is the join
             // key the bench proves console↔file agreement on, and the seq only
@@ -2127,6 +2279,13 @@ static void loadStoredAirCal(const ctrl::Config& cfg) {
         g_cellCal[i].airBar = pt.airBar;
         g_cellCal[i].hasAir = true;   // slope left at factory: the span was never stored
     }
+    // §1 P19 item 3: hand the loaded point to ControlTask for publication, so a
+    // client can ask what the cells are running on. Set BEFORE the console line:
+    // the boot line and the wire answer must carry the same raws, and a bench
+    // log that shows one without the other is a graded failure, not a race to
+    // explain afterwards.
+    g_calAirStoredPoint = pt;
+    g_calAirStoredPending = true;
     char r0[16], r1[16], r2[16], ab[16];
     Serial.printf("cal air: loaded from flash  raw cell0=%s cell1=%s cell2=%s  air=%s bar"
                   "  cells %03o  (span still nominal: CAL O2 is per power-up)\n",

@@ -88,6 +88,8 @@ void UartLink::applyActions(uint32_t actions, Sink sink, void* ctx) {
         if (hw_.onWifi) hw_.onWifi(router_.wifiRadioWanted(), hw_.ctx);
     if (actions & CommandRouter::ACT_CAL_AIR)
         if (hw_.onCalAir) hw_.onCalAir(hw_.ctx);
+    if (actions & CommandRouter::ACT_CAL_AIR_CLEAR)
+        if (hw_.onCalAirClear) hw_.onCalAirClear(hw_.ctx);
     if (actions & CommandRouter::ACT_CAL_O2_ARM)
         if (hw_.onCalO2Arm) hw_.onCalO2Arm(hw_.ctx);
     if (actions & CommandRouter::ACT_CAL_O2_CONFIRM)

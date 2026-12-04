@@ -26,6 +26,16 @@ char* tok(char* s, const char** rest) {
     return head;
 }
 
+// True when the remainder holds another WORD, not just padding. `tok` already
+// skips leading blanks, so this is the question "is there anything to take?"
+// without taking it: needed where an optional trailing token must not be
+// invented out of a client's trailing space (`CAL AIR ` is plain CAL AIR, as
+// it has always been, while `CAL AIR CLEA` is a syntax error — §1 P19).
+bool hasMore(const char* s) {
+    while (*s == ' ' || *s == '\t') ++s;
+    return *s != '\0';
+}
+
 void copyField(char* dst, size_t cap, const char* src) {
     size_t i = 0;
     for (; src[i] && i + 1 < cap; ++i) dst[i] = src[i];
@@ -123,8 +133,20 @@ bool parseCommand(const char* line, Command& out, const char** err) {
         out.kind = Kind::CAL;
         if (!*rest) { *err = "CAL needs target"; return false; }
         char* a = tok(const_cast<char*>(rest), &rest);
-        if (std::strcmp(a, "AIR") == 0) out.cal = CalAction::AIR;
-        else if (std::strcmp(a, "O2") == 0) {
+        if (std::strcmp(a, "AIR") == 0) {
+            // `CAL AIR CLEAR` (§1 P19): the trailing token selects the discard,
+            // so plain `CAL AIR` keeps its exact old parse — including a client
+            // that sends trailing whitespace, which has always parsed as plain
+            // AIR. A junk WORD is a parse error rather than a silent plain-AIR:
+            // a client that typed `CAL AIR CLEA` must not get a 12 s sampling
+            // run it did not ask for, and must not read `OK CAL AIR` for a
+            // discard it did not get.
+            if (hasMore(rest)) {
+                if (std::strcmp(tok(const_cast<char*>(rest), &rest), "CLEAR") == 0)
+                    out.cal = CalAction::AIR_CLEAR;
+                else { *err = "CAL AIR takes CLEAR"; return false; }
+            } else out.cal = CalAction::AIR;
+        } else if (std::strcmp(a, "O2") == 0) {
             if (*rest && std::strcmp(tok(const_cast<char*>(rest), &rest), "CONFIRM") == 0)
                 out.cal = CalAction::O2_CONFIRM;
             else out.cal = CalAction::O2; // first step of two-step confirm

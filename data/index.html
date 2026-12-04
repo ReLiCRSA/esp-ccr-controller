@@ -428,7 +428,14 @@ function state(){
 var CALAIRW=["no calibration since power-up","sampling","calibrated",
              "refused: cells still warming up","aborted: a dive started",
              "failed: no window stayed inside its stability band","failed: no cells fitted",
-             "failed: bad cells (a fitted cell is under the air floor)"];
+             "failed: bad cells (a fitted cell is under the air floor)",
+             // 8/9/10 appended 2026-12-04 with the `CAL AIR CLEAR` protocol append
+             // (docs/HANDSET_PROTOCOL.md §3). Append-only: these are array INDICES,
+             // the same addresses as the wire's <code>, so nothing here is renumbered.
+             // 10 is a STATE, not a verdict: this boot loaded a valid point off flash.
+             "point discarded (flash record and this boot's overlay)",
+             "discard FAILED: a point may still be stored",
+             "calibrated from flash (loaded at this boot)"];
 var PRESTEPW=["warm-up","air","solenoid (fire)","depth","battery","inject (rise)"];
 var PREORDER=[0,1,2,4,3,5];  // the order the steps RUN in, not their numbers:
                              // warmup, air, fire, battery, depth, inject. The
@@ -470,6 +477,11 @@ function check(){
     if(c===2) det=" raw "+CALAIR[5]+"/"+CALAIR[6]+"/"+CALAIR[7]+"  worst spread "+CALAIR[4]+
                   "  &#8212; "+CALAIR[2]+"s ago";
     else if(c===3) det=" &#8212; "+CALAIR[8]+"s left before it will run";
+    // Code 10 (2026-12-04 append): a boot-loaded point. Same counts worth showing as
+    // a fresh verdict, but the age is uptime, not "how long since the run" — nothing
+    // ran this power-up.
+    else if(c===10) det=" raw "+CALAIR[5]+"/"+CALAIR[6]+"/"+CALAIR[7]+
+                        "  loaded at boot  ("+CALAIR[2]+"s of uptime)";
     else if(c!==0&&c!==1&&c!==2) det=" &#8212; "+CALAIR[2]+"s ago";
     $("calline").innerHTML='<span class="pill'+(kind?" on "+kind:"")+'">air cal: '+st+
                            '</span><span class="hint">'+det+'</span>';

@@ -3368,6 +3368,31 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       red, restore `sha256` byte-identical (`6456512…3871ea95`), re-green.
       Still owed on P21: the deepest callee inside the three tagged branches.
 
+- [x] **Two `TEST CELLS` legs the same afternoon — one scar read, one shape
+      cleared.** A pack-side sag (the bench supply leg: `vbat 4.04 → 1.18` with
+      `batlow` latched) booted a session the operator pulsed manually from the
+      console, scrollback gone. Its beats, captured before any scripted send,
+      read `pulses=3 rfires=3 rmiss=3 rmax=142 railstate=1` — six judged
+      windows for three delivered pulses, an **impossible beat** under the §1
+      P22 identity, beside the starved-rail signature (142 mV = the ADC idle
+      floor inside commanded windows). The scripted retest of the same command
+      shape — cold boot via the console RTS line, then `TEST CELLS` twice, the
+      second mid-first-run (`logs/tcells_x2_freshboot_20261204.log`) — is
+      **11/11 green**: 6 pulses, 6 witnessed fires (`d(rfires)=6 ==
+      d(pulses)`, `rmiss=0 rblind=0`), identity holding on every one of 16
+      beats, peaks 913-1000 mV, `railstate=0` throughout, every beat named
+      `stkslot=hud`. So the double-send itself is innocent and the impossible
+      beat belonged to the sagged boot — most likely a counter skew around a
+      brownout-shaped death, which the lost scrollback makes unrecoverable;
+      it is NOT filed as a firmware finding, but the rule stays: the next
+      soak that catches `rfires+rmiss+rblind > pulses` on a healthy boot opens
+      §1 for it. The healthy-side re-witness also passed over the bridge
+      (`logs/tcells_stkslot_20261204.log`: `d(pulses)=3 == d(rfires)=3`,
+      peaks 924→948 mV, 0 shouts). What the sag did leave is the §1 P9
+      fault-side shape seen from the counters only — a commanded window over a
+      starved pack witnessed as a miss — and that leg still formally demands
+      its clean metal witness with the console print in the capture.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

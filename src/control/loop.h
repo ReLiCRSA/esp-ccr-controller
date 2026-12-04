@@ -95,6 +95,18 @@ struct SensorData {
     /// 0 no fault witnessed, 1 fire without rail, 2 above the coil's rating, 3 not
     /// sensed, 4 rail high with nothing commanded. Default 3 — fail closed.
     uint8_t railState = 3;
+    /// The rail's fire-witness counters, read where the windows are judged
+    /// (sensors/rail.h, ControlTask). Appended 2026-12-04 because the pre-dive's
+    /// FIRE step judges pulses against windows: it needs the counts, not the
+    /// verdict byte. They are monotonic since boot and the step compares DELTAS
+    /// over its own run, so a caller that fills nothing (default 0) simply reports
+    /// "no window was ever judged" — which is what an unsensed build should say.
+    ///   railFires  drive windows judged (a missed window is in this count too)
+    ///   railMisses judged windows that never reached the pull-in line
+    ///   railBlind  drives that were never sampled inside, so never judged
+    uint16_t railFires = 0;
+    uint16_t railMisses = 0;
+    uint16_t railBlind = 0;
 };
 
 /// Chain outputs: the valve command plus everything telemetry reads.
@@ -136,6 +148,10 @@ struct State {
     cellproof::Output cellproof{};
     inj::Output injector{};
     bool alarmEdge = false;        // an alarm changed state this tick
+    /// The pre-dive's FIRE step (S_SOLENOID) status. Reported rather than deleted:
+    /// nothing consumes this field today — the `PRE,` line and the console read the
+    /// sequencer through Loop::prediveStatus() — so if it gains a consumer it must
+    /// mean the step that drives the valve, not the rise step (S_INJECT).
     predive::Status prediveSolTest = predive::PENDING;
 };
 
@@ -342,6 +358,14 @@ public:
 
 private:
     void drivePulseTest(uint32_t nowMs);
+
+    /// The pre-dive FIRE step's runner: commands the valve a known number of
+    /// times, and hands the sequencer the evidence — pulses that actually left,
+    /// against the rail's fire-witness counters over the same window. Not
+    /// cal::PulseTest: the fire witness needs no cell baseline and no recover
+    /// window, and sharing one engine object would make the two steps' patience
+    /// windows one window.
+    void driveFireTest(const SensorData& in, uint32_t nowMs);
     /// The dive-start body, shared by startDive() and cycle() step 0 so there is
     /// ONE answer to "what happens when a dive starts": proof state, then the
     /// tissues — seeded from the newest continuity record and fast-forwarded
@@ -395,13 +419,20 @@ private:
     uint32_t lastCycleMs_ = 0;
     bool cycleSeen_ = false;
 
-    // scripted pulse-and-check cell test: runs at the pre-dive solenoid step,
+    // scripted pulse-and-check cell test: runs at the pre-dive INJECT step,
     // or standalone on the handset/web `TEST CELLS` command
     bool ptActive_ = false, ptDone_ = false;
     bool wasPulsing_ = false;  // edge for withdrawing a stopped test's pulses
     std::atomic<bool> cellTest_{false};  // the gate; the body runs in cycle
     std::atomic<bool> predivePassed_{false};  // sequencer verdict, published by cycle
     uint32_t ptPulseBase_ = 0;
+
+    // the pre-dive FIRE step's runner (see driveFireTest): what the valve was
+    // asked to do, and the counter baselines the evidence is measured against.
+    bool fireActive_ = false, fireSent_ = false, fireReported_ = false;
+    uint32_t fireStartMs_ = 0;
+    uint32_t firePulseBase_ = 0, fireRailBase_ = 0, fireMissBase_ = 0,
+             fireBlindBase_ = 0;
 
     // Deferred chain work from the command path (see post* requests). The
     // mutex is held only to copy this small struct in or out — never while

@@ -313,6 +313,16 @@
 #define CELL_AIR_MIN_MV             9.0f
 #define CELL_AIR_MIN_COUNTS         (CELL_AIR_MIN_MV * 1000.0f / ADS_LSB_UV)  // 1152 at PGA=16
 
+// The other side of the air gate, added 2026-12-04 for the point that now
+// survives power-up (comms/cal_store.cpp): a stored air raw has to be BELIEVABLE
+// as well as sample-able. 2x the bench's nominal air raw = 2980 counts = 23 mV =
+// ~0.42 bar at the nominal slope: no sea-level air fill produces that, so a
+// record above it is either a corrupt record or a CAL AIR that ran on oxygen,
+// and in both cases writing its numbers into every later ppO2 is the wrong
+// answer. Provenance: the same ~1490-count bench air reading as the nominal
+// above; the factor of two is a sanity ceiling, not a measured cell property.
+#define CELL_AIR_MAX_COUNTS         (2.0f * CELL_AIR_RAW_NOMINAL)
+
 // --- CAL AIR sampling window (cal::AirCal) ---------------------------------
 // 1 Hz x 12 raw samples. The cells are not solid constants — a little drift,
 // hysteresis, and the odd momentary excursion (a cell crosses a neighbour's
@@ -448,6 +458,22 @@
 #define PREDIVE_PULSE_TIMEOUT_MS    20000
 #define PREDIVE_RECOVER_TIMEOUT_MS  30000
 #define PREDIVE_RECOVER_TOL_BAR     0.05f
+// The FIRE step (the old SOLENOID step, re-specified by the owner 2026-12-03):
+// drive the valve a known number of times and require the rail's fire witness to
+// account for every one of them — window-for-window, no misses, no blind drives.
+// Separate from PREDIVE_TEST_PULSES because it answers a different question: this
+// count is what the witness is compared against pulse-by-pulse, while the cell
+// test's count is what the ppO2-rise verdict is built on. Same number today.
+#define PREDIVE_FIRE_PULSES         3
+// How long the FIRE step waits for those pulses to leave the valve and for the
+// rail's window counters to catch up, before it judges what actually happened.
+// Bench-derived, not guessed: at the compiled defaults (duty 10 %, 300 ms pulse)
+// the injector spaced TEST CELLS pulses ~5 s apart — pulses=2 at t+29.5 s,
+// pulses=3 at t+34.5 s (logs/rail_fire_duty10_20261204.log) — so three pulses
+// cost ~15 s of gap/duty spacing, plus a control cycle for the last window to
+// close and be judged. 30 s is ~2x that, and it is a patience bound only: the
+// verdict at the bound is a FAIL naming the shortfall, never a pass.
+#define PREDIVE_FIRE_TIMEOUT_MS     30000
 
 static_assert((INJ_MAX_DUTY_PCT * INJ_DUTY_WINDOW_MS / 100) >=
                   PREDIVE_TEST_PULSES * INJ_PULSE_MS,

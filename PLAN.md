@@ -23,7 +23,7 @@ and those documents have to follow it.
 | Air reference | 11 mV @ 21% O₂ nominal; per-cell calibration factors in NVS |
 | Depth sensor | **boot auto-detect, identity-gated, MS5837-30bar preferred**; **LPS28DFW (Adafruit #6067)** bench + interim wet-test fallback (removed parts are recorded in the 2026-11-23 entry below, not carried in this row) |
 | ADS1115 DRDY | Not wired on bench → timed non-blocking reads + bus recovery; driver supports DRDY later (`PIN_ADS_DRDY=-1` disables). Not a spare-pin candidate on this board: the old idea of putting it on 18 sits on top of bus 1 SCL |
-| Cell calibration | **2-point**: air (mandatory, always applied) + high-O₂ plateau at configurable `CAL_O2_FI` (default 0.99); scripted `CAL O2` via solenoid enrichment of a sealed chamber |
+| Cell calibration | **2-point**: air (mandatory, always applied) + high-O₂ plateau at configurable `CAL_O2_FI` (default 0.99); scripted `CAL O2` via solenoid enrichment of a sealed chamber. **The air half survives power-up since 2026-12-04 (row below); the span does not** |
 | Mid-dive cell proof | At ~10 m push setpoint to 1.10; vote group must prove >1.0, else clamp all setpoints to ≤0.90 + alarm (diver-overridable, always logged) |
 | Alarms | Low 0.18, high 1.40, injection wall 1.45, hard cutoff 1.60, CNS alarm 80% — all configurable (alarm **below** the wall: §16) |
 | Setpoints | 4 configurable with depth crossover + hysteresis (defaults 0.40 / 0.70 / 1.00 / 1.30) |
@@ -34,6 +34,9 @@ and those documents have to follow it.
 | Pre-dive warm-up | **30 s, owner's decision 2026-12-03 (was 120 s).** `PREDIVE_WARMUP_MS` in `defaults.h` is the only copy: `predive::Config::warmupMs` defaults from the define and `util/warmup.h` / the boot banner carry no literal, so the CAL AIR gate and the pre-dive WARMUP step cannot disagree — one edit moved the budget, and `test_the_warmup_budget_is_one_number_and_a_pure_time_gate` reddens if a second copy comes back. Owner's reasoning: nothing the pre-dive sequence asks needs 120 s of settling before the checks start, and every bench leg pays this gate. **Provenance is judgement, not measurement** — the only settling data on file is a warm-reset trace (±20 counts from the first beat, 5 s after boot, 200 s long); a cold-start settling curve is owed (BENCH.md) |
 | Wire view of low / collapsing oxygen | **owner ruling 2026-12-03: a low ppO2 or high ppO2 state is a transient state — not a sensor failure, and it must not trigger a latch.** In the shipped code `LOW_PPO2`/`HIGH_PPO2` already self-clear (`alarms.h`'s `kLatchAck` is false for every bit but HYPOXIA) and arrive as FLAGS bits 0/1; the bit a handset was actually seeing on a healthy loop was **HYPOXIA (alarm bit 9)**, the word's one event-latched bit. Owner's decision for that one: it now lights FLAGS **bit 0 as well as bit 3**, so a handset that reacts to the low marker cannot miss the machine's own "your loop is falling" verdict, and it lands at the level the controller raises it (critical) rather than only the aggregate. Bit 3 keeps hypoxia, so existing clients change nothing; the alarm word's own ids are untouched (`E,` rows unchanged). Widening bit 0's *membership*, not its meaning — the same kind of widening bit 4 has already been through twice. **What the latch itself should do is still open** (§1 P18), deferred until the rig is on gas |
 | Air-cal floor | **9 mV at the ADC input — owner's instruction 2026-12-03: "cells below 9 mV should fail air calc with the reason bad cells."** `CELL_AIR_MIN_MV` in `defaults.h`; the count form is derived, not typed (`CELL_AIR_MIN_COUNTS = CELL_AIR_MIN_MV / ADS_LSB_UV` = 1152 counts at PGA=16). Judged on each **fitted** cell's window average at the commit point, so it gates the *write*: refuse (new `CALAIR,` code 7 = `AirCalWhy::BADCELLS`), write nothing, and name the cells and their averages on the console and in the `CALAIR,` payload. Not a diver alarm, no clamping up, no partial point for the good cells, unfitted channels never judged. A live cell here reads ~1490 counts (11.6 mV) in air, so the floor sits at ~78% of a real air signal: it catches a dying/shorted/unconnected cell, not a cold one — cold is what the warm-up gate refuses |
+| Pre-dive step split | **2026-12-04, owner's order: warm-up → air → FIRE → BATTERY → DEPTH → INJECT.** The old solenoid step answered two questions at once ("did the valve move" and "did the ppO2 rise"), and the bench produced the machine-gun case for separating them: three pulses delivered, three rail drive windows witnessed, `rmiss=0`, peaks 918-931 mV — and the step still FAILed, because what failed was the gas half on an **open loop** (`logs/predive_two_modes_20261203.log`). So FIRE now gates pulses + the rail's window arithmetic (`pulses == windows`, `misses == 0`, `blind == 0`) with a `PREDIVE_FIRE_TIMEOUT_MS` bound, and the rise moved to a sixth step, `S_INJECT`, which is the one a bench without a sealed chamber cannot satisfy. Wire rule: the step numbers are **append-only addresses** (`PRE,` fields 1-5 and `passed` at 6 unchanged; step 5 appended at field 7 — inserting before the passed bit would hand every existing client a step status as "this dive passed") and the **running order is a separate table** (`predive::kOrder`, mirrored as `PREORDER` in the served page), so re-scheduling never moves a stored number. Host witnesses: `test_step_addresses_are_append_only_and_the_order_is_a_table`, the FIRE/INJECT rule pairs in `test_predive`, the `PRE,` contract in `test_router`/`test_handset`, and `hw_accept.py --selftest`'s planted answer lines (mutation-checked: reading the passed bit as a step reddens it). Depth stays before INJECT in the run order, so no bolus off the surface |
+| Air point across power-up | **2026-12-04: CAL AIR's air point is written to flash and re-loaded at boot; the O2 span is not.** Owner's call in the same exchange that reordered the sequence — his step 2 asks "is there a valid calibration?", which needs a point that survived the power cycle. Stored: `mask`, per-cell air raw, `airBar` (namespace `cellcal`, key `air`, versioned + checksummed record in `src/comms/cal_store.cpp`, save verified by reading the record back through the same reader boot uses). NOT stored: the O2 span — a two-point calibration that survives boot on one half and not the other is a calibration whose slope changes meaning depending on when you look, so CAL O2 stays a per-power-up act and the boot line says "span still nominal". Boot rule (`cal::judgeAirPoint`, host-graded): refuse the **whole** point, never half — no fitted channel covered, any covered cell under the same `CELL_AIR_MIN_COUNTS` floor that refuses to SAMPLE it, NaN/zero/over-`CELL_AIR_MAX_COUNTS` raws, or a junk air reference; each reason has its own console sentence and the refusal carries the deciding cell + reading. No age expiry (this board has no reliable clock; the AIR step's agreement check, `CELL_DRIFT` and CellProof are the drift guards). Mutation-checked: floor / corrupt-raw / air-reference / mask branches each reddened when neutralised and `test_cal` restored byte-identical. **Witnessed on metal 2026-12-04** (`tools/bench_airpoint_predive.py`, `logs/airpoint_predive_20261204_run2.log`: the saved raws and the loaded raws are the same numbers, the nag is gone from a boot that was actually captured, and the AIR step passes on a boot that never ran CAL AIR). **Still owed**: the refusal side at boot (needs a fitted cell under the 1152-count floor), and **no wire command discards a stored point** — logged as an open item in docs/REVIEW.md §1 |
+
 | Dives | 10-dive FIFO, 30 s snapshots + event-driven snapshots, CSV export |
 | Validation | PC simulator + unit tests vs published deco tables before hardware trust |
 | Web UI | Mobile-first, clean, responsive (phone portrait → single column; desktop → dashboard grid); no framework, no CDN |
@@ -328,29 +331,50 @@ lie at depth. CellProof catches exactly this:
 
 ## 7. Pre-dive sequence (AUTO lockout)
 
+Order and field numbers are two different things here, deliberately
+(`src/control/predive.h`: the enum is the address, `kOrder` is the schedule):
+
 ```
 IDLE → WARMUP (30 s, cells — was 120 s until 2026-12-03, owner's call)
-     → AIR CHECK (all cells within 8% of 0.21)
-     → SOLENOID TEST (ppO2 rises ≥0.03 within 2 pulses, then falls back;
-        per-cell response measured)
-     → DEPTH ≈ 0 + sensor-identity check (MS5837 coefficients match NVS copy)
+     → AIR CHECK (all fitted cells within 8% of 0.21, steady, and agreeing)
+     → FIRE  (`S_SOLENOID`, the wire name kept): the injector delivers
+        `PREDIVE_FIRE_PULSES` (3) pulses and the coil rail's fire witness
+        accounts for every one of them — pulses delivered == drive windows
+        judged, with 0 misses and 0 blind drives. No standing rail level is
+        checked: measured 2026-12-03, the boost is fed THROUGH the injection
+        relay, so the node is 0 V whenever the valve is not being driven, and
+        a band check on that node could never see a drive window. On a
+        `VRAIL_SENSE=0` build the pulse half still gates and the PASS is
+        reported unwitnessed. Bounded by `PREDIVE_FIRE_TIMEOUT_MS` (30 s).
      → BATTERY ≥ min, AND the reading must be plausible for the chemistry
         (above the floor but above `VBAT_IMPLAUSIBLE_V` is a sense node on its
         rail, and refuses), AND on a series pack the two halves must agree
-        within `VBAT_CELL_SPREAD_MAX_V` — an unwired midpoint refuses too,
-        AND (when `VRAIL_SENSE=1`) the coil rail is inside its band — never
-        sensed refuses outright, out-of-band waits `VRAIL_SETTLE_MS` and
-        then fails; the step count stays five because `PRE,`'s passed bit is
-        positional (see §1 "Power architecture" and docs/REVIEW.md §1 P9)
+        within `VBAT_CELL_SPREAD_MAX_V` — an unwired midpoint refuses too.
+        It no longer carries the rail question: it did only because `PRE,` had
+        no room for a sixth status.
+     → DEPTH ≈ 0 + sensor-identity check (MS5837 coefficients match NVS copy)
+     → INJECT (`S_INJECT`, appended 2026-12-04): the ppO2 rise — injected
+        oxygen must raise every fitted cell and then fall back. This is the
+        gas answer that used to be folded into the solenoid step, and it is
+        the half a bench with no sealed loop cannot satisfy: on the bench it
+        FAILs at step 5 while the coil provably passes.
      → PASS (enables AUTO)
 ```
 
+The run order is warmup, air, FIRE, battery, depth, INJECT; the `PRE,` fields
+stay 1-5 for the original five steps, 6 for `passed`, and the new step is
+appended at field 7 (docs/HANDSET_PROTOCOL.md §3.1). Depth keeps its place
+before INJECT so no bolus can be injected anywhere but at the surface.
+Reordering the schedule is an edit to one table and moves no stored number.
+
 No AUTO before PASS. `CHECK` re-runs the sequence; the web checklist page mirrors
 every step with pass/fail; every step logged. `CAL AIR` stores cell scale
-factors. There is no depth tare: `CAL DEPTH` was deleted from the grammar on
-2026-11-30 (P6 — its plumbing was a request bit nothing read), and the depth
-chain is proven by the pre-dive DEPTH step plus the sensor-identity check, not
-tared by hand.
+factors and, since 2026-12-04, writes its air point to flash (see §1
+"Calibration"): the next boot starts calibrated, and the point is re-validated
+against the same air floor that refuses to sample a deaf cell. There is no depth
+tare: `CAL DEPTH` was deleted from the grammar on 2026-11-30 (P6 — its plumbing
+was a request bit nothing read), and the depth chain is proven by the pre-dive
+DEPTH step plus the sensor-identity check, not tared by hand.
 
 ## 8. Handset UART protocol (UART2 @ 115200, ASCII lines)
 

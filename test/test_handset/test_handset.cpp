@@ -126,6 +126,18 @@ void test_parse_status_lines() {
     TEST_ASSERT_EQUAL_INT(2, cap.preS.step[0]);
     TEST_ASSERT_EQUAL_INT(1, cap.preS.step[2]);
     TEST_ASSERT_FALSE(cap.preS.passed);
+    // Six fields of status + passed = the pre-2026-12-04 line. The parser must
+    // still accept it, and must not invent a status for the step that line never
+    // mentioned: PENDING, not a guess.
+    TEST_ASSERT_EQUAL_INT(0, cap.preS.step[5]);
+
+    // The current line: the same six fields, then the INJECT step's status
+    // appended AFTER the passed bit. passed stays where every client reads it.
+    link.feedText("PRE,2,2,2,2,2,0,3\n");
+    TEST_ASSERT_EQUAL_INT(2, cap.preS.step[4]);
+    TEST_ASSERT_FALSE(cap.preS.passed);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(3, cap.preS.step[5],
+                                  "the appended sixth step was not parsed from field 7");
 
     link.feedText("CELLS,2,007,000,1\n");           // PULSING, masks are %03o bitmasks
     TEST_ASSERT_EQUAL_INT(2, cap.ct.state);

@@ -6,10 +6,15 @@ namespace predive {
 
 void Sequencer::reset() {
     for (int i = 0; i < S_COUNT; ++i) st_[i] = PENDING;
-    current_ = S_WARMUP;
+    current_ = kOrder[0];
     state_ = 0;
     airStable_ = 0;
-    solReported_ = false;
+    fireReported_ = false;
+    firePulses_ = fireWindows_ = fireMisses_ = fireBlind_ = 0;
+    fireFault_ = 0;
+    fireUnwitnessed_ = false;
+    injReported_ = false;
+    injOk_ = false;
     depthSilentSinceMs_ = 0;
     depthSilent_ = false;
     depthGraceExpired_ = false;
@@ -23,14 +28,26 @@ void Sequencer::start(uint32_t nowMs) {
     st_[S_WARMUP] = RUNNING;
 }
 
+// The schedule, not the enum: `done + 1` used to be the order, and it is now a
+// lookup in kOrder so a step can run in a different place without moving its
+// number. S_COUNT is small and this runs once per step, so the scan costs
+// nothing and stays branch-light on purpose: an unknown `done` must not walk off
+// the table.
 void Sequencer::advance(Step done) {
     st_[done] = PASS;
-    if (done + 1 < S_COUNT) {
-        current_ = static_cast<Step>(done + 1);
-        st_[current_] = RUNNING;
-    } else {
-        state_ = 2; // all passed
+    for (int i = 0; i < S_COUNT; ++i) {
+        if (kOrder[i] != done) continue;
+        if (i + 1 < S_COUNT) {
+            current_ = kOrder[i + 1];
+            st_[current_] = RUNNING;
+        } else {
+            state_ = 2;  // all passed
+        }
+        return;
     }
+    // Unreachable: every step the machine can be sitting on is in kOrder. If it
+    // ever is reached, do NOT claim "all passed" on a sequence whose schedule this
+    // code cannot read — leave the run neither passed nor failed.
 }
 
 void Sequencer::fail(Step s) {
@@ -38,10 +55,20 @@ void Sequencer::fail(Step s) {
     state_ = 3;
 }
 
-void Sequencer::reportSolTest(bool riseOk, uint32_t) {
-    if (state_ != 1 || current_ != S_SOLENOID) return; // ignore out of turn
-    solReported_ = true;
-    solOk_ = riseOk;
+void Sequencer::reportFireTest(uint16_t pulsesDelivered, uint16_t windowsJudged,
+                               uint16_t windowsMissed, uint16_t windowsBlind) {
+    if (state_ != 1 || current_ != S_SOLENOID) return;  // ignore out of turn
+    fireReported_ = true;
+    firePulses_ = pulsesDelivered;
+    fireWindows_ = windowsJudged;
+    fireMisses_ = windowsMissed;
+    fireBlind_ = windowsBlind;
+}
+
+void Sequencer::reportInjectTest(bool riseOk, uint32_t) {
+    if (state_ != 1 || current_ != S_INJECT) return;  // ignore out of turn
+    injReported_ = true;
+    injOk_ = riseOk;
 }
 
 void Sequencer::update(const Inputs& in, uint32_t nowMs) {
@@ -80,15 +107,60 @@ void Sequencer::update(const Inputs& in, uint32_t nowMs) {
         }
 
         case S_SOLENOID:
-            // AUDIT (grace window): this step's verdict is REPORTED to it by
-            // cal::PulseTest, whose input is cells, votedBar, presentMask and
-            // pulsesDelivered — nothing depth-derived — so a bad depth cycle cannot
-            // condemn it either. It cannot hang either: PulseTest's own
-            // pulseTimeoutMs/recoverTimeoutMs bound the verdict.
-            if (solReported_) {
-                if (solOk_) advance(S_SOLENOID);
-                else fail(S_SOLENOID);
-                solReported_ = false;
+            // THE FIRE STEP. The control loop drives the valve cfg_.firePulses
+            // times and hands back what actually happened (reportFireTest); this
+            // is where the rule lives.
+            //
+            // AUDIT (grace window): the evidence is pulses + rail counters + the
+            // rail verdict code — nothing depth-derived — so a bad depth cycle
+            // cannot condemn it. It cannot hang either: the loop's runner is
+            // bounded by cfg_.fireTimeoutMs and reports once, whatever happened.
+            //
+            // Two halves, and the 2026-12-04 bench finding is exactly why they are
+            // named separately (BENCH.md): this step used to inherit cal::PulseTest's
+            // ppO2-rise verdict, so an open loop that vents the bolus FAILED the
+            // pre-dive with `pulses=3 rfires=3 rmiss=0 rmax=924 mV` — the valve
+            // fired and got its volts, and the machine said the check failed. The
+            // gas half now belongs to S_INJECT. What is asked here:
+            //   1. the valve actually moved (pulses > 0), and
+            //   2. on a sensed build, the rail's own witness accounts for every
+            //      pulse: windows judged == pulses, no misses, no blind drives,
+            //      and the standing rail verdict is clean.
+            // On a VRAIL_SENSE=0 build, 2 cannot be asked at all: the step passes
+            // on 1 and fireUnwitnessed() says the electrical half is unwitnessed,
+            // which the console prints. A PASS that quietly means "unmeasured" is
+            // the failure mode P9 was.
+            if (fireReported_) {
+                fireReported_ = false;
+                if (firePulses_ == 0) {
+                    fireFault_ = 1;
+                    fail(S_SOLENOID);
+                    break;
+                }
+                if (cfg_.vrailSensed) {
+                    // The standing verdict first: it names the specific fault
+                    // (never sensed / never pulled in / over rating / stuck high)
+                    // and it fails closed on an input that has produced no
+                    // reading. A missed window is caught here too, and again by
+                    // the arithmetic below — if the verdict is ever retired by a
+                    // good run (rail.h VRAIL_FIRE_CLEAR_FIRES), the counters still
+                    // hold the miss.
+                    if (in.railState != 0) {
+                        railFault_ = in.railState;
+                        fail(S_SOLENOID);
+                        break;
+                    }
+                    if (fireWindows_ != firePulses_ || fireMisses_ != 0 || fireBlind_ != 0) {
+                        fireFault_ = 2;
+                        fail(S_SOLENOID);
+                        break;
+                    }
+                    advance(S_SOLENOID);
+                    break;
+                }
+                fireUnwitnessed_ = true;
+                advance(S_SOLENOID);
+                break;
             }
             break;
 
@@ -147,23 +219,23 @@ void Sequencer::update(const Inputs& in, uint32_t nowMs) {
             break;
 
         case S_BATTERY:
-            // AUDIT (grace window): vbat, vbatMid and the rail verdict code; no
-            // depth anywhere. The pack side judges on a single cycle — a pack
-            // below vbatMin is a fault to refuse now, and `start()` restarts the
-            // sequence in seconds, so there is nothing for a grace to protect
-            // there. The rail side judges on a single code for the same reason:
-            // the wait it used to carry was patience for a LEVEL to come back,
-            // and 2026-12-03's measurement removed the level (see below).
+            // AUDIT (grace window): vbat and vbatMid, no depth anywhere. The pack
+            // side judges on a single cycle — a pack below vbatMin is a fault to
+            // refuse now, and `start()` restarts the sequence in seconds, so there
+            // is nothing for a grace to protect there.
             //
-            // Four questions, and the second and fourth are the ones that used not
-            // to exist. Pack above the floor AND below the plausibility ceiling: a
-            // reading this high is a sense node on its rail, not a charged pack,
-            // and "we cannot read the pack" must never reach a PASS. Then, for a
-            // series pack only, the two halves must agree — one total voltage can
-            // hide one dead cell, and this is the step where that would otherwise
-            // be waved through. Then the rail the valve actually runs on, which is
-            // the question whose absence made a dead boost stage invisible
-            // (docs/REVIEW.md 1 P9).
+            // Three questions. Pack above the floor AND below the plausibility
+            // ceiling: a reading this high is a sense node on its rail, not a
+            // charged pack, and "we cannot read the pack" must never reach a PASS.
+            // Then, for a series pack only, the two halves must agree — one total
+            // voltage can hide one dead cell, and this is the step where that would
+            // otherwise be waved through.
+            //
+            // The coil rail used to be a fourth question here (docs/REVIEW.md 1
+            // P9), and it no longer is: the owner's 2026-12-03 sequence gave the
+            // rail its own step (S_SOLENOID, the fire witness) because the `PRE,`
+            // line can carry a sixth status after the passed bit. What that moved
+            // out with it is written at predive::Config::vrailSensed.
             if (in.vbat < cfg_.vbatMin) { fail(S_BATTERY); break; }
             if (in.vbat > cfg_.vbatMax) { fail(S_BATTERY); break; }
             if (cfg_.vbatCells >= 2) {
@@ -176,27 +248,27 @@ void Sequencer::update(const Inputs& in, uint32_t nowMs) {
                 const float spread = std::fabs(in.vbatMid - upper);
                 if (spread > cfg_.vbatSpreadMaxV) { fail(S_BATTERY); break; }
             }
-            if (cfg_.vrailSensed) {
-                // The rail's verdict, computed where the pin is sampled. It used
-                // to be a band check on a standing level with a settle deadline,
-                // and the bench proved that question cannot be answered on this
-                // wiring: the boost is fed through the injection relay, so the
-                // node is 0 V whenever the valve is not being driven, and the 1 Hz
-                // sweep could not see a drive window even when one was running
-                // (BENCH.md C3-c). What is asked here instead is what the
-                // SOLENOID step three steps earlier already produced evidence
-                // for: the injector drove the valve, and did the node come up to
-                // its pull-in line while it did. Any code but 0 refuses, and
-                // railWhy() names which.
-                if (in.railState != 0) {
-                    railFault_ = in.railState;
-                    fail(S_BATTERY);
-                    break;
-                }
-                advance(S_BATTERY);
-                break;
-            }
             advance(S_BATTERY);
+            break;
+
+        case S_INJECT:
+            // THE RISE STEP (was the SOLENOID step's verdict). The loop runs
+            // cal::PulseTest here: the valve injects, and every fitted cell must
+            // move. This is the one step of the sequence that cannot be answered
+            // on an open loop — a bench that vents the bolus fails it honestly,
+            // which is why it is now the LAST step and sits behind DEPTH: the
+            // machine never injects a bolus unless it knows it is at the surface.
+            //
+            // AUDIT (grace window): the verdict is REPORTED to it by
+            // cal::PulseTest, whose inputs are cells, votedBar, presentMask and
+            // pulsesDelivered — nothing depth-derived — so a bad depth cycle cannot
+            // condemn it. It cannot hang either: PulseTest's own
+            // pulseTimeoutMs/recoverTimeoutMs bound the verdict.
+            if (injReported_) {
+                if (injOk_) advance(S_INJECT);
+                else fail(S_INJECT);
+                injReported_ = false;
+            }
             break;
 
         default: break;

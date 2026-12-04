@@ -273,8 +273,9 @@ PROTOCOL_CHECKS = [
      "the arm's real verdict: 1 armed, or 4 no air point this power-up — never read off the OK"),
     # The warm-up gate is the interesting case: the reply to `CAL AIR` is the same
     # `OK CAL AIR` whether the cells are sampled or refused, so the verdict has to
-    # arrive on its own. Under 120 s of uptime the gate refuses, and that refusal
-    # must be visible on the protocol (and as an unsolicited E, row — graded after
+    # arrive on its own. Inside the warm-up gate (`PREDIVE_WARMUP_MS`, 30 s since
+    # 2026-12-03; it was 120 s before that) the refusal must be visible on the
+    # protocol (and as an unsolicited E, row — graded after
     # the matrix, see the stream checks in main()).
     ("CAL AIR", r"^OK CAL AIR$", "accepted at the surface (the reply is only ever a receipt)", "dwell:1.5"),
     ("GET CALAIR", r"^CALAIR,3,\d+,0,0,0,0,0,[1-9]\d*$",
@@ -3279,6 +3280,54 @@ def selftest_heap():
     return checks
 
 
+def selftest_predive_line():
+    """Planted `PRE,` answers, graded both directions.
+
+    The 2026-12-04 sequence split appended a sixth step's status AFTER the passed
+    bit, so this reader has to keep two things true at once: a pre-split line (7
+    fields) still reads exactly as it did, and the new line's step 5 comes from
+    field 7 — never field 6, which is `passed`. The failure this grades is the
+    tempting wrong edit: append the new status at field 6 and hand every existing
+    client a step status as "this dive passed", or read field 6 as a step and
+    report a PASS as a failing step.
+    """
+    checks = []
+    cases = [
+        # the current bench's honest answer: everything passed but the rise step,
+        # which an open loop cannot satisfy -> fail at step 5 (field 7)
+        ("PRE,2,2,2,2,2,0,3\n", False, 5, "the appended sixth step was not read from field 7"),
+        # the pre-split line, unchanged bytes: the old bench's honest answer was a
+        # FAIL at step 2 (what the gas reason used to be mislabelled as)
+        ("PRE,2,2,3,0,0,0\n", False, 2, "a pre-split line stopped parsing"),
+        # and a pre-split line mid-run: step 2 is RUNNING, so no step failed and
+        # nothing may be invented for the step that line never mentioned
+        ("PRE,2,2,1,0,2,0\n", False, None, "a pre-split mid-run line reported a failing step"),
+        # a full pass on the current line: passed bit set, no failing step
+        ("PRE,2,2,2,2,2,1,2\n", True, None, "a passing check read as a failure"),
+        # still running: no 3 anywhere, passed bit clear -> no verdict yet
+        ("PRE,2,2,2,1,0,0,0\n", False, None, "a running sequence reported a failing step"),
+        # depth fails (step 3 = field 4): the address, not the order it ran in
+        ("PRE,2,2,2,3,0,0,0\n", False, 3, "a depth FAIL did not report step 3"),
+    ]
+    for line, want_passed, want_step, why in cases:
+        got_passed, got_step = grade_pre_line(line)
+        checks.append((f"planted `{line.strip()}` names the right step",
+                       got_passed == want_passed and got_step == want_step,
+                       f"{why}: got passed={got_passed} step={got_step}"))
+    # The two directions of the mutation this is graded against: if the reader
+    # treated field 6 as a step status, this line (passed=1, step5=3) would both
+    # claim a pass AND name a failing step — an impossible pair the grade rejects.
+    impossible = [l for l, wp, ws, _ in cases if ws == 6]
+    checks.append(("no case reads field 6 as a step status", not impossible,
+                   "a planted expectation of step 6 means the reader is indexing the passed bit"))
+    # And the reader refuses a malformed line rather than inventing a verdict.
+    for junk in ("PRE,2,2\n", "CELLS,2,007,000,1\n", ""):
+        p, s = grade_pre_line(junk)
+        checks.append((f"malformed `{junk.strip() or '(empty)'}` yields no verdict",
+                       p is None and s is None, f"got passed={p} step={s}"))
+    return checks
+
+
 def selftest_cal_air():
     """The air-calibration grader, on planted answer sequences. No board, no warm-up.
 
@@ -5034,7 +5083,7 @@ def cal_air_verdict(progress):
 def grade_cal_air(progress, events, watch):
     """The air calibration's own answers, graded. Split out so --selftest can
     grade planted captures — including the stale-refusal capture that reddened
-    five checks on good firmware — without a board and two minutes of warm-up.
+    five checks on good firmware — without a board and the warm-up wait.
     """
     checks = []
     codes = [(cal_air_fields(l) or ["", "?"])[1] for l in progress]
@@ -5084,8 +5133,11 @@ def run_cal_air(console, port, baud, watch, settle=1.5, log=None,
 
     It does not guess the warm-up clock. It asks for a calibration inside the
     gate, reads the refusal's `warmup_left_s` back off the protocol, and waits
-    exactly that long — the honest reply is what schedules the check. Takes about
-    two minutes, and leaves the cells calibrated until the next reset.
+    exactly that long — the honest reply is what schedules the check. Takes the
+    warm-up gate (30 s on the current build) plus the 12 s sampling window, and
+    since 2026-12-04 it leaves the cells calibrated ACROSS a reset: CAL AIR's air
+    point is written to flash and re-loaded at boot (src/comms/cal_store.cpp), so
+    the console line after a successful calibration says "saved to flash".
     """
     import serial
 
@@ -5236,6 +5288,28 @@ def run_cal_air(console, port, baud, watch, settle=1.5, log=None,
     return checks
 
 
+def grade_pre_line(line):
+    """`PRE,` -> (passed, failing_step_or_None). Split out of run_predive so
+    --selftest can plant answer lines and prove this reader can be wrong.
+
+    FIELD ADDRESSES (docs/HANDSET_PROTOCOL.md, the `PRE,` row): fields 1-5 are
+    steps 0-4 in fixed positions, field 6 is the `passed` bit, and the step the
+    2026-12-04 sequence split added (5, inject/rise) is APPENDED after the passed
+    bit at field 7. Field 6 is therefore never read as a step status — a client
+    that stops at field 6 keeps the byte-for-byte pre-split reading, and a reader
+    that reaches field 7 takes the sixth step from there. Statuses: 0 pending,
+    1 running, 2 PASS, 3 FAIL.
+    """
+    f = line.strip().split(",")
+    if len(f) < 7 or f[0] != "PRE":
+        return None, None
+    passed = f[6] == "1"
+    step = next((i for i in range(5) if f[1 + i] == "3"), None)
+    if step is None and len(f) > 7 and f[7] == "3":
+        step = 5
+    return passed, step
+
+
 def run_predive(port, baud, watch, settle=1.5, log=None, web_host=None, boot_hi=None):
     """The pre-dive verdict, on flash.
 
@@ -5243,16 +5317,22 @@ def run_predive(port, baud, watch, settle=1.5, log=None, web_host=None, boot_hi=
     prevents never happens, so there is no dive file that could hold the row, and
     until now the only trace was a `PRE,` line a client had to be polling at that
     moment. This phase runs the checks (the `--cal-air` phase, run first, has
-    already carried the board past the 120 s warm-up, so this one is short), reads
-    the verdict twice — polled on the handset, then read back out of flash over
-    HTTP — and requires them to agree on the step that failed.
+    already carried the board past the 30 s warm-up — `PREDIVE_WARMUP_MS`, cut
+    from 120 s on 2026-12-03 — so this one is short), reads the verdict twice —
+    polled on the handset, then read back out of flash over HTTP — and requires
+    them to agree on the step that failed.
 
     The sequence aborts at its first failure, so the step named here is whichever
-    one the bench actually defeats. As configured (no pressure rig on the solenoid,
-    pack unplugged) the verdict is `pre_dive_fail` at step 2, solenoid, and the
-    battery step never runs. That is the honest state of the machine, not a harness
-    fault: what is graded is that the record says the same thing the protocol does,
-    not that the check passed.
+    one the bench actually defeats. As configured on this bench (cells in air,
+    pack on, depth sensor reading air, NO gas/pressure rig on the loop) the
+    verdict since the 2026-12-04 sequence split is `pre_dive_fail` at step 5,
+    the inject/rise step: warm-up, air, FIRE (three pulses plus the rail's drive
+    windows), battery and depth all pass, and only "did the injected oxygen reach
+    a cell" can be answered by a sealed loop. Before the split this bench failed
+    at step 2 instead, for that same gas reason mislabelled as a solenoid fault —
+    which is the finding the split exists to make visible. What is graded here is
+    that the record says the same thing the protocol does, not that the check
+    passed.
     """
     import serial
 
@@ -5285,24 +5365,23 @@ def run_predive(port, baud, watch, settle=1.5, log=None, web_host=None, boot_hi=
 
         ask("CHECK")
         pre = None
+        passed = None
         asked = time.time()
         while time.time() - asked < 200.0:
             for l in ask("GET PRE", window=2.0):
                 if l.startswith("PRE,"):
                     pre = l
             if pre:
-                f = pre.split(",")
-                if len(f) > 6 and (f[6] == "1" or any(x == "3" for x in f[1:6])):
+                passed, step_now = grade_pre_line(pre)
+                if passed or step_now is not None:
                     break
-        f = pre.split(",") if pre else []
         checks.append(("the pre-dive sequence reached a verdict",
-                       len(f) > 6 and (f[6] == "1" or any(x == "3" for x in f[1:6])),
+                       passed is not None and (passed or grade_pre_line(pre)[1] is not None),
                        f"last answer: {pre}"))
-        if len(f) <= 6:
+        if passed is None:
             return checks
 
-        passed = f[6] == "1"
-        step = next((i for i in range(5) if f[1 + i] == "3"), None)
+        step = grade_pre_line(pre)[1]
         checks.append(("a pre-dive failure names the step that failed",
                        passed or step is not None,
                        f"{pre} — no step reports FAIL, so the record could not say "
@@ -6048,14 +6127,15 @@ def main() -> int:
     ap.add_argument("--cal-air", action="store_true",
                     help="run the air calibration for real and check its verdict "
                          "reaches the protocol (CALAIR, and an unprompted E,*,7,2 "
-                         "row) and matches the console. Adds ~2 min — it has to "
-                         "wait out the 120 s cell warm-up — and leaves the cells "
-                         "calibrated until the next reset.")
+                         "row) and matches the console. Adds ~1 min — it waits out "
+                         "the 30 s cell warm-up (PREDIVE_WARMUP_MS) plus the 12 s "
+                         "sampling window — and writes the air point to flash, so "
+                         "the next boot starts calibrated.")
     ap.add_argument("--predive", action="store_true",
                     help="run the pre-dive checks for real and require their verdict "
                          "in the surface log (console line + /surface.csv row naming "
                          "the step that failed). Adds ~1 min after --cal-air, less "
-                         "without it: the checks wait out the same 120 s cell warm-up. "
+                         "without it: the checks wait out the same 30 s warm-up. "
                          "Pulses the solenoid on the bench.")
     ap.add_argument("--web-host", default="http://192.168.4.1",
                     help="base URL for /surface.csv, used by --cal-air and --predive")
@@ -6155,6 +6235,7 @@ def main() -> int:
                                   *selftest_control_margin(),
                                   *selftest_heap(),
                                   *selftest_cal_air(),
+                                  *selftest_predive_line(),
                                   *selftest_vbat_meter(),
                                   *selftest_soak_contract(), *selftest_stream(),
                                   *selftest_stall_budget(),
@@ -6414,7 +6495,7 @@ def main() -> int:
             "\n".join(frame_log) + "\n")
 
         # The calibration-specific console checks describe the MATRIX's traffic:
-        # --cal-air asks for a calibration on purpose two minutes later, and a
+        # --cal-air asks for a calibration on purpose some tens of seconds later, and a
         # "cal air: sampling" line from that must not read as the matrix's refused
         # request having started something. So the window is marked here.
         cal_mark = len(watch)

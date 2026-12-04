@@ -26,13 +26,21 @@ ctrl::Loop::Loop(const Config& cfg)
 }
 
 // ---------------------------------------------------------------------------
-// The scripted pulse-and-check test that executes the pre-dive SOLENOID step.
+// The scripted pulse-and-check test that executes the pre-dive INJECT step.
 // The sequencer owns the schedule, the injector owns the valve, and this only
 // relays: the test asks for a pulse, the injector is told, the pulses that
 // actually left the valve are reported back, verdict to the sequencer.
+//
+// MOVED 2026-12-04: this used to be the SOLENOID step. It is the step that asks
+// "did the loop respond to the gas", and the bench found it failing on an open
+// loop while the electrical half was provably good (BENCH.md, 2026-12-04:
+// pulses=3 rfires=3 rmiss=0 rmax=924 mV and the step still FAILED). The
+// electrical question now has its own step and its own runner below
+// (driveFireTest), and this one runs last, behind DEPTH, so a bolus is never
+// injected on a rig that has not been shown to be at the surface.
 // ---------------------------------------------------------------------------
 void Loop::drivePulseTest(uint32_t nowMs) {
-    const bool prediveStep = predive_.running() && predive_.current() == predive::S_SOLENOID;
+    const bool prediveStep = predive_.running() && predive_.current() == predive::S_INJECT;
     const bool wantTest = prediveStep || cellTest_;
 
     if (wantTest && !ptActive_) {  // step just started
@@ -64,12 +72,95 @@ void Loop::drivePulseTest(uint32_t nowMs) {
         cellTest_ = false;  // a standalone run is over; the walls never changed
         // The step passes when every fitted cell reacted to oxygen the loop is
         // provably receiving. A solenoid that refuses to fire is a failure too:
-        // zero pulses delivered with no rise says exactly that.
+        // zero pulses delivered with no rise says exactly that. (The FIRE step that
+        // runs earlier in the sequence is the one that separates "it fired" from
+        // "it responded"; this sentence only has to cover the gas half now.)
         const bool allOk = (po.passMask & cfg_.presentMask) == cfg_.presentMask;
-        if (prediveStep) predive_.reportSolTest(allOk, pi.pulsesDelivered);
+        if (prediveStep) predive_.reportInjectTest(allOk, pi.pulsesDelivered);
         // `TEST CELLS` from the handset: the caller reads the masks.
     }
     if (!wantTest) ptActive_ = false;  // sequencer moved on / aborted
+}
+
+// ---------------------------------------------------------------------------
+// The pre-dive FIRE step's runner (predive::S_SOLENOID, owner's 2026-12-03
+// sequence). One job: drive the valve a known number of times, then hand the
+// sequencer what actually happened — pulses that left the valve, and the rail's
+// own drive-window counters over that same run. The RULE ("windows must account
+// for pulses, no misses, no blind drives") is in predive.cpp where a host test
+// can grade it; this is the plumbing and the patience bound.
+//
+// Why it waits for the counters rather than reporting when the pulses left:
+// rail.h JUDGES a window when it closes (fireEnd) and ControlTask publishes the
+// counters on the NEXT SensorData, so the last pulse's window is counted one or
+// two control cycles after that pulse ends. Reporting at "delivered" would read
+// one window short and fail a healthy coil — the exact shape of the mistake this
+// whole step exists to stop guessing about.
+//
+// Why the start is gated on a quiet injector: the counters are read as DELTAS
+// from this baseline, so a drive window still open from something else (a pulse
+// the sequence never asked for) would land inside the window and be counted as
+// one of ours — or, worse, close unjudged and read as a shortfall. Waiting one
+// cycle for the valve to be off costs nothing and keeps the arithmetic honest.
+// ---------------------------------------------------------------------------
+void Loop::driveFireTest(const SensorData& in, uint32_t nowMs) {
+    const bool step = predive_.running() && predive_.current() == predive::S_SOLENOID;
+
+    if (step && !fireActive_ && !injector_.pulseActive()) {
+        fireActive_ = true;
+        fireSent_ = false;
+        fireReported_ = false;
+        fireStartMs_ = nowMs;
+        firePulseBase_ = injector_.pulsesTotal();
+        fireRailBase_ = in.railFires;
+        fireMissBase_ = in.railMisses;
+        fireBlindBase_ = in.railBlind;
+    }
+    if (!fireActive_) return;
+
+    if (!step) {
+        // The sequence ended or failed while pulses were still queued: withdraw
+        // them (the same rule that keeps a stopped pulse test from injecting
+        // minutes later), and forget the run.
+        if (fireSent_ && !fireReported_) injector_.cancelTestPulse();
+        fireActive_ = false;
+        return;
+    }
+
+    const uint32_t pulses = injector_.pulsesTotal() - firePulseBase_;
+    // A missed window IS counted in railFires (rail.h counts, then judges), so
+    // "judged + blind" is everything the rail saw; misses are the subset that
+    // failed the pull-in line.
+    const uint32_t judged = static_cast<uint32_t>(in.railFires) -
+                            static_cast<uint32_t>(fireRailBase_);
+    const uint32_t misses = static_cast<uint32_t>(in.railMisses) -
+                            static_cast<uint32_t>(fireMissBase_);
+    const uint32_t blind = static_cast<uint32_t>(in.railBlind) -
+                           static_cast<uint32_t>(fireBlindBase_);
+
+    if (!fireSent_) {
+        fireSent_ = true;
+        injector_.requestTestPulse(cfg_.predive.firePulses);
+    }
+
+    const bool wantWitness = cfg_.predive.vrailSensed != 0;
+    const bool delivered = pulses >= cfg_.predive.firePulses;
+    const bool counted = !wantWitness || (judged + blind) >= pulses;
+    const bool timedOut = nowMs - fireStartMs_ >= cfg_.predive.fireTimeoutMs;
+
+    if ((delivered && counted) || timedOut) {
+        // Anything still queued when the bound ran out must not inject later.
+        if (!delivered) injector_.cancelTestPulse();
+        fireReported_ = true;
+        fireActive_ = false;
+        // The counters saturate at 65535 in rail.h; the report is a delta, so
+        // clamp rather than wrap.
+        const uint16_t rp = pulses > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(pulses);
+        const uint16_t rj = judged > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(judged);
+        const uint16_t rm = misses > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(misses);
+        const uint16_t rb = blind > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(blind);
+        predive_.reportFireTest(rp, rj, rm, rb);
+    }
 }
 
 State Loop::cycle(const SensorData& in, uint32_t nowMs) {
@@ -212,6 +303,11 @@ State Loop::cycle(const SensorData& in, uint32_t nowMs) {
         pi.nowMs = nowMs;
         predive_.update(pi, nowMs);
     }
+    // The two pulse-driven steps, in the order the sequence runs them: the FIRE
+    // step (drive the valve, witness the rail) is earlier and the INJECT step
+    // (inject, watch the cells rise) is last, behind DEPTH. Both are harmless
+    // outside their step: each one checks which step the sequencer is sitting on.
+    driveFireTest(in, nowMs);
     drivePulseTest(nowMs);
     // Publish the verdict for the command path (see predivePassed in loop.h):
     // everything this tick could report about the checks is in by now.

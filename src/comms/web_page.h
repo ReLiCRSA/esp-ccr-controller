@@ -455,14 +455,26 @@ var CALAIRW=["no calibration since power-up","sampling","calibrated",
              "refused: cells still warming up","aborted: a dive started",
              "failed: no window stayed inside its stability band","failed: no cells fitted",
              "failed: bad cells (a fitted cell is under the air floor)"];
-var PRESTEPW=["warm-up","air","solenoid","depth","battery"];
+var PRESTEPW=["warm-up","air","solenoid (fire)","depth","battery","inject (rise)"];
+var PREORDER=[0,1,2,4,3,5];  // the order the steps RUN in, not their numbers:
+                             // warmup, air, fire, battery, depth, inject. The
+                             // field numbers are addresses (see the protocol's
+                             // `PRE,` row) and must never be renumbered, so the
+                             // schedule lives here as a list of indices.
+var PREFIELD=[1,2,3,4,5,7];  // step number -> index in the split `PRE,` line.
+                             // Field 6 is the `passed` bit, and the sixth step's
+                             // status was APPENDED after it on 2026-12-04 so a
+                             // client built before then still reads `passed` where
+                             // it always was. Step 5 therefore reads index 7, not
+                             // 6: treating field 6 as a step status would render
+                             // "this dive passed" as a step result.
 function check(){
   if(!PRE) { $("pre").innerHTML='<span class="hint">no check data yet</span>'; return; }
-  var names=["warmup","air","solenoid","depth","battery"], txt=["pending","running","PASS","FAIL"];
+  var names=["warmup","air","solenoid fire","depth","battery","inject rise"], txt=["pending","running","PASS","FAIL"];
   var out="";
-  for(var i=0;i<5&&PRE.length>2+i;i++){
-    var s=+PRE[1+i], kind=s===2?"ok":s===3?"bad":s===1?"warn":"";
-    out+='<span class="pill'+(kind?" on "+kind:"")+'">'+names[i]+" "+txt[s]+"</span>";
+  for(var i=0;i<PREORDER.length&&PRE.length>PREFIELD[PREORDER[i]];i++){
+    var k=PREORDER[i], s=+PRE[PREFIELD[k]], kind=s===2?"ok":s===3?"bad":s===1?"warn":"";
+    out+='<span class="pill'+(kind?" on "+kind:"")+'">'+names[k]+" "+txt[s]+"</span>";
   }
   if(PRE[6]==="1") out+='<span class="pill on ok">AUTO unlocked</span>';
   $("pre").innerHTML=out;

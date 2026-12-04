@@ -179,15 +179,22 @@ MATRIX = [
     # field is the one number that may differ ~0.4 s apart — the code is not.
     ("CAL DEPTH", "the deleted verb does not parse on either transport", "identical"),
     ("CAL O2", "arm is a receipt, not a verdict", "identical"),
-    # The confirm step is SAFE to send here and is sent ON PURPOSE: the arm is
-    # refused at the control core inside the 120 s warm-up gate (no air point
-    # this power-up — the same gate `hw_accept.py` relies on), so confirm finds
-    # nothing armed and cannot open the valve. The point of the row is the lie
-    # it exposes: an `OK CAL O2` on one transport and a refusal on the other
-    # would be two command surfaces with two opinions about the two-step arm.
-    # The gas-opening case is graded on the rig, in BENCH.md, never from here.
+    # The confirm step used to be SAFE to send unconditionally, and the reason it
+    # no longer is is a firmware change, not a harness one: the arm used to be
+    # refused on every cold board because the air point lived in RAM only, so
+    # confirm found nothing armed and could not open the valve. Since 2026-12-04
+    # CAL AIR's point is written to flash and re-loaded at boot (the warm-up gate
+    # is 30 s, `PREDIVE_WARMUP_MS`, not 120 s), so on a board calibrated in an
+    # earlier power-up the arm SUCCEEDS and confirm starts enrichment — which
+    # drives the solenoid on a bench with no chamber. `skip-if-armed` reads the
+    # arm's own reply and does not send it; the pair then reports NOT EVALUATED
+    # rather than pretending the comparison ran. The point of the row when it IS
+    # sent stays the lie it exposes: an `OK CAL O2` on one transport and a refusal
+    # on the other would be two command surfaces with two opinions about the
+    # two-step arm. The gas-opening case is graded on the rig, in BENCH.md, never
+    # from here.
     ("CAL O2 CONFIRM", "the receipt is the same words even when the arm was refused",
-     "identical"),
+     "identical", "skip-if-armed"),
     ("GET CALAIR", "the air calibration's real verdict", "identical"),
     ("GET CALO2", "the arm's real verdict (age excepted, code compared)",
      "identical-except-age"),
@@ -770,6 +777,18 @@ def ws_probe(host):
                    boots[0] if boots else f"control lines: {hello}"))
 
     for cmd, why, mode, *opt in MATRIX:
+        if "skip-if-armed" in opt:
+            # Same guard as compare_transports, asked over this transport instead.
+            # The receipt cannot answer it (see the note there), so ask the arm's
+            # verdict: a live arm means confirm would drive the valve on a bench
+            # with no chamber.
+            ws.send("GET CALO2")
+            verdict, _mk, _u, _c = ws.lines_until_marker()
+            if any(l.split(",")[:2] == ["CALO2", "1"] for l in verdict):
+                checks.append((f"{cmd!r} was not sent — the arm is live ({why})", True,
+                               f"the arm's verdict is {verdict[:1]} — confirm would start "
+                               f"enrichment on an open loop"))
+                continue
         ws.send(cmd)
         answer, marker, unsol, _ctl = ws.lines_until_marker()
         # The marker is how the browser knows the answer is finished. A count
@@ -935,7 +954,7 @@ def grade_transport_pair(web, marker, note, uart, uart_end, mode,
     return False, f"unknown comparison mode {mode!r} in the check table"
 
 
-def coverage_check(n, windows, lost, retries):
+def coverage_check(n, windows, lost, retries, skipped=()):
     """The phase's own claim: how much of the table was actually compared.
 
     Three-state on purpose. A lost answer window on this bench is the 2.4 GHz
@@ -943,15 +962,29 @@ def coverage_check(n, windows, lost, retries):
     say it proved the command path when it skipped pairs, and the detail has to
     name them. Before this, one lost window produced a red on every later pair
     and the summary said nothing about the pairs nobody compared.
+
+    `skipped` is the third way a row does not get compared: the phase chose not to
+    send it (see `skip-if-armed` in the table — since 2026-12-04 an air point can
+    come off flash, so an arm that used to be guaranteed-refused on a cold board
+    now succeeds, and the CONFIRM behind it would open the valve on a bench with
+    no chamber). That is NOT EVALUATED for the same reason a lost window is: the
+    pair was never asked, so it cannot be claimed.
     """
-    if not lost:
+    names = ", ".join(f"{c!r} (deliberately not sent)" for c in skipped)
+    if not lost and not skipped:
         return ("every command in the table was compared on both transports", True,
                 f"{n} of {n} pairs had an answer boundary on both transports, "
                 f"over {windows} separate web windows")
+    if not lost:
+        return ("every command in the table was compared on both transports", None,
+                f"{n - len(skipped)} of {n} pairs compared; {len(skipped)} not asked: "
+                f"{names}. Those pairs are NOT EVALUATED — a row the phase chose not "
+                f"to send proves nothing about it. {windows} web windows.")
     return ("every command in the table was compared on both transports", None,
             f"answer boundary lost on {len(lost)} of {n} pairs: " + ", ".join(lost)
+            + (f"; {len(skipped)} not asked: {names}" if skipped else "")
             + f" (each asked {retries + 1}×, {windows} web windows total). Those "
-            f"pairs are NOT EVALUATED; {n - len(lost)} were compared. The "
+            f"pairs are NOT EVALUATED; {n - len(lost) - len(skipped)} were compared. The "
             f"shared-socket version turned one lost answer into a red on every "
             f"later pair instead (docs/REVIEW.md §1 P11).")
 
@@ -994,9 +1027,30 @@ def compare_transports(host, port, cmds, checks, settle=1.5, retries=1,
         print(f"  note: stray bytes were pending in the controller's line "
               f"buffer - a bare newline drew {drew}")
     try:
-        lost, answered, windows = [], {}, 0
+        lost, answered, windows, skipped = [], {}, 0, []
         for i, (cmd, why, mode, *opt) in enumerate(cmds, start=1):
             web, marker, note, uart, uart_end = [], None, "", [], "no boundary"
+            if "skip-if-armed" in opt:
+                # The receipt `OK CAL O2 ARMED` cannot answer this: cmd_router
+                # replies it when the arm REQUEST is accepted, and the refusal
+                # happens a core later (main.cpp logs it, `CALO2,4` reports it).
+                # So ask the arm's real verdict — one extra read-only send on the
+                # handset side, not a matrix pair — and skip confirm if code 1
+                # (ARMED) is live. Code 4 (no air point) is what a board with
+                # nothing usable, on flash or this power-up, answers.
+                probe, _pend = uart_at(ser, "GET CALO2", uart_s)
+                if any(l.split(",")[:2] == ["CALO2", "1"] for l in probe):
+                    skipped.append(cmd)
+                    checks.append((f"{cmd!r} was not sent — the arm is live ({why})",
+                                   True,
+                                   f"the arm's verdict is {probe[:1]} — confirm would start "
+                                   f"enrichment and drive the valve on a bench with no "
+                                   f"chamber. This pair is NOT EVALUATED this run: the "
+                                   f"refusal half is only reachable on a board with no "
+                                   f"usable air point (none this power-up and none on flash)"))
+                    print(f"  [SKIP] {cmd[:40]!r} — the arm is live (CALO2,1), so confirm "
+                          f"would drive the valve here")
+                    continue
             for attempt in range(retries + 1):
                 if "fresh-window" in opt:
                     # UART2's `ERR line too long` is rate limited to one per 2 s, so
@@ -1036,7 +1090,7 @@ def compare_transports(host, port, cmds, checks, settle=1.5, retries=1,
                 print(f"      web : {web}")
                 print(f"      uart: {uart}")
             time.sleep(pause)         # let the 2 Hz stream settle between commands
-        cov = coverage_check(len(cmds), windows, lost, retries)
+        cov = coverage_check(len(cmds), windows, lost, retries, skipped)
         checks.append(cov)
         print(f"  [{mark(cov[1])}] {cov[0]}: {cov[2]}")
     finally:
@@ -1778,10 +1832,13 @@ def selftest_compare():
                                            ["HEAP,178000,94000,66000,0,0"])
         elif cmd == "GET CALO2":
             # The arm's verdict, sampled ~0.4 s apart: age may move, code may
-            # not (the scripted pair says ARMED on both, as the wired arm does
-            # after a passed gate).
-            web_ans[cmd], uart_ans[cmd] = (["CALO2,1,0,000,000,0,0,0"],
-                                           ["CALO2,1,1,000,000,0,0,0"])
+            # not. Code 4 (no air point) is what a board with nothing usable
+            # answers, and it is what makes this fixture the one where the
+            # `CAL O2 CONFIRM` row is safely sent: an ARMED code (1) would make
+            # the phase skip that row — graded as its own case below, since
+            # 2026-12-04 an air point can come off flash and arm successfully.
+            web_ans[cmd], uart_ans[cmd] = (["CALO2,4,0,000,000,0,0,0"],
+                                           ["CALO2,4,1,000,000,0,0,0"])
         else:
             web_ans[cmd], uart_ans[cmd] = [f"A {cmd}"], [f"A {cmd}"]
     n = len(MATRIX)
@@ -1799,6 +1856,34 @@ def selftest_compare():
     check("...and counts the web windows it actually opened",
           f"over {n} separate web windows" in cov_detail, True, cov_detail)
     check("the port is closed when the phase ends", ser.opened_closed, True)
+
+    # ---- the arm-live guard (2026-12-04: CAL AIR's point now survives boot) ----
+    # The `CAL O2 CONFIRM` row used to be safe to send unconditionally because a
+    # cold board always refused the arm — the air point lived in RAM. Now a point
+    # written to flash arms the sequencer at boot, and confirm would start
+    # enrichment: the valve opens on a bench with no chamber. So the phase asks
+    # the arm's real verdict and holds the row back when it is live. Graded in
+    # both directions: here the armed board must NOT be sent the row and must say
+    # so; the refused board (CALO2,4 above) must still be sent every pair.
+    armed_web, armed_uart = dict(web_ans), dict(uart_ans)
+    armed_web["GET CALO2"] = ["CALO2,1,3,000,000,1502,1510,1498"]
+    armed_uart["GET CALO2"] = ["CALO2,1,3,000,000,1502,1510,1498"]
+    confirm_cmd = next(c for c, *_r in MATRIX if c == "CAL O2 CONFIRM")
+    checks, board, _ser, _log = _run_phase(armed_web, armed_uart, MATRIX)
+    skip = _by_name(checks, "was not sent — the arm is live")
+    check("an armed sequencer stops the confirm row being sent", skip[0], True, skip[1])
+    check("...and names the verdict that decided it", "CALO2,1" in skip[1], True, skip[1])
+    pair = _by_name(checks, f"{confirm_cmd!r} agrees")
+    check("the skipped pair is not reported as compared", pair[0], "MISSING", pair[1])
+    states = [ok for name, ok, _d in checks if "agrees on both transports" in name]
+    check(f"the armed board compares {n - 1} of {n} pairs", states.count(True), n - 1,
+          f"{states.count(None)} not evaluated, {states.count(False)} red")
+    check("...and opens one fewer web window", board.conns, n - 1, f"{board.conns} connections")
+    cov_ok, cov_detail = _by_name(checks, "every command in the table")
+    check("the coverage line calls the skip a hole, not a pass", cov_ok, None, cov_detail)
+    check("...and names what was not asked and why",
+          f"{n - 1} of {n} pairs compared" in cov_detail
+          and "'CAL O2 CONFIRM' (deliberately not sent)" in cov_detail, True, cov_detail)
 
     # A half-second of wire silence in the MIDDLE of a multi-line answer: the old
     # reader stopped at the first empty readline and compared the truncated half.

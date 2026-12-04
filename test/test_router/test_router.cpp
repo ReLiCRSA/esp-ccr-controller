@@ -518,6 +518,28 @@ void test_deco_and_status_lines_come_from_the_chain() {
     b.run("GET FAULT", r);
     TEST_ASSERT_TRUE(has(r, "FAULT,0,0"));  // bench, no faults
 
+    // The field layout, pinned as a contract (docs/HANDSET_PROTOCOL.md, the `PRE,`
+    // row): five step statuses, the passed bit, then the step the sequence split
+    // appended. A client built before 2026-12-04 reads fields 1-6 and must see
+    // exactly what it saw then — so `passed` may never move off field 6, and the
+    // new status must come after it. Inserting the sixth step's status before the
+    // passed bit would hand every existing client a step status as "this dive
+    // passed".
+    {
+        CommandRouter::Response pr;
+        b.run("GET PRE", pr);
+        int f[9] = {0};
+        int n = 0;
+        char buf[64];
+        std::strncpy(buf, pr.text, sizeof(buf) - 1);
+        buf[sizeof(buf) - 1] = '\0';
+        for (char* tok = std::strtok(buf, ",\r\n"); tok && n < 9; tok = std::strtok(nullptr, ",\r\n"))
+            f[n++] = std::atoi(tok);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, n, "PRE, is no longer five steps + passed + one step");
+        TEST_ASSERT_TRUE_MESSAGE(f[6] == 0 || f[6] == 1,
+                                 "field 6 is not the passed bit");
+    }
+
     // a real key wins over a display key that would otherwise shadow it
     b.run("GET D1", r);
     TEST_ASSERT_TRUE(has(r, "D1=30.000"));

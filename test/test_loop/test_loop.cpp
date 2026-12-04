@@ -87,6 +87,13 @@ struct Plant {
     float usePerS = 0.012f;
     uint8_t deafMask = 0;  // cells that never react (poisoned)
     uint32_t pulses = 0;
+    // The coil rail's fire witness, modelled (see tick()): one window per
+    // on-run of the valve, counted when it CLOSES. The pre-dive FIRE step
+    // compares its pulses against this count, so a fixture that publishes
+    // nothing fails a healthy rig — which is exactly the mistake these tests
+    // must not bake in.
+    uint16_t railWindows = 0;
+    bool railOpen = false;
 
     explicit Plant(Loop& l) : loop(l) {}
 
@@ -108,8 +115,16 @@ struct Plant {
         sd.vbat = VBAT_CELLS * 3.90f;
         sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;  // matched halves: see loop.h SensorData::vbatMid
         sd.railState = 0;  // rail witnessed good: these tests are not about the rail
+        sd.railFires = railWindows;
         now += Loop::kTickMs;
-        loop.cycle(sd, now);
+        const State st = loop.cycle(sd, now);
+        // ControlTask brackets the window around the PIN level (rail.h
+        // fireBegin/fireEnd) and judges it as the level drops, so the count
+        // reaches Loop one cycle later. Same lag here on purpose: the FIRE
+        // step's patience is written against that lag, and a fixture that
+        // published the count in the same cycle would hide it.
+        if (st.solenoid) railOpen = true;
+        else if (railOpen) { railOpen = false; ++railWindows; }
     }
 
     void run(uint32_t& now, float depth, float seconds, bool fresh = true,
@@ -231,9 +246,11 @@ void test_auto_refused_until_pre_dive_passes() {
     TEST_ASSERT_FALSE_MESSAGE(loop.requestAuto(true), "AUTO granted before pre-dive");
 
     loop.prediveStart(now);
-    plant.run(now, 0.0f, 15.0f);  // warmup + air + solenoid + depth + battery
+    plant.run(now, 0.0f, 25.0f);  // warmup + air + fire + depth + battery + inject
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(predive::PASS, loop.prediveStatus(predive::S_SOLENOID),
-                                    "solenoid/cell test did not pass on a healthy rig");
+                                    "fire step did not pass on a healthy rig");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(predive::PASS, loop.prediveStatus(predive::S_INJECT),
+                                    "the rise step did not pass on a rig that responds");
     TEST_ASSERT_TRUE_MESSAGE(loop.predivePassed(), "pre-dive did not complete");
     // Every pulse the test asked for must actually leave the valve: with a
     // one-slot request flag, gap/duty rules ate one and the verdict only came
@@ -245,6 +262,10 @@ void test_auto_refused_until_pre_dive_passes() {
 
 // A cell that ignores the oxygen the loop is provably receiving is a dead cell,
 // and a dead cell must not be allowed to vote a diver into a hypoxic loop.
+// Since the 2026-12-04 split this is the INJECT step's finding, not the FIRE
+// step's: the coil still gets its own PASS (it fired and had its volts), and the
+// deaf cell is what stops the dive. That separation is the point of the split —
+// the bench used to see one step fail for two different reasons.
 void test_unresponsive_cell_fails_the_cell_test() {
     Config c = benchCfg();
     Loop loop(c);
@@ -252,10 +273,13 @@ void test_unresponsive_cell_fails_the_cell_test() {
     plant.deafMask = 0b100;  // cell 2 poisoned: passes the air check, hears nothing
     uint32_t now = 0;
     loop.prediveStart(now);
-    plant.run(now, 0.0f, 15.0f);
+    plant.run(now, 0.0f, 25.0f);
 
     TEST_ASSERT_TRUE_MESSAGE(loop.prediveFailed(), "pulse test accepted a deaf cell");
-    TEST_ASSERT_EQUAL_UINT8(predive::FAIL, loop.prediveStatus(predive::S_SOLENOID));
+    TEST_ASSERT_EQUAL_UINT8(predive::FAIL, loop.prediveStatus(predive::S_INJECT));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(predive::PASS, loop.prediveStatus(predive::S_SOLENOID),
+                                    "the fire step failed on a rig whose valve fired and "
+                                    "was witnessed: that is the conflation the split removed");
     TEST_ASSERT_FALSE(loop.requestAuto(true));
 }
 

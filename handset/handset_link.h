@@ -79,8 +79,15 @@ struct Deco {
 
 struct Event { uint32_t tSec; uint16_t id, value; };
 
-struct PreStatus { uint8_t step[5]; bool passed; };  // 0 PEND 1 RUN 2 PASS 3 FAIL
-                                                     // order: warmup air solenoid depth battery
+struct PreStatus { uint8_t step[6]; bool passed; };  // 0 PEND 1 RUN 2 PASS 3 FAIL
+                                                     // fields 1-5, in that order:
+                                                     // warmup air solenoid(fire) depth battery
+                                                     // then the passed bit, then field 7 = step
+                                                     // index 5, inject (the ppO2-rise step),
+                                                     // appended 2026-12-04 so a client that
+                                                     // reads six fields is unchanged. step[5]
+                                                     // stays PENDING against older firmware,
+                                                     // which sends no seventh field.
 struct CellsTest { int state;               // 0 IDLE 1 BASELINE 2 PULSING 3 RECOVER 4 DONE
                    uint8_t passMask, failMask; bool requested; };
 struct Proof { int state;                    // 0 INACTIVE 1 IDLE 2 ARMED 3 RUNNING 4 PASS 5 FAIL
@@ -468,10 +475,16 @@ inline bool parsePre(const char* line, PreStatus& p) {
     if (!starts(line, "PRE,")) return false;
     char buf[48];
     std::strncpy(buf, line, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
-    char* f[7];
-    if (split(buf, f, 7) < 7) return false;
+    char* f[8];
+    const int n = split(buf, f, 8);
+    if (n < 7) return false;
     for (int i = 0; i < 5; ++i) p.step[i] = static_cast<uint8_t>(pl(f[1 + i]));
     p.passed = pl(f[6]) != 0;
+    // Field 7 is the INJECT step's status, and it is only there on a controller
+    // built after 2026-12-04. Absent means PENDING, not "guessed": a handset that
+    // invents a status for a step it was never told about is the same class of
+    // mistake as inventing a depth for a dead pressure bus.
+    p.step[5] = (n >= 8) ? static_cast<uint8_t>(pl(f[7])) : 0;
     return true;
 }
 

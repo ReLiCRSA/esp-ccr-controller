@@ -571,10 +571,21 @@ void CommandRouter::getSpecial(Response& r, const char* key) {
     if (std::strcmp(key, "PRE") == 0) {
         char buf[64];
         int p = std::snprintf(buf, sizeof(buf), "PRE,");
-        for (int s = 0; s < predive::S_COUNT; ++s)
+        // FIELDS 1-5 are the five steps a client built before 2026-12-04 reads,
+        // in the same positions, and the passed bit is STILL field 6. The step the
+        // sequence split added (S_INJECT, the ppO2-rise step) is appended AFTER
+        // the passed bit, exactly like a new trailing field on any other answer
+        // line: a client that stops reading at field 6 sees byte-for-byte what it
+        // saw before, and one that wants the sixth step's status takes the next
+        // field. What is forbidden is inserting a status before the passed bit —
+        // that hands every existing client another step's status as "this dive
+        // passed" (handset/handset_link.h's parsePre() reads it by position).
+        for (int s = 0; s < predive::S_INJECT; ++s)
             p += std::snprintf(buf + p, sizeof(buf) - p, "%d,",
                                static_cast<int>(loop_.prediveStatus(static_cast<predive::Step>(s))));
-        p += std::snprintf(buf + p, sizeof(buf) - p, "%d\n", loop_.predivePassed() ? 1 : 0);
+        p += std::snprintf(buf + p, sizeof(buf) - p, "%d,", loop_.predivePassed() ? 1 : 0);
+        p += std::snprintf(buf + p, sizeof(buf) - p, "%d\n",
+                           static_cast<int>(loop_.prediveStatus(predive::S_INJECT)));
         replyText(r, buf, static_cast<size_t>(p));
         return;
     }

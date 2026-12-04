@@ -3133,6 +3133,93 @@ Three owner rulings landed together; each carries its own witness.
       A first pass of this driver mis-labelled `vbat=`/`al=` (regex group offset); the
       re-run named above is the labelled capture.
 
+## 2026-12-04 late — the air point across power-up, the FIRE/INJECT split on metal, and two numbers that leg found on the way
+
+Driver: **`tools/bench_airpoint_predive.py`** (new with this leg). It walks
+boot → `CAL AIR` inside the warm-up gate → `CAL AIR` after the gate → an EN cycle
+through the console's RTS pin → `CHECK` → `TEST CELLS`, and grades 25 claims from
+the console and wire lines it collected; the exit code is the verdict
+(`0` = all 25 pass). Ports named first with `tools/port_id.py --listen 4`
+(`/dev/ttyUSB0` console, `/dev/ttyACM1` handset bridge — no `soak_logger` running).
+
+- [x] **The air point survives power-up, and the raws that come back are the raws
+      that went in** — `logs/airpoint_predive_20261204_run2.log`, **exit 1** (the
+      three failures are the two findings below, not the calibration claim):
+      `cal air: OK raw cell0=1565 cell1=1569 cell2=1583 worst spread 25 (12 samples)`
+      → `cal air: saved to flash — the next boot starts calibrated` → EN cycle →
+      `cal air: loaded from flash raw cell0=1565 cell1=1569 cell2=1583 air=0.210 bar
+      cells 007 (span still nominal: CAL O2 is per power-up)`. The leg grades that
+      **join by number** (`saved (…) vs loaded (…)` equal), not by the word "loaded",
+      and it grades the boot's calibration state and the `[CELLS UNCALIBRATED]` nag
+      as a pair: after the loaded boot the nag is gone **from a boot that was
+      actually captured** — an empty boot window is itself a graded failure, because
+      "the nag is gone" is otherwise a vacuous pass. That guard is not decoration:
+      the first two runs of this leg lost the banner they claimed to grade.
+      Wire side: inside the gate `GET CALAIR` answers **`CALAIR,3,…,24`** (24 s
+      owed), after the commit **`CALAIR,2,8,12,25,1565,1569,1583,0`**.
+- [x] **The reordered sequence on metal, in the owner's order**: `CHECK` on a boot
+      that loaded its calibration from flash and never re-sampled a cell this
+      power-up — `PRE warmup=PASS air=PASS fire=PASS depth=PASS battery=PASS
+      passed=0 inject=FAIL`, i.e. `PRE,2,2,2,2,2,0,3`: the five addressed fields
+      PASS, field 6 stays the **passed bit** (0), field 7 — the appended INJECT
+      step — is the FAIL. Console tail: **`pre-dive fire: 3 pulse(s) delivered,
+      3 rail drive window(s) witnessed, 0 short of the pull-in line, 0 never
+      sampled`**, then `pre-dive: FAIL step 5: injected oxygen did not raise every
+      fitted cell: check the cell, the loop seal and the injection line`, and the
+      surface record `record … id 16`. HB agrees with the console's arithmetic:
+      `pulses=6 rfires=6 rmiss=0 rmax=948 railstate=0`. The AIR step passing on a
+      boot that never ran CAL AIR is the point of the persistence change.
+      **The bench verdict being a FAIL at step 5 is correct** — an open loop cannot
+      raise ppO2 — and the leg refuses to grade it any other way (`--selftest`
+      plants an INJECT that *passes* on an open loop and requires that to go red).
+- [x] **Harness bug found and fixed while writing the leg.** HB's rail witness
+      counters (`railstate= rfires= rmiss= rmax=`) are the **last** fields of the
+      beat, after the heap tail; the leg's 220-char echo cut them off, so a capture
+      could witness FIRE's arithmetic in one sentence and hold nothing for the other.
+      Echo cap raised to 340, every beat stored whole, and one line per beat written
+      into the log with its elapsed second. `--selftest` now plants a beat truncated
+      before the tail and requires the row to be refused rather than passed.
+- [x] **`tools/bench_airpoint_predive.py --selftest`: 27 fixtures, 0 failures**, and
+      the grader is mutation-checked in seven directions — ungrading the field-7
+      read (2 cases reddened), the `saved to flash` sentence (1), the saved-vs-loaded
+      raw join (1), the captured-boot guard (1), the boot-states-its-state row (1),
+      the nag/state pairing (2), and HB's rail counters (2) — each `applied=True`,
+      `exit=1`, `restored_identical=True`.
+- [ ] **Finding 1 — the control task's stack floor is reached before any command,
+      and lands under the firmware's own shout line.** In
+      `logs/airpoint_predive_20261204_run2.log` the first `** stack low: 384 bytes
+      free in 'control'` is at **t+15.5 s**, before the leg had sent anything (its
+      first command goes out at t+46); 11 shouts that run, floor **384 B**. The
+      previous run of the same driver, `logs/airpoint_predive_20261204_floor592.log`,
+      floors at **592 B** with no shout; two single-traffic attributions
+      (`logs/stk_rfires_attrib_20261204.log` — fresh boot then `TEST CELLS` alone;
+      `logs/check_stk_attrib_20261204.log` — fresh boot then `CHECK` alone) both
+      floor at **1908 B**. So: not the cell test, not the pre-dive walk, and not the
+      verdict edge — the deep path is in the **first seconds of boot**, and its depth
+      moves by ~1.5 KB between boots. 384 B is under `stackwatch::kWarnFreeBytes`
+      (512) — the same line `hw_accept.py` grades as `stk= headroom >= 512`, which
+      these boots would fail. Unattributed to a call; see docs/REVIEW.md §1 P21.
+- [ ] **Finding 2 — control cycles longer than the pulse the fire witness brackets.**
+      Same two logs: `worst=` beats of **452 / 480 / 538 ms** and **662 / 445 / 492 ms**
+      — the largest in each run at t+10.5 s, at boot — against `INJ_PULSE_MS 300`.
+      The witness brackets the pin level **once per control cycle**
+      (`src/main.cpp`, the `fireBegin()/fireEnd()` pair), so a cycle longer than the
+      pulse can close no window for a drive that really happened. One earlier capture
+      today showed exactly that shape — `pulses=9` beside `rfires=6` with `rmiss=0`,
+      the extra three drives unaccounted — while the two runs kept above show
+      `pulses == rfires` on every beat. The counter that would name such drives,
+      `Rail::blind()`, is not published on HB, so the beat cannot explain its own
+      gap. Direction of harm is bounded: the FIRE step compares pulses against
+      windows+blind over its own run, so a lost window **refuses** the step rather
+      than passing it. See docs/REVIEW.md §1 P22.
+- [ ] Still owed from this leg: the surface record's **`value` column** (= 5) read
+      from `/surface.csv` — the console prints `record N id 16` without it, and this
+      bench has no Wi-Fi path to the board (P13/P16), so the join between the wire's
+      field 7 and the record's value is unproven; the refusal side of the boot load
+      (a record whose raws sit under `CELL_AIR_MIN_COUNTS` must print the FLOOR
+      sentence, not re-seed) needs a fitted cell under 1152 counts; and the
+      below-512 B boot needs a name on the call that costs the 1.5 KB.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

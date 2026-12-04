@@ -38,6 +38,7 @@
 #include "sensors/ms5837.h"
 #include "sensors/wire_transport.h"
 #include "comms/heapwatch.h"
+#include "comms/cal_store.h"
 #include "comms/nvs_store.h"
 #include "comms/settings.h"
 #include "comms/settings_apply.h"
@@ -812,9 +813,12 @@ static void surfaceCalO2(uint8_t code, const float raw[3]) {
 static void surfacePredive(bool passed, uint16_t failedStep) {
     logfmt::SurfaceRecord r{};
     r.id = passed ? logfmt::EVT_PREPASS : logfmt::EVT_PREFAIL;
-    // Which step, for a failure: 0 warm-up, 1 air, 2 solenoid, 3 depth,
-    // 4 battery — the same order the `PRE,` line prints its five fields in, so a
-    // diver reading the CSV and a handset reading PRE, are counting the same list.
+    // Which step, for a failure: 0 warm-up, 1 air, 2 solenoid (the fire check),
+    // 3 depth, 4 battery, 5 inject (the rise check) — the addresses the `PRE,`
+    // line prints its fields in, so a diver reading the CSV and a handset reading
+    // PRE, are counting the same list. These numbers are ADDRESSES, not the order
+    // the steps run in: the schedule is predive::kOrder, and reordering it must
+    // never re-label a dive record that is already on flash.
     r.value = passed ? 0u : failedStep;
     // CONTROL-TASK CALLER (H2): bounded, deferred, counted — see surfaceCalAir.
     const bool ok = comms::surfaceLogAppendBounded(r) == comms::SURF_WRITTEN;
@@ -1125,6 +1129,15 @@ static void controlTask(void*) {
         sd.railUntrusted = VRAIL_SENSE && g_rail.faulted();
         sd.railState = VRAIL_SENSE ? static_cast<uint8_t>(g_rail.state())
                                    : static_cast<uint8_t>(Rail::kNotSensed);
+        // The window counters, for the pre-dive FIRE step: it compares the pulses
+        // it commanded against the drive windows the rail judged over the same
+        // run, so it needs the counts and not just the verdict byte. Published
+        // HERE, after this cycle's sampling and before Loop is called: a counter
+        // that moved in the previous cycle's fireEnd() is visible on this beat,
+        // which is exactly the one-cycle lag driveFireTest waits out.
+        sd.railFires = VRAIL_SENSE ? g_rail.fires() : 0;
+        sd.railMisses = VRAIL_SENSE ? g_rail.fireMisses() : 0;
+        sd.railBlind = VRAIL_SENSE ? g_rail.blind() : 0;
 
         const ctrl::State st = g_loop->cycle(sd, now);
 
@@ -1271,6 +1284,21 @@ static void controlTask(void*) {
                               numfmt::fixed(r2, sizeof(r2), a.rawAvg[2], 0),
                               numfmt::fixed(ws, sizeof(ws), a.spreadWorst, 0),
                               (unsigned)a.samples);
+                // The point goes to flash, and the console says whether it got
+                // there (saveAirPoint reads the record back through the same
+                // reader a boot uses). A CAL AIR that committed to RAM and
+                // silently lost the save would look like success now and turn
+                // into an unexplained "run CAL AIR" at the next power-up — so the
+                // save is part of the witness, not a background nicety.
+                cal::AirPoint pt;
+                pt.mask = g_controlRules.presentMask;
+                pt.airBar = CAL_AIR_REF_BAR;
+                for (int i = 0; i < 3; i++) pt.raw[i] = a.rawAvg[i];
+                if (comms::calstore::saveAirPoint(pt))
+                    Serial.println("cal air: saved to flash — the next boot starts calibrated");
+                else
+                    Serial.println("** cal air: NOT SAVED to flash — this boot keeps the point,"
+                                   " the next one starts uncalibrated");
             } else if (a.failed) {
                 // The reason words come from the engine (one copy), but a refusal
                 // that does not say WHICH cell and at what reading sends the bench
@@ -1596,12 +1624,30 @@ static void controlTask(void*) {
             Serial.println("pre-dive depth: bus answering again");
         prevDepthSilent = depthSilent;
 
-        // The rail side of the same step (docs/REVIEW.md 1 P9) used to need its
-        // own edge here, because it could sit in a settle WAIT that the `PRE,`
-        // line could not distinguish from an ordinary pending step. There is no
-        // wait any more: the rail verdict is a fire witness judged on the
-        // SOLENOID step's own pulses, decided in one cycle, and the FAIL path
-        // below prints railWhy() with the reason.
+        // The FIRE step's evidence, on its status edge. The `PRE,` line can only
+        // say PASS or FAIL for that step; what a bench needs is the arithmetic
+        // behind it — pulses delivered against drive windows witnessed — and the
+        // one thing a PASS must never hide is a build that cannot sense the rail
+        // at all (docs/REVIEW.md 1 P9 started as exactly that: a field that
+        // judged nothing, printed as if it did). Integers only: fixed stack.
+        static predive::Status prevFireStatus = predive::PENDING;
+        const predive::Status fireStatus = g_loop->prediveStatus(predive::S_SOLENOID);
+        if (fireStatus != prevFireStatus) {
+            if (fireStatus == predive::PASS || fireStatus == predive::FAIL) {
+                const predive::Sequencer& fq = g_loop->prediveSeq();
+                Serial.printf("pre-dive fire: %u pulse(s) delivered, %u rail drive window(s) "
+                              "witnessed, %u short of the pull-in line, %u never sampled\n",
+                              (unsigned)fq.firePulsesDelivered(),
+                              (unsigned)fq.fireWindowsJudged(),
+                              (unsigned)fq.fireWindowsMissed(),
+                              (unsigned)fq.fireWindowsBlind());
+                if (fq.fireUnwitnessed())
+                    Serial.println("pre-dive fire: this build does NOT sense the coil rail "
+                                   "(VRAIL_SENSE=0): the pulses are counted, the volts are "
+                                   "UNWITNESSED");
+            }
+            prevFireStatus = fireStatus;
+        }
 
         if (preFail && !prevPreFail) {
             uint16_t step = static_cast<uint16_t>(g_loop->prediveSeq().current());
@@ -1615,12 +1661,14 @@ static void controlTask(void*) {
             // only, and a depth FAIL now means exactly one thing — the bus never
             // answered — which is a repair, not something the diver can fix by
             // surfacing and retrying. The `PRE,` status word cannot say that, so
-            // the console does. (Only the depth step has a reason to give today;
-            // the other steps are already named by their number — except the
-            // BATTERY step, which since P9 can fail on either rail, so both
-            // reasons are asked in order and a rail failure says which rail.)
-            const char* why = g_loop->prediveSeq().depthWhy();
-            if (!why[0]) why = g_loop->prediveSeq().railWhy();
+            // the console does. Each step that can fail by judging its own inputs
+            // has its own sentence: FIRE (the valve or its rail), DEPTH (the bus)
+            // and INJECT (the gas response); the BATTERY step is already named by
+            // HB's vbat= and the batlow bit, so it has no sentence here.
+            const predive::Sequencer& pseq2 = g_loop->prediveSeq();
+            const char* why = pseq2.depthWhy();
+            if (!why[0]) why = pseq2.fireWhy();
+            if (!why[0]) why = pseq2.injectWhy();
             if (why[0]) Serial.printf("pre-dive: FAIL step %u: %s\n", (unsigned)step, why);
         } else if (prePass && !prevPrePass) {
             surfacePredive(true, 0);
@@ -1938,6 +1986,10 @@ static void buildControlConfig(ctrl::Config& cfg) {
     cfg.predive.airStableSamples = PREDIVE_AIR_STABLE;
     cfg.predive.depthMaxM = PREDIVE_DEPTH_MAX_M;
     cfg.predive.depthGraceMs = PREDIVE_DEPTH_GRACE_MS;
+    // The FIRE step's script: how many pulses it demands, and how long it waits
+    // for them and for the rail's window counters. Provenance at the defines.
+    cfg.predive.firePulses = PREDIVE_FIRE_PULSES;
+    cfg.predive.fireTimeoutMs = PREDIVE_FIRE_TIMEOUT_MS;
 
     cfg.pulseTest.pulses = PREDIVE_TEST_PULSES;
     cfg.pulseTest.baselineSamples = PREDIVE_TEST_BASELINE;
@@ -1961,6 +2013,66 @@ static void seedCellCal() {
         g_cellCal[i].hasAir = false;
         g_cellCal[i].hasO2 = false;
     }
+}
+
+// The stored air point, if this flash has one and it can be believed. Seed first,
+// then overlay — and the overlay is all-or-nothing: cal::judgeAirPoint() refuses a
+// WHOLE point, so the cell map is either the calibration the diver measured or the
+// factory map, never a mix of the two. A half-believed calibration is the same
+// class of mistake as an unmeasured depth read as "on the surface".
+//
+// What is deliberately NOT applied here: the O2 span. CAL O2 stays a per-power-up
+// act (see comms/cal_store.h for why the pair is not split across a reboot), so
+// the loaded point carries the raw counts and the air reference, the slope stays
+// factory, and the boot line says so instead of implying a two-point cal.
+static void loadStoredAirCal(const ctrl::Config& cfg) {
+    cal::AirPoint pt;
+    const comms::calstore::Load got = comms::calstore::loadAirPoint(pt);
+    // Bytes first (the store's job), belief second (judgeAirPoint's job). A
+    // foreign-layout record maps onto AirLoad::FORMAT so the console has one
+    // list of reasons, and "absent" stays what it has always meant: no point.
+    cal::AirLoadVerdict v;
+    if (got == comms::calstore::Load::OK)
+        v = cal::judgeAirPoint(pt, cfg.presentMask, CELL_AIR_MIN_COUNTS, CELL_AIR_MAX_COUNTS);
+    else if (got == comms::calstore::Load::FORMAT) v.why = cal::AirLoad::FORMAT;
+
+    if (got != comms::calstore::Load::OK || v.why != cal::AirLoad::OK) {
+        const char* sentence =
+            v.why == cal::AirLoad::FORMAT ? "point on flash is a layout this firmware cannot read"
+            : v.why == cal::AirLoad::MASK ? "point on flash covers none of the fitted cells"
+            : v.why == cal::AirLoad::FLOOR ? "point on flash rejected: a fitted cell's air raw is under the air floor"
+            : v.why == cal::AirLoad::RANGE ? "point on flash rejected: not a believable air raw"
+                                          : "no point on flash";
+        char lo[16], hi[16];
+        if (v.why == cal::AirLoad::FLOOR || v.why == cal::AirLoad::RANGE) {
+            // Which cell, at what reading, against which line — the bench has to
+            // be able to act on the line without a meter in hand first.
+            Serial.printf("cal air: %s (cells %03o, worst %s counts, floor %s, mask %03o)"
+                          "  — factory slope until CAL AIR\n",
+                          sentence, (unsigned)v.badMask,
+                          numfmt::fixed(lo, sizeof(lo), v.worst, 0),
+                          numfmt::fixed(hi, sizeof(hi), CELL_AIR_MIN_COUNTS, 0),
+                          (unsigned)cfg.presentMask);
+        } else {
+            Serial.printf("cal air: %s  — factory slope until CAL AIR\n", sentence);
+        }
+        return;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        if (!(pt.mask & (1u << i))) continue;
+        g_cellCal[i].rawAir = pt.raw[i];
+        g_cellCal[i].airBar = pt.airBar;
+        g_cellCal[i].hasAir = true;   // slope left at factory: the span was never stored
+    }
+    char r0[16], r1[16], r2[16], ab[16];
+    Serial.printf("cal air: loaded from flash  raw cell0=%s cell1=%s cell2=%s  air=%s bar"
+                  "  cells %03o  (span still nominal: CAL O2 is per power-up)\n",
+                  numfmt::fixed(r0, sizeof(r0), g_cellCal[0].rawAir, 0),
+                  numfmt::fixed(r1, sizeof(r1), g_cellCal[1].rawAir, 0),
+                  numfmt::fixed(r2, sizeof(r2), g_cellCal[2].rawAir, 0),
+                  numfmt::fixed(ab, sizeof(ab), pt.airBar, 3),
+                  (unsigned)pt.mask);
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,6 +2287,7 @@ void setup() {
                       names);
     }
     seedCellCal();
+    loadStoredAirCal(cfg);   // overlay the stored air point, or say in words why not
     g_loop = new (std::nothrow) ctrl::Loop(cfg);
     if (g_loop == nullptr) {
         // No control chain, no injection: the pin is never taken over.

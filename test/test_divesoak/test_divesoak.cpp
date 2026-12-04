@@ -332,8 +332,11 @@ void runDive(int id) {
         prediveHealthy(rig);
         if (!rig.prediveFailed())
             FAIL("dive %d: poisoned cell (air-reading, deaf) passed the pre-dive", id);
-        if (rig.prediveStatus(predive::S_SOLENOID) != predive::FAIL)
-            FAIL("dive %d: the pulse test did not fail on a deaf cell", id);
+        if (rig.prediveStatus(predive::S_INJECT) != predive::FAIL)
+            FAIL("dive %d: the rise step did not fail on a deaf cell", id);
+        if (rig.prediveStatus(predive::S_SOLENOID) != predive::PASS)
+            FAIL("dive %d: the fire step failed on a rig whose valve fired and was "
+                 "witnessed — the two questions are separate since 2026-12-04", id);
         if (rig.requestAuto(true))
             FAIL("dive %d: AUTO granted after a FAILED pre-dive", id);
         std::printf("dive %2d  pre-dive lockout: poisoned cell on ch%u denied AUTO\n", id, ch);

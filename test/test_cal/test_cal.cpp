@@ -1,5 +1,6 @@
 #include <unity.h>
 
+#include <cmath>
 #include <cstring>
 
 #include "control/calibration.h"
@@ -523,6 +524,156 @@ void test_aircal_floor_judges_fitted_cells_only() {
     TEST_ASSERT_EQUAL_UINT8(0, out.badMask);
 }
 
+// ---------------------------------------------------------------------------
+// The STORED air point's belief rule (cal::judgeAirPoint, added 2026-12-04 with
+// the point's move to flash in comms/cal_store.cpp). The store reads bytes and a
+// checksum; whether those bytes may drive every later ppO2 the machine votes and
+// injects against is decided here, in host-graded code.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+cal::AirPoint pointOk() {
+    cal::AirPoint p;
+    p.mask = 0b111;
+    p.raw[0] = 1490.0f; p.raw[1] = 1502.0f; p.raw[2] = 1487.0f;
+    p.airBar = CAL_AIR_REF_BAR;
+    return p;
+}
+
+} // namespace
+
+// The happy path, and the pair that makes every refusal below mean something:
+// the identical fixture with the fault removed must pass.
+void test_stored_point_ok_and_its_own_mutation_pair() {
+    const cal::AirPoint p = pointOk();
+    const cal::AirLoadVerdict v =
+        cal::judgeAirPoint(p, 0b111, CELL_AIR_MIN_COUNTS, CELL_AIR_MAX_COUNTS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(static_cast<uint8_t>(cal::AirLoad::OK),
+                                    static_cast<uint8_t>(v.why),
+                                    "a healthy stored point was refused");
+    TEST_ASSERT_EQUAL_UINT8(0, v.badMask);
+
+    // Mutation: the same point with cell 1 pulled under the floor must refuse.
+    cal::AirPoint bad = p;
+    bad.raw[1] = 900.0f;
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cal::AirLoad::FLOOR),
+                            static_cast<uint8_t>(cal::judgeAirPoint(bad, 0b111,
+                                                                    CELL_AIR_MIN_COUNTS,
+                                                                    CELL_AIR_MAX_COUNTS).why));
+}
+
+// The floor, at the boundary: the same count the sampler refuses to WRITE a point
+// from, this refuses to BELIEVE. If the two ever disagree, the firmware can
+// reject a cell on Monday and trust its numbers on Tuesday.
+void test_stored_point_floor_boundary_matches_the_sampling_floor() {
+    const float f = CELL_AIR_MIN_COUNTS;
+    struct { const char* name; float cell0; cal::AirLoad want; } b[] = {
+        {"one count under", f - 1.0f, cal::AirLoad::FLOOR},
+        {"exactly on it", f, cal::AirLoad::OK},
+        {"one count over", f + 1.0f, cal::AirLoad::OK},
+    };
+    for (auto& c : b) {
+        cal::AirPoint p = pointOk();
+        p.raw[0] = c.cell0;
+        const cal::AirLoadVerdict v =
+            cal::judgeAirPoint(p, 0b111, CELL_AIR_MIN_COUNTS, CELL_AIR_MAX_COUNTS);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(static_cast<uint8_t>(c.want), static_cast<uint8_t>(v.why),
+                                        c.name);
+        if (c.want != cal::AirLoad::OK) {
+            TEST_ASSERT_EQUAL_UINT8(0b001, v.badMask);
+            TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.6f, f - 1.0f, v.worst,
+                                             "the refusal did not carry the reading");
+        }
+    }
+}
+
+// An unfitted channel is not a fault, it is just not applicable: a point taken
+// with three cells in must load on a rig now running two. What IS a fault is a
+// point that covers none of what is fitted — applying it would calibrate nothing
+// while claiming to have calibrated everything.
+void test_stored_point_covers_what_is_fitted_today() {
+    const cal::AirPoint p = pointOk();
+    // Partial overlap: still fine, the covered channels are judged, the missing
+    // one is simply not there to judge.
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cal::AirLoad::OK),
+                            static_cast<uint8_t>(cal::judgeAirPoint(p, 0b011, CELL_AIR_MIN_COUNTS,
+                                                                    CELL_AIR_MAX_COUNTS).why));
+    // Zero overlap.
+    cal::AirPoint only2;
+    only2.mask = 0b100; only2.raw[2] = 1490.0f; only2.airBar = CAL_AIR_REF_BAR;
+    const cal::AirLoadVerdict v =
+        cal::judgeAirPoint(only2, 0b011, CELL_AIR_MIN_COUNTS, CELL_AIR_MAX_COUNTS);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(static_cast<uint8_t>(cal::AirLoad::MASK),
+                                    static_cast<uint8_t>(v.why),
+                                    "a point about cells this rig does not have was believed");
+    // And an unfitted channel's junk raw must NOT condemn the point.
+    cal::AirPoint junk = pointOk();
+    junk.raw[2] = 0.0f;   // unfitted channel reads nothing
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cal::AirLoad::OK),
+                            static_cast<uint8_t>(cal::judgeAirPoint(junk, 0b011, CELL_AIR_MIN_COUNTS,
+                                                                    CELL_AIR_MAX_COUNTS).why));
+}
+
+// Corruption is not a bad cell. NaN / zero / over-the-ceiling raws and a junk air
+// reference are RANGE: the record itself is not trustworthy, which is a different
+// repair (reflash, or re-run CAL AIR after an update) than "replace that cell".
+void test_stored_point_separates_corrupt_from_merely_bad() {
+    struct { const char* name; float raw0; float airBar; cal::AirLoad want; } c[] = {
+        {"NaN raw", NAN, CAL_AIR_REF_BAR, cal::AirLoad::RANGE},
+        {"zero raw", 0.0f, CAL_AIR_REF_BAR, cal::AirLoad::RANGE},
+        {"negative raw", -12.0f, CAL_AIR_REF_BAR, cal::AirLoad::RANGE},
+        {"raw past the ceiling", CELL_AIR_MAX_COUNTS + 1.0f, CAL_AIR_REF_BAR, cal::AirLoad::RANGE},
+        {"infinite raw", INFINITY, CAL_AIR_REF_BAR, cal::AirLoad::RANGE},
+        {"zero air reference", 1490.0f, 0.0f, cal::AirLoad::RANGE},
+        {"NaN air reference", 1490.0f, NAN, cal::AirLoad::RANGE},
+    };
+    for (auto& k : c) {
+        cal::AirPoint p = pointOk();
+        p.raw[0] = k.raw0;
+        p.airBar = k.airBar;
+        const cal::AirLoadVerdict v =
+            cal::judgeAirPoint(p, 0b111, CELL_AIR_MIN_COUNTS, CELL_AIR_MAX_COUNTS);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(static_cast<uint8_t>(k.want), static_cast<uint8_t>(v.why),
+                                        k.name);
+    }
+    // Corrupt outranks merely-bad: a record with both defects must send the reader
+    // to the record, not to a cell.
+    cal::AirPoint both = pointOk();
+    both.raw[0] = 500.0f;           // under the floor
+    both.airBar = 0.0f;             // and a junk reference
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cal::AirLoad::RANGE),
+                            static_cast<uint8_t>(cal::judgeAirPoint(both, 0b111, CELL_AIR_MIN_COUNTS,
+                                                                    CELL_AIR_MAX_COUNTS).why));
+}
+
+// Refusal is all-or-nothing. This is the property the boot overlay depends on: a
+// point believed for two cells and ignored for the third is a cell map nobody can
+// reason about at depth, and it is the same class of mistake as an unmeasured
+// depth handed to the depth step as "0.0 m, on the surface".
+void test_stored_point_refuses_the_whole_point_never_half() {
+    cal::AirPoint p = pointOk();
+    p.raw[1] = 400.0f;    // one dead channel, two healthy
+    const cal::AirLoadVerdict v =
+        cal::judgeAirPoint(p, 0b111, CELL_AIR_MIN_COUNTS, CELL_AIR_MAX_COUNTS);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(cal::AirLoad::FLOOR), static_cast<uint8_t>(v.why));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0b010, v.badMask,
+                                    "the refusal did not name the channel that decided it");
+    TEST_ASSERT_TRUE_MESSAGE(v.worst > 300.0f && v.worst < 500.0f,
+                             "the refusal did not carry the deciding reading");
+}
+
+// The enum's wire-free completeness guard, same shape as the AirCalWhy one in
+// test_uartlink: a new AirLoad value must be a deliberate append, not a renumber.
+void test_air_load_codes_are_appended_not_renumbered() {
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, static_cast<int>(cal::AirLoad::OK), "OK moved");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, static_cast<int>(cal::AirLoad::NONE), "NONE moved");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(2, static_cast<int>(cal::AirLoad::FORMAT), "FORMAT moved");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(3, static_cast<int>(cal::AirLoad::MASK), "MASK moved");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(4, static_cast<int>(cal::AirLoad::FLOOR), "FLOOR moved");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(5, static_cast<int>(cal::AirLoad::RANGE), "RANGE moved");
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_solver_accepts_good_pair);
@@ -542,5 +693,11 @@ int main() {
     RUN_TEST(test_aircal_refuses_a_cell_under_the_air_floor_and_names_it);
     RUN_TEST(test_aircal_floor_boundary_judges_the_exact_count);
     RUN_TEST(test_aircal_floor_judges_fitted_cells_only);
+    RUN_TEST(test_stored_point_ok_and_its_own_mutation_pair);
+    RUN_TEST(test_stored_point_floor_boundary_matches_the_sampling_floor);
+    RUN_TEST(test_stored_point_covers_what_is_fitted_today);
+    RUN_TEST(test_stored_point_separates_corrupt_from_merely_bad);
+    RUN_TEST(test_stored_point_refuses_the_whole_point_never_half);
+    RUN_TEST(test_air_load_codes_are_appended_not_renumbered);
     return UNITY_END();
 }

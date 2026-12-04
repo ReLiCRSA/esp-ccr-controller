@@ -178,6 +178,54 @@ private:
     uint32_t nextSampleMs_ = 0, deadlineMs_ = 0;
 };
 
+// ---- the air point, as it survives power-up ---------------------------------
+// CAL AIR's result used to live in RAM only: every boot reset the cells to the
+// factory slope + nominal air raw and printed "[CELLS UNCALIBRATED: run CAL
+// AIR]". That is honest but it also throws away a point the diver measured
+// minutes ago, and it makes the pre-dive's AIR step the only air check a cold
+// boot has. Persisting it is what lets the owner's 2026-12-03 sequence ask
+// "is there a valid calibration?" as step 2's first question.
+//
+// The RECORD. Written by the ESP32 store (src/comms/cal_store.cpp); judged here,
+// in plain code the host tests can grade — the store's only job is bytes.
+struct AirPoint {
+    uint8_t mask = 0;            // channels this point covers (bit0 = AIN0)
+    float raw[3] = {0, 0, 0};    // averaged raw ADC counts at the air point
+    float airBar = 0.0f;         // the ppO2 those counts stand for
+    uint32_t epochS = 0;         // wall clock when sampled; 0 = clock was unset
+};
+
+// Why a stored point may not be used. Append-only, and every value except OK
+// refuses the WHOLE point: a calibration that is believed for two cells and
+// ignored for the third is a calibration nobody can reason about.
+enum class AirLoad : uint8_t {
+    OK = 0,
+    NONE = 1,     // no point on flash (the state every board was in before this existed)
+    FORMAT = 2,   // a record this firmware's layout cannot read (store version changed)
+    MASK = 3,     // no fitted channel is covered by it: nothing to apply it to
+    FLOOR = 4,    // a covered cell's air raw is under CELL_AIR_MIN_COUNTS — the same
+                  // floor that refuses to SAMPLE such a cell refuses to BELIEVE it
+    RANGE = 5,    // NaN, zero, or an air reading no cell on this bench produces
+};
+
+struct AirLoadVerdict {
+    AirLoad why = AirLoad::NONE;
+    uint8_t badMask = 0;   // which covered channels decided it (FLOOR/RANGE)
+    float worst = 0.0f;    // the reading that decided it, in raw counts
+};
+
+/// Judge a point before any cell is touched. `presentMask` is the mask the rig
+/// has NOW — channels come and go between power-ups, and a point about a channel
+/// that is no longer fitted is not a fault, it is just not applicable. What IS a
+/// fault: a point that covers none of the fitted channels, and a covered channel
+/// whose air reading cannot be believed (the floor, or outside the plausible
+/// range). Deliberately NOT judged here: age. With no clock on this board a
+/// point's age is often unknowable, and an age limit nobody can compute is a
+/// silent refusal — the AIR step's agreement check, the CELL_DRIFT watch and
+/// CellProof are what catch a cell that has actually drifted.
+AirLoadVerdict judgeAirPoint(const AirPoint& p, uint8_t presentMask,
+                             float minCounts, float maxCounts);
+
 // ---- CAL O2 enrichment state machine ----------------------------------------
 enum class O2State : uint8_t { IDLE, ENRICHING, SETTLING, DONE, FAILED };
 

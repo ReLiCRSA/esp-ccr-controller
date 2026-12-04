@@ -520,7 +520,7 @@ the split: only the marked ids are actually published by today's firmware.
 | 12 | setpoint clamp OFF | 1 = lifted by the diver's `CELLPROOF OVERRIDE` | yes |
 | 13 | pre-dive PASS | 0 | **not on the wire**: recorded in the surface log instead (§5.1), where a pre-dive result is a fact about the machine rather than about a dive |
 | 14 | controller reset | — | **no** (reserved) |
-| 16 | pre-dive FAIL | the step that failed: 0 warm-up, 1 air, 2 solenoid, 3 depth, 4 battery — the same order as the five `PRE,` fields | **not on the wire**: surface log only (§5.1) |
+| 16 | pre-dive FAIL | the step that failed, by its **address**: 0 warm-up, 1 air, 2 solenoid/FIRE, 3 depth, 4 battery, 5 inject/rise — the same numbering as the `PRE,` fields, NOT the order they ran (which is 0,1,2,4,3,5 since the 2026-12-04 split) | **not on the wire**: surface log only (§5.1) |
 | 15 | dive started with no wall clock | 0 | dive **file** only (written into the dive at `DIVE START`; not streamed live) |
 | 19 | settings **clamp verdict**: a `SET` (or a stored pair at boot) was legal per key and clamped between keys on the way to the chain | the clamp bitmask: bit0 `ALLO_HIGH`, bit1 `CUTOFF`, bit2 `PULSE_MS`, bit3 `DUTY`, bit4 `SP_ORDER`, bit5 `GF_ORDER`, bit6 `BAND_ORDER` — the same seven names the console prints | yes: one row per apply that clamped anything, never a row when nothing was clamped; added 2026-11-27 (§6) |
 
@@ -543,15 +543,38 @@ diver, because a FAIL never re-arms itself).
 ### Status answer lines
 
 ```
-PRE,<warmup>,<air>,<solenoid>,<depth>,<battery>,<passed>
+PRE,<warmup>,<air>,<solenoid>,<depth>,<battery>,<passed>,<inject>
 ```
-step status ∈ 0 PENDING, 1 RUNNING, 2 PASS, 3 FAIL; `passed` 0/1. The order of
-the five steps is fixed. A `1` on `<depth>` covers two waits the wire does not
-distinguish: the rig is off the surface, or the pressure bus is not answering
-(the step grants it `PREDIVE_DEPTH_GRACE_MS` of patience before FAILing, and the
-console names which). Deliberate — a handset that reads a long-running depth step
-as "not passed yet" is right either way — and a depth FAIL (3) never arrives
-until that grace has run.
+step status ∈ 0 PENDING, 1 RUNNING, 2 PASS, 3 FAIL; `passed` 0/1.
+
+**The step numbers are addresses, not the running order.** Fields 1-6 are what
+they were before 2026-12-04 and are never renumbered or moved: five step
+statuses, then `passed`. The sixth step (`<inject>`) was **appended after
+`passed`** on 2026-12-04, exactly like a new trailing field on any other answer
+line — a client that reads through field 6 sees byte-for-byte what it read then,
+and inserting a status *before* `passed` would hand every existing client another
+step's status as "this dive passed". `handset/handset_link.h::parsePre()` accepts
+both the 7-field and the 8-field line; a step the shorter line never mentions
+stays PENDING rather than being guessed.
+
+What each step now answers (the 2026-12-04 sequence split, PLAN.md):
+
+| field | step | answers |
+|---|---|---|
+| 1 | 0 warm-up | the cells have had `PREDIVE_WARMUP_MS` (30 s) to polarise — pure time, no sensor |
+| 2 | 1 air | every fitted cell reads air, steadily, and they agree |
+| 3 | 2 solenoid = **FIRE** | the valve fired the required pulses **and** the coil rail's fire witness accounts for every one of them (`src/sensors/rail.h`). Since 2026-12-03 there is no standing rail voltage to check: the boost is fed through the injection relay, so the node is 0 V whenever the valve is not being driven |
+| 4 | 3 depth | on the surface, and the pressure bus is answering. A `1` here covers two waits the wire does not distinguish: the rig is off the surface, or the bus is not answering (the step grants `PREDIVE_DEPTH_GRACE_MS` of patience before FAILing, and the console names which). Deliberate — a handset that reads a long-running depth step as "not passed yet" is right either way — and a depth FAIL (3) never arrives until that grace has run |
+| 5 | 4 battery | the pack is above its floor and its two halves agree. It no longer carries the rail question, which is what it did before the split because there was no room for a sixth status |
+| 6 | — | `passed` 0/1: the whole sequence |
+| 7 | 5 **INJECT** | the injected oxygen actually raised every fitted cell — the gas half, which is the one an open loop cannot answer (it FAILs on a bench with no sealed loop, on a rig whose coil is provably fine) |
+
+The order the steps **run** in is warm-up → air → FIRE → battery → depth →
+INJECT, i.e. field order 1,2,3,5,4,7. That schedule is a table
+(`predive::kOrder` in firmware, `PREORDER` in the served page), deliberately
+separate from the field numbers so the bench can reorder the sequence without
+moving a field a shipped handset is reading. Depth stays before INJECT in the run
+order so a bolus can never be injected anywhere but at the surface.
 
 ```
 CELLS,<state>,<pass_mask>,<fail_mask>,<requested>
@@ -961,7 +984,7 @@ R,<seq>,<epoch>,<iso_utc>,<id>,<name>,<value>,<raw0>,<raw1>,<raw2>,<spread>,<sam
 | `seq` | 1, 2, 3 … monotonic across reboots, derived from the log itself (this board has no clock to order records with). A compaction never renumbers |
 | `epoch`, `iso_utc` | wall clock at the record; `0` and `clock-unset` when nothing had set one. `flags` bit 0 says the clock was carried across a reset, i.e. not verified since |
 | `id`, `name` | the same event ids as §4 (`7` cal air, `8` cal o2, `13` pre-dive pass, `16` pre-dive fail) with a stable name beside them; an id this build cannot name is written `id<n>`, never dropped |
-| `value` | id-specific: for 7, the `CALAIR,` code (§3); for 8, the `CALO2,` code (§3); for 16, the failing step in `PRE,` order |
+| `value` | id-specific: for 7, the `CALAIR,` code (§3); for 8, the `CALO2,` code (§3); for 16, the failing step's `PRE,` address (0-5, §3.1 — an address, not a position in the running order) |
 | `raw0..2`, `spread`, `samples` | raw ADC counts, worst per-cell spread, samples in the window — the numbers that tell a dead cell from a fouled one. Zero for records that are not about the cells. They are integers because the protocol already publishes them as integers |
 | `flags` | bit 0 = clock carried across a reset. Append-only like every other column |
 

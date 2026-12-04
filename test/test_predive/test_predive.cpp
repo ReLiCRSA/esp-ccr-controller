@@ -22,19 +22,75 @@ static Inputs airGood() {
     in.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;
     // A sensed build reads a rail whose drive windows reached the pull-in line.
     // Filled here because VRAIL_SENSE is 1 on the shipping build: a fixture that
-    // left it at the fail-closed default would refuse the battery step in every
-    // test that is not about the rail. The refusal cases set it explicitly.
+    // left it at the fail-closed default would refuse the FIRE step in every test
+    // that is not about the rail. The refusal cases set it explicitly.
     in.railState = 0;
     return in;
 }
 
+// The two pulse-driven steps get their evidence from the control loop in the
+// firmware (driveFireTest / cal::PulseTest) and from these calls in a host
+// fixture. Healthy bench case: the valve delivered the three pulses the step
+// demands, the rail judged a window for every one of them, none fell short of
+// the pull-in line and none went unsampled; and every fitted cell rose when the
+// gas went in.
+static void reportPulseEvidence(Sequencer& s) {
+    if (s.status(Step::S_SOLENOID) == Status::RUNNING)
+        s.reportFireTest(3, 3, 0, 0);
+    if (s.status(Step::S_INJECT) == Status::RUNNING)
+        s.reportInjectTest(true, 3);
+}
+
 static void runUntil(Sequencer& s, Inputs in, Step target, uint32_t& t) {
     while (s.current() != target && !s.failed() && !s.allPassed() && t < 900000) {
+        reportPulseEvidence(s);
         s.update(in, t);
-        if (s.current() == Step::S_SOLENOID && s.status(Step::S_SOLENOID) == Status::RUNNING)
-            s.reportSolTest(true, 2);
         t += 1000;
     }
+}
+
+// The addresses are load-bearing, the schedule is not (see the header): a dive
+// record on flash and a handset built last season both name steps by these
+// numbers. This case reddens if anyone renumbers, inserts, or makes kOrder the
+// same list as the enum.
+void test_step_addresses_are_append_only_and_the_order_is_a_table() {
+    TEST_ASSERT_EQUAL_UINT8(0, Step::S_WARMUP);
+    TEST_ASSERT_EQUAL_UINT8(1, Step::S_AIR);
+    TEST_ASSERT_EQUAL_UINT8(2, Step::S_SOLENOID);   // the fire check keeps its number
+    TEST_ASSERT_EQUAL_UINT8(3, Step::S_DEPTH);
+    TEST_ASSERT_EQUAL_UINT8(4, Step::S_BATTERY);
+    TEST_ASSERT_EQUAL_UINT8(5, Step::S_INJECT);     // appended 2026-12-04
+    TEST_ASSERT_EQUAL_UINT8(6, Step::S_COUNT);
+
+    // The owner's sequence, 2026-12-03: warm-up, the cells' air agreement, the
+    // coil's fire witness, the pack, on the surface, and the injection + rise
+    // test LAST — a bolus is never injected unless the rig is known to be at the
+    // surface. Written out here so reordering the table is a decision someone had
+    // to make in two places and say so in a commit message.
+    const Step want[] = {Step::S_WARMUP, Step::S_AIR, Step::S_SOLENOID, Step::S_BATTERY,
+                         Step::S_DEPTH, Step::S_INJECT};
+    for (int i = 0; i < 6; ++i)
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(want[i], predive::kOrder[i],
+                                        "the pre-dive execution order changed");
+
+    // And the machine really walks that table: run a clean sequence and watch the
+    // steps arrive in schedule order, not enum order.
+    Config c; c.warmupMs = 0;
+    Sequencer s{c};
+    Inputs in = airGood();
+    uint32_t t = 0;
+    s.start(t);
+    Step seen[6]; int n = 0;
+    Step last = Step::S_WARMUP;
+    while (!s.allPassed() && !s.failed() && t < 900000 && n < 6) {
+        if (s.current() != last) { seen[n++] = s.current(); last = s.current(); }
+        reportPulseEvidence(s);
+        s.update(in, t += 100);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(s.allPassed(), "the fixture should walk the whole sequence");
+    TEST_ASSERT_EQUAL_UINT8(5, static_cast<uint8_t>(n));
+    for (int i = 0; i < 5; ++i)
+        TEST_ASSERT_EQUAL_UINT8(want[i + 1], seen[i]);
 }
 
 // The warm-up budget lives in ONE place: `PREDIVE_WARMUP_MS` in defaults.h.
@@ -97,6 +153,125 @@ void test_air_check_needs_stability_and_two_cells() {
     TEST_ASSERT_TRUE(s.current() > Step::S_AIR);       // now advanced
 }
 
+// The FIRE step's rule, in both directions. It is the half the 2026-12-04 bench
+// finding split out of the old solenoid step: "the valve moved" and "the rail fed
+// it" — and the gas response is NOT part of it (that is S_INJECT, and it is what
+// failed on an open loop while the coil was provably fine).
+void test_fire_step_passes_on_pulses_plus_the_witness() {
+    Config c; c.warmupMs = 0; c.vrailSensed = 1;
+    Sequencer s{c};
+    Inputs in = airGood();
+    uint32_t t = 0;
+    s.start(t);
+    for (int i = 0; i < 15 && s.current() != Step::S_SOLENOID; ++i) s.update(in, t += 100);
+    TEST_ASSERT_EQUAL_UINT8(Step::S_SOLENOID, s.current());
+    s.reportFireTest(3, 3, 0, 0);   // 3 pulses, 3 windows, no miss, no blind drive
+    s.update(in, t += 100);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(Status::PASS, s.status(Step::S_SOLENOID),
+                                    "a witnessed-good fire refused: this is the exact false "
+                                    "fail the split exists to stop");
+    TEST_ASSERT_FALSE(s.failed());
+    TEST_ASSERT_EQUAL_UINT16(3, s.firePulsesDelivered());
+    TEST_ASSERT_EQUAL_UINT16(3, s.fireWindowsJudged());
+}
+
+// Every way the witness can fail to account for the pulses, and each one must
+// refuse: no pulses at all, fewer windows than pulses (an unjudged drive), a
+// window that never reached the line, and a drive that was never sampled.
+void test_fire_step_refuses_every_way_the_witness_falls_short() {
+    struct { uint16_t pulses, windows, misses, blind; const char* what; } cases[] = {
+        { 0, 0, 0, 0, "the valve never fired" },
+        { 3, 2, 0, 0, "one pulse has no judged window behind it" },
+        { 3, 3, 1, 0, "a window stayed under the pull-in line" },
+        { 3, 3, 0, 1, "a drive was never sampled (blind)" },
+        { 2, 3, 0, 0, "more windows than pulses: the arithmetic does not close" },
+    };
+    for (auto& k : cases) {
+        Config c; c.warmupMs = 0; c.vrailSensed = 1;
+        Sequencer s{c};
+        Inputs in = airGood();
+        uint32_t t = 0;
+        s.start(t);
+        for (int i = 0; i < 15 && s.current() != Step::S_SOLENOID; ++i) s.update(in, t += 100);
+        TEST_ASSERT_EQUAL_UINT8(Step::S_SOLENOID, s.current());
+        s.reportFireTest(k.pulses, k.windows, k.misses, k.blind);
+        s.update(in, t += 100);
+        TEST_ASSERT_TRUE_MESSAGE(s.failed(), k.what);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(Status::FAIL, s.status(Step::S_SOLENOID), k.what);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(
+            k.pulses == 0 ? "solenoid delivered no pulses: the valve never fired"
+                          : "the rail's fire witness does not account for every pulse delivered",
+            s.fireWhy(), k.what);
+    }
+}
+
+// A build with the divider not fitted (VRAIL_SENSE=0) cannot ask the rail half at
+// all. It still has to gate on the valve actually firing, and the PASS must be
+// labelled unwitnessed — a PASS that silently means "not measured" is how P9
+// started.
+void test_unsensed_build_gates_on_pulses_and_calls_the_pass_unwitnessed() {
+    Config c; c.warmupMs = 0; c.vrailSensed = 0;
+    Sequencer s{c};
+    Inputs in = airGood();
+    in.railState = 3;              // nothing sensed: must not matter, must not be claimed
+    uint32_t t = 0;
+    s.start(t);
+    for (int i = 0; i < 15 && s.current() != Step::S_SOLENOID; ++i) s.update(in, t += 100);
+    s.reportFireTest(3, 0, 0, 0);  // pulses counted, no windows: this build judges nothing
+    s.update(in, t += 100);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(Status::PASS, s.status(Step::S_SOLENOID),
+                                    "an un-sensed build refused on a rail question it cannot ask");
+    TEST_ASSERT_TRUE_MESSAGE(s.fireUnwitnessed(),
+                             "the PASS does not say the electrical half was never measured");
+
+    // And the same build still refuses a valve that never moved.
+    Config c0; c0.warmupMs = 0; c0.vrailSensed = 0;
+    Sequencer off{c0};
+    Inputs in2 = airGood();
+    t = 0;
+    off.start(t);
+    for (int i = 0; i < 15 && off.current() != Step::S_SOLENOID; ++i) off.update(in2, t += 100);
+    off.reportFireTest(0, 0, 0, 0);
+    off.update(in2, t += 100);
+    TEST_ASSERT_TRUE_MESSAGE(off.failed(),
+                             "an un-sensed build passed a valve that never fired");
+}
+
+// The INJECT step: the gas answer, reported to it, and the one step that cannot
+// be answered on an open loop. Failure aborts the run at ITS number (5), which
+// is what a surface record and a handset both read.
+void test_inject_step_verdict_and_its_own_step_number() {
+    Config c; c.warmupMs = 0;
+    Sequencer s{c};
+    Inputs in = airGood();
+    uint32_t t = 0;
+    s.start(t);
+    while (s.current() != Step::S_INJECT && !s.allPassed() && t < 900000) {
+        reportPulseEvidence(s);          // the fire step gets its evidence
+        s.update(in, t += 100);
+    }
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(Step::S_INJECT, s.current(),
+                                    "the rise step is not last in the schedule");
+    TEST_ASSERT_EQUAL_UINT8(Status::RUNNING, s.status(Step::S_INJECT));
+    s.reportInjectTest(false, 3);        // no cell rose: an open loop, or a dead cell
+    s.update(in, t += 100);
+    TEST_ASSERT_TRUE(s.failed());
+    TEST_ASSERT_EQUAL_UINT8(Status::FAIL, s.status(Step::S_INJECT));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(
+        "injected oxygen did not raise every fitted cell: check the cell, the loop "
+        "seal and the injection line",
+        s.injectWhy(), "the rise FAIL has no sentence for the bench");
+
+    // The other direction: the same fixture with the rise OK walks to the end.
+    Sequencer ok{c};
+    Inputs g = airGood();
+    t = 0;
+    ok.start(t);
+    runUntil(ok, g, Step::S_COUNT, t);
+    TEST_ASSERT_TRUE(ok.allPassed());
+    TEST_ASSERT_EQUAL_UINT8(Status::PASS, ok.status(Step::S_INJECT));
+}
+
 void test_solenoid_failure_aborts() {
     Config c; c.warmupMs = 0;
     Sequencer s{c};
@@ -105,7 +280,7 @@ void test_solenoid_failure_aborts() {
     s.start(t);
     for (int i = 0; i < 15 && s.current() != Step::S_SOLENOID; ++i) s.update(in, t += 100);
     TEST_ASSERT_EQUAL_UINT8(Step::S_SOLENOID, s.current());
-    s.reportSolTest(false, 2); // no ppO2 rise
+    s.reportFireTest(3, 1, 0, 0);  // two of three drives unaccounted for
     s.update(in, t += 100);
     TEST_ASSERT_TRUE(s.failed());
     TEST_ASSERT_FALSE(s.allPassed());
@@ -113,20 +288,27 @@ void test_solenoid_failure_aborts() {
 }
 
 void test_low_battery_fails_depth_gate_blocks() {
+    // Off the surface, on the 2026-12-03 schedule: the pack is judged first and
+    // PASSES, and the DEPTH step is the one that holds the sequence — the step
+    // that keeps the machine from injecting a bolus anywhere but at the surface.
+    // Bounded cycles rather than runUntil's clock guard, because this fixture
+    // deliberately parks the sequence and then walks it on.
     Config c; c.warmupMs = 0;
     Sequencer s{c};
     Inputs in = airGood();
     uint32_t t = 0;
     s.start(t);
     in.depthM = 15.0f; // not on the surface: gate must not pass
-    runUntil(s, in, Step::S_BATTERY, t);
-    TEST_ASSERT_TRUE(s.current() == Step::S_DEPTH);
+    for (int i = 0; i < 40; ++i) { reportPulseEvidence(s); s.update(in, t += 100); }
     TEST_ASSERT_FALSE(s.allPassed());
-    in.depthM = 0.1f;                        // surfaced: gate opens
-    s.update(in, t += 100);
-    s.reportSolTest(true, 1); // (in case solenoid still pending — no-op otherwise)
-    for (int i = 0; i < 3; ++i) s.update(in, t += 100);
-    TEST_ASSERT_TRUE(s.allPassed());
+    TEST_ASSERT_EQUAL_UINT8(Status::PASS, s.status(Step::S_BATTERY));
+    TEST_ASSERT_EQUAL_UINT8(Status::RUNNING, s.status(Step::S_DEPTH));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(Status::PENDING, s.status(Step::S_INJECT),
+                                    "the rise step ran while the rig was off the surface");
+    in.depthM = 0.1f;                        // surfaced: the gate opens
+    for (int i = 0; i < 40; ++i) { reportPulseEvidence(s); s.update(in, t += 100); }
+    TEST_ASSERT_TRUE_MESSAGE(s.allPassed(),
+                             "a sequence that surfaced and completed still did not pass");
 
     // low battery now fails at its step
     Sequencer s2{c};
@@ -248,7 +430,10 @@ void test_restart_after_failure() {
     Inputs in = airGood();
     uint32_t t = 0;
     s.start(t);
-    while (s.current() != Step::S_SOLENOID) { s.update(in, t += 100); if (s.current() == Step::S_SOLENOID) s.reportSolTest(false, 2); }
+    while (s.current() != Step::S_SOLENOID) {
+        s.update(in, t += 100);
+        if (s.current() == Step::S_SOLENOID) s.reportFireTest(3, 3, 1, 0);
+    }
     s.update(in, t += 100);
     TEST_ASSERT_TRUE(s.failed());
     s.start(t);
@@ -408,7 +593,9 @@ void test_depth_bus_silent_shorter_than_the_grace_passes() {
     TEST_ASSERT_FALSE(s.depthBusSilent());
     TEST_ASSERT_EQUAL_STRING_MESSAGE("", s.depthWhy(),
                                      "the depth step kept complaining after the bus came back");
-    for (int i = 0; i < 5; ++i) s.update(in, t += 100);
+    // The rest of the walk: the INJECT step is last now, and it waits on the
+    // loop's reported verdict exactly as the FIRE step does.
+    for (int i = 0; i < 5; ++i) { reportPulseEvidence(s); s.update(in, t += 100); }
     TEST_ASSERT_TRUE_MESSAGE(s.allPassed(),
                              "pre-dive did not finish after a depth dropout shorter than the grace");
     TEST_ASSERT_FALSE(s.failed());
@@ -568,17 +755,21 @@ void test_depth_grace_clocks_from_the_step_not_from_the_bus() {
 }
 
 // ---------------------------------------------------------------------------
-// The rail question inside the BATTERY step (docs/REVIEW.md 1 P9).
+// The rail question, in the FIRE step (docs/REVIEW.md 1 P9).
 //
-// RE-SPECIFIED 2026-12-03. This used to ask "is vrail inside the coil's rated
-// band, with a settle deadline for patience after the solenoid step pulsed the
-// valve". The bench then measured that the boost is fed THROUGH the injection
-// relay: the node is 0 V whenever the valve is not being driven, so there was no
-// standing level to check, and the sweep it checked on could not see a drive
-// window. What the step asks now is the verdict code the sampling site computes:
-// did the injector's own pulses (the SOLENOID step, three steps earlier) bring
-// the node up to the pull-in line, and has any rail fault been witnessed since
-// boot? One cycle, no wait, and railWhy() names which fault.
+// RE-SPECIFIED 2026-12-03, MOVED OUT OF THE BATTERY STEP 2026-12-04. This used to
+// ask "is vrail inside the coil's rated band, with a settle deadline for patience
+// after the solenoid step pulsed the valve". The bench then measured that the
+// boost is fed THROUGH the injection relay: the node is 0 V whenever the valve is
+// not being driven, so there was no standing level to check, and the sweep it
+// checked on could not see a drive window. What the step asks now is what its own
+// pulses produced: the verdict code the sampling site computes, plus the window
+// counters for that run. One cycle, no wait, and fireWhy() names which fault.
+//
+// It used to live inside the BATTERY step because the `PRE,` line had no room for
+// a sixth status; it has room now (the new status is appended after the passed
+// bit), so the pack's step asks about the pack again and the rail has its own
+// number. These cases are the same faults with a new address.
 // ---------------------------------------------------------------------------
 
 // Fail-closed default: a caller that forgot to fill Inputs::railState leaves
@@ -594,12 +785,12 @@ void test_sensed_build_refuses_a_rail_that_was_never_measured() {
     s.start(t);
     runUntil(s, in, Step::S_COUNT, t);
     TEST_ASSERT_TRUE_MESSAGE(s.failed(),
-                             "a sensed build passed the battery step with no rail "
+                             "a sensed build passed the fire step with no rail "
                              "witness at all");
-    TEST_ASSERT_EQUAL_UINT8(Status::FAIL, s.status(Step::S_BATTERY));
+    TEST_ASSERT_EQUAL_UINT8(Status::FAIL, s.status(Step::S_SOLENOID));
     TEST_ASSERT_EQUAL_STRING_MESSAGE(
         "coil rail never sensed: the sense input has produced no reading",
-        s.railWhy(),
+        s.fireWhy(),
         "no witness and a failed witness are different faults to repair and must "
         "not share one sentence");
 
@@ -616,8 +807,8 @@ void test_sensed_build_refuses_a_rail_that_was_never_measured() {
 }
 
 // Every fault code refuses, and each one says which repair it is. The four
-// sentences are the console's and the diver's: a BATTERY step that can fail on
-// either rail has to name the rail and the kind of wrong.
+// sentences are the console's and the diver's: a fire check that can fail on the
+// valve, the rail or the witness has to name which kind of wrong it found.
 void test_each_rail_fault_refuses_and_names_itself() {
     struct { uint8_t code; const char* sentence; } cases[] = {
         { 1, "coil rail stayed below its pull-in line while the valve was driven" },
@@ -633,9 +824,9 @@ void test_each_rail_fault_refuses_and_names_itself() {
         s.start(t);
         runUntil(s, in, Step::S_COUNT, t);
         TEST_ASSERT_TRUE_MESSAGE(s.failed(), "a witnessed rail fault reached a PASS");
-        TEST_ASSERT_EQUAL_UINT8(Status::FAIL, s.status(Step::S_BATTERY));
-        TEST_ASSERT_EQUAL_STRING_MESSAGE(k.sentence, s.railWhy(),
-                                         "the BATTERY FAIL did not name this rail fault");
+        TEST_ASSERT_EQUAL_UINT8(Status::FAIL, s.status(Step::S_SOLENOID));
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(k.sentence, s.fireWhy(),
+                                         "the FIRE FAIL did not name this rail fault");
     }
 }
 
@@ -654,14 +845,37 @@ void test_idle_rail_volts_pass_when_the_witness_says_so() {
     TEST_ASSERT_TRUE_MESSAGE(s.allPassed(),
                              "a 0 V idle node condemned a sensed, witnessed-good rail: "
                              "that is the exact false alarm the re-spec exists to stop");
-    TEST_ASSERT_EQUAL_STRING("", s.railWhy());
+    TEST_ASSERT_EQUAL_STRING("", s.fireWhy());
+}
+
+// And the pack's step no longer asks the rail anything: a clean rail verdict is
+// not what makes BATTERY pass, and a low pack still fails there with the rail
+// good. This is the direction that keeps the rail half from being silently
+// re-added to the wrong step.
+void test_battery_step_judges_the_pack_not_the_rail() {
+    Config c; c.warmupMs = 0; c.vrailSensed = 1;
+    Sequencer s{c};
+    Inputs in = airGood();
+    in.vbat = VBAT_CELLS * 3.10f;      // below the floor, rail provably good
+    uint32_t t = 0;
+    s.start(t);
+    runUntil(s, in, Step::S_COUNT, t);
+    TEST_ASSERT_TRUE(s.failed());
+    TEST_ASSERT_EQUAL_UINT8(Status::PASS, s.status(Step::S_SOLENOID));
+    TEST_ASSERT_EQUAL_UINT8(Status::FAIL, s.status(Step::S_BATTERY));
+    TEST_ASSERT_EQUAL_STRING("", s.fireWhy());
 }
 
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_the_warmup_budget_is_one_number_and_a_pure_time_gate);
+    RUN_TEST(test_step_addresses_are_append_only_and_the_order_is_a_table);
     RUN_TEST(test_full_pass_sequence);
     RUN_TEST(test_air_check_needs_stability_and_two_cells);
+    RUN_TEST(test_fire_step_passes_on_pulses_plus_the_witness);
+    RUN_TEST(test_fire_step_refuses_every_way_the_witness_falls_short);
+    RUN_TEST(test_unsensed_build_gates_on_pulses_and_calls_the_pass_unwitnessed);
+    RUN_TEST(test_inject_step_verdict_and_its_own_step_number);
     RUN_TEST(test_solenoid_failure_aborts);
     RUN_TEST(test_low_battery_fails_depth_gate_blocks);
     RUN_TEST(test_battery_step_refuses_an_implausible_reading);
@@ -677,5 +891,6 @@ int main() {
     RUN_TEST(test_sensed_build_refuses_a_rail_that_was_never_measured);
     RUN_TEST(test_each_rail_fault_refuses_and_names_itself);
     RUN_TEST(test_idle_rail_volts_pass_when_the_witness_says_so);
+    RUN_TEST(test_battery_step_judges_the_pack_not_the_rail);
     return UNITY_END();
 }

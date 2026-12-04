@@ -75,6 +75,13 @@ void Rig::tick() {
     sd.railState = opts_.predive.vrailSensed
                        ? static_cast<uint8_t>(rail_.state())
                        : static_cast<uint8_t>(Rail::kNotSensed);
+    // The window counters too, for the pre-dive FIRE step: the rig runs the real
+    // rail.h witness, so these are the same counts the board publishes, taken at
+    // the same point in the cycle (before Loop runs, one cycle after the window
+    // that moved them).
+    sd.railFires = opts_.predive.vrailSensed ? rail_.fires() : 0;
+    sd.railMisses = opts_.predive.vrailSensed ? rail_.fireMisses() : 0;
+    sd.railBlind = opts_.predive.vrailSensed ? rail_.blind() : 0;
 
     const ctrl::State st = loop_.cycle(sd, now);
     lastState_ = st;  // published state, for state() — see rig.h

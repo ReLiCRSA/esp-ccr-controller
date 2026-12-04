@@ -383,4 +383,53 @@ PulseTestOutput PulseTest::update(const PulseTestInput& in) {
     return out;
 }
 
+// ---- the stored air point ---------------------------------------------------
+// The judgement, in host-tested code: the flash store's only job is bytes, and
+// the question "may this calibration be believed" is the one a test has to be
+// able to ask. Refusal is all-or-nothing on purpose — a cell map that is
+// calibrated on two channels and nominal on the third is a map nobody can
+// reason about at depth, and it is exactly the kind of half-believed input this
+// repo has been bitten by (an unmeasured depth read as "on the surface").
+AirLoadVerdict judgeAirPoint(const AirPoint& p, uint8_t presentMask,
+                             float minCounts, float maxCounts) {
+    AirLoadVerdict v;
+    const uint8_t covered = static_cast<uint8_t>(p.mask & presentMask);
+    if (covered == 0) {
+        // Nothing this rig has a cell for. Before the point existed every board
+        // was in this state, so it is not a fault — the caller says so in words.
+        v.why = AirLoad::MASK;
+        return v;
+    }
+    bool floorHit = false, rangeHit = false;
+    float worst = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        if (!(covered & (1u << i))) continue;
+        const float r = p.raw[i];
+        // A NaN or non-positive raw is a corrupt record, not a bad cell: NaN
+        // fails every comparison, so it is caught by the explicit test, not by
+        // the range arithmetic.
+        if (!std::isfinite(r) || r <= 0.0f || r > maxCounts) {
+            rangeHit = true;
+            v.badMask |= static_cast<uint8_t>(1u << i);
+            worst = r;
+            continue;
+        }
+        if (r < minCounts) {
+            floorHit = true;
+            v.badMask |= static_cast<uint8_t>(1u << i);
+            if (worst == 0.0f || r < worst) worst = r;
+        }
+    }
+    // The air reference itself travels with the point. A record whose reference
+    // is junk maps counts to nonsense, and a firmware change that wrote a
+    // different airBar into the record must be caught here, not believed.
+    if (!std::isfinite(p.airBar) || p.airBar <= 0.0f) rangeHit = true;
+
+    v.worst = worst;
+    if (rangeHit) v.why = AirLoad::RANGE;      // corrupt outranks merely bad
+    else if (floorHit) v.why = AirLoad::FLOOR;
+    else v.why = AirLoad::OK;
+    return v;
+}
+
 } // namespace cal

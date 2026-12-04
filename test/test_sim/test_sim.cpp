@@ -276,14 +276,19 @@ void test_predive_catches_poisoned_cell() {
     TEST_ASSERT_TRUE_MESSAGE(rig.prediveRunning(), "air step must keep waiting, not pass");
 
     // (b) reads perfect air, deaf to oxygen: the pulse test is the only thing
-    // that can see it, and it must fail the SOLENOID step.
+    // that can see it, and it must fail a step. Which step changed on
+    // 2026-12-04: the FIRE step (S_SOLENOID) now answers "did the valve fire and
+    // get its volts" and PASSES here, and the gas answer belongs to S_INJECT.
+    // Asserting both is what keeps the split from sliding back.
     Rig rig2(simOpts());
     rig2.world().cells[2].fault = CellFault::STUCK_AT;
     rig2.world().cells[2].stuckValue = 0.208f;
     prediveHealthy(rig2);
-    TEST_ASSERT_TRUE_MESSAGE(rig2.prediveFailed(), "stuck-reading cell passed the pulse test");
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE(predive::FAIL, rig2.prediveStatus(predive::S_SOLENOID),
+    TEST_ASSERT_TRUE_MESSAGE(rig2.prediveFailed(), "stuck-reading cell passed the rise test");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(predive::FAIL, rig2.prediveStatus(predive::S_INJECT),
                                     "wrong pre-dive step failed");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(predive::PASS, rig2.prediveStatus(predive::S_SOLENOID),
+                                    "the fire step failed on a rig whose valve fired");
     TEST_ASSERT_FALSE_MESSAGE(rig2.requestAuto(true), "AUTO armed after a failed pre-dive");
 }
 
@@ -383,10 +388,15 @@ void test_dead_boost_alarms_mid_dive_while_the_pack_is_fine() {
     TEST_ASSERT_TRUE_MESSAGE(rig.pulseCount() > 0, "the dive stopped on the alarm");
 }
 
-// The same fault caught BEFORE the dive: pre-dive BATTERY must refuse, name
-// which rail and which kind of wrong. The words matter: with the sim's window
-// feed broken the refusal would read "never sensed" instead, and the step would
-// still FAIL — asserting the sentence is what makes this leg mutation-sensitive.
+// The same fault caught BEFORE the dive: the FIRE step must refuse, name which
+// rail and which kind of wrong. The words matter: with the sim's window feed
+// broken the refusal would read "never sensed" instead, and the step would still
+// FAIL — asserting the sentence is what makes this leg mutation-sensitive.
+//
+// MOVED 2026-12-04: this refusal used to surface at the BATTERY step, which
+// carried the rail question because the `PRE,` line had no room for a sixth
+// status. The rail has its own step now (S_SOLENOID, the fire witness) and the
+// pack's step asks about the pack again.
 void test_predive_refuses_a_dead_boost() {
     RigOpts o = simOpts();
     o.predive.vrailSensed = 1;
@@ -396,11 +406,14 @@ void test_predive_refuses_a_dead_boost() {
     prediveHealthy(rig);
     TEST_ASSERT_TRUE_MESSAGE(rig.prediveFailed(),
                              "pre-dive passed with a coil rail that never came up");
-    TEST_ASSERT_EQUAL_UINT8(predive::FAIL, rig.prediveStatus(predive::S_BATTERY));
+    TEST_ASSERT_EQUAL_UINT8(predive::FAIL, rig.prediveStatus(predive::S_SOLENOID));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(predive::PENDING, rig.prediveStatus(predive::S_INJECT),
+                                    "the rise step ran after the fire step refused: the "
+                                    "sequence must abort at its first failure");
     TEST_ASSERT_EQUAL_STRING_MESSAGE(
         "coil rail stayed below its pull-in line while the valve was driven",
-        rig.prediveSeq().railWhy(),
-        "the BATTERY FAIL did not name the rail and the reason");
+        rig.prediveSeq().fireWhy(),
+        "the FIRE FAIL did not name the rail and the reason");
     TEST_ASSERT_FALSE_MESSAGE(rig.requestAuto(true),
                               "AUTO unlocked on a dive the pre-dive refused");
 }
@@ -418,6 +431,10 @@ void test_unjudged_sim_sees_nothing_of_a_dead_boost() {
     TEST_ASSERT_TRUE_MESSAGE(rig.predivePassed(),
                              "the un-judged build must still pass on the pack alone, "
                              "exactly as an un-fitted board does — that is the bug, stated");
+    // And the PASS says what it is: the pulses were counted, the volts were not.
+    TEST_ASSERT_TRUE_MESSAGE(rig.prediveSeq().fireUnwitnessed(),
+                             "an un-judged build reported a fire PASS as if the rail had "
+                             "been witnessed — that is how P9 stayed invisible");
     startAtSurface(rig);
     descend(rig, 10.0f);
     rig.run(20);

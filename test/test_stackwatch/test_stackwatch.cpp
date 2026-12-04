@@ -114,6 +114,37 @@ void test_the_control_stack_is_one_define_sized_from_the_measurement() {
                         "owners for one safety number, the shape that hid P21");
 }
 
+// The other half of §1 P21's residual: `stk=` is the minimum over ALL tasks, so
+// without a name on it the number says "something is tight" but not what. The
+// beat already holds the slot index (worstFree reports it); publishing it costs
+// one appended field, and the value must come from stackwatch::name() — the one
+// vocabulary — not from a second list of task names typed into main.cpp.
+void test_the_beat_names_which_task_holds_the_stack_floor() {
+    std::ifstream m("src/main.cpp");
+    TEST_ASSERT_MESSAGE(m.is_open(), "cannot read src/main.cpp");
+    std::stringstream ms;
+    ms << m.rdbuf();
+    const std::string main = ms.str();
+    TEST_ASSERT_MESSAGE(main.find("stkslot=%s") != std::string::npos,
+                        "stk= lost its name: the beat publishes a floor with no "
+                        "task on it, which is how P21's floor got read as the "
+                        "control task's when it was not");
+    const size_t at = main.find("stkslot=%s");
+    // The argument that answers it is somewhere down the printf's argument
+    // list — the list is long (this beat prints 39 fields), so the search
+    // window is the rest of the file rather than a slice that could cut it.
+    const std::string after = main.substr(at);
+    TEST_ASSERT_MESSAGE(after.find("stackwatch::name(") != std::string::npos,
+                        "stkslot= is printed from something other than stackwatch::name(): "
+                        "two vocabularies for one slot index");
+    // An unsampled beat must not name a task: worstOf leaves the index at 0
+    // when nothing has reported, and printing "sensor" there is a lie about
+    // the task that has the smallest stack.
+    TEST_ASSERT_MESSAGE(after.find("\"none\"") != std::string::npos,
+                        "stkslot= has no none-case: before the first sample the "
+                        "slot index is 0 by default, and 0 is a real task name");
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_unsampled_is_not_plenty_of_room);
@@ -122,5 +153,6 @@ int main() {
     RUN_TEST(test_the_minimum_hides_the_task_you_care_about);
     RUN_TEST(test_names_are_defined_for_every_slot);
     RUN_TEST(test_the_control_stack_is_one_define_sized_from_the_measurement);
+    RUN_TEST(test_the_beat_names_which_task_holds_the_stack_floor);
     return UNITY_END();
 }

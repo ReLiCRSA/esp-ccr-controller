@@ -455,6 +455,36 @@ HB_RAIL_RE = re.compile(r"railstate=(\d)")
 # flow, which is the §1 P9 defect stated exactly.
 HB_FIRE_RE = re.compile(r"rfires=(\d+) rmiss=(\d+) rmax=(\d+)(?: rblind=(\d+))?")
 HB_PULSES_RE = re.compile(r"\bpulses=(\d+)")
+# §1 P21 (2026-12-04): which task holds the `stk=` floor. `stk=` is
+# stackwatch::worstFree() — the minimum over all six task slots — so the number
+# alone never says whose stack is tight. Appended at the end of the beat;
+# `none` while no task has sampled yet.
+HB_STKSLOT_RE = re.compile(r"\bstkslot=(\S+)")
+FIRMWARE_STACKWATCH_CPP = (Path(__file__).resolve().parent.parent
+                           / "src/util/stackwatch.cpp")
+
+
+def firmware_stack_names(path=FIRMWARE_STACKWATCH_CPP):
+    """The task-name vocabulary, read from the firmware rather than retyped:
+    kNames[] in src/util/stackwatch.cpp is the single owner of the slot-to-name
+    mapping, and a list typed into this tool would be a second owner free to
+    drift. Returns None when the file cannot be read — the caller must redden,
+    not skip, because a grader that silently stops checking is the failure mode
+    this repo has been bitten by repeatedly."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except OSError:
+        return None
+    at = src.find("kNames[")
+    if at < 0:
+        return None
+    brace = src.find("{", at)
+    end = src.find("}", brace)
+    if brace < 0 or end < 0:
+        return None
+    names = re.findall(r'"([^"]+)"', src[brace:end])
+    return names or None
 
 # docs/REVIEW.md §1 P12, appended after railstate= under the same append-only
 # rule. `heap` is free bytes at the beat, `heapmin` the lowest free this boot has
@@ -2783,6 +2813,62 @@ def grade_watch(lines, boot_lines=None, cal_lines=None):
         checks.append((f"u2stk= headroom >= 512 (worst {worst['u2stk']})",
                        worst["u2stk"] >= 512, "see HB lines"))
 
+    # §1 P21's residual, appended 2026-12-04. `stk=` is stackwatch::worstFree():
+    # the MINIMUM over all six task slots, so a bare `stk=` says "something on
+    # this board is tight" and never says what — and every reading of every
+    # capture on file assumed "the control task", which held only while control
+    # happened to be the tightest task. `stkslot=` names the holder. Graded like
+    # the other fields: a missing field is the failure, and three lies beyond it.
+    hb_all = list(lines) + list(boot_lines or [])
+    beats = [l for l in hb_all if HB_STACK_RE.search(l)]
+    named = [l for l in beats if HB_STKSLOT_RE.search(l)]
+    if not beats:
+        checks.append(("HB names the task holding the stack floor (stkslot=)", False,
+                       "no stk= lines at all: nothing to name"))
+    else:
+        checks.append((f"every HB beat with stk= also names its holder "
+                       f"(stkslot=) [{len(named)}/{len(beats)}]",
+                       len(named) == len(beats),
+                       "stk= published without a name: the floor is a number "
+                       "with no task on it, which is how P21 got misread"))
+    names = {HB_STKSLOT_RE.search(l).group(1) for l in named}
+    vocab = firmware_stack_names()
+    if vocab is None:
+        checks.append(("stkslot= values match the firmware's published task names",
+                       False, "cannot read kNames from src/util/stackwatch.cpp: "
+                              "this grader refuses to invent a vocabulary"))
+    else:
+        odd = sorted(n for n in names if n not in vocab and n != "none")
+        checks.append((f"stkslot= values are firmware task names {sorted(vocab)} "
+                       "(or `none` before the first sample)",
+                       not odd, f"names outside the published set: {odd}"))
+        # Arithmetic coherence with the one slot HB publishes separately: if the
+        # named holder IS uart2, the minimum must equal uart2's own number, and
+        # a beat whose stk is strictly below u2stk cannot be naming uart2.
+        wrong = []
+        for l in named:
+            stkm = HB_STACK_RE.search(l)
+            slot = HB_STKSLOT_RE.search(l).group(1)
+            stk = int(stkm.group(1))
+            u2 = int(stkm.group(2)) if stkm.group(2) is not None else None
+            if u2 is None:
+                continue
+            if slot == "uart2" and stk != u2:
+                wrong.append((slot, stk, u2, "named uart2 but stk != u2stk"))
+            elif stk < u2 and slot == "uart2":
+                wrong.append((slot, stk, u2, "stk below u2stk cannot name uart2"))
+        checks.append(("stkslot= agrees with u2stk= where both apply",
+                       not wrong, f"beats that contradict themselves: {wrong[:3]}"))
+    holder = None
+    if named:
+        floor_line = min(named, key=lambda l: int(HB_STACK_RE.search(l).group(1)))
+        holder = (HB_STKSLOT_RE.search(floor_line).group(1),
+                  int(HB_STACK_RE.search(floor_line).group(1)))
+    if holder:
+        print(f"  note: the stack floor belongs to '{holder[0]}' at {holder[1]} B "
+              f"(stk= is the minimum over all six tasks, so that task is the one "
+              f"the 512 B line is really about)")
+
     # H2: the stall margin and the lost-record counters, same grading shape as
     # stk= — a missing field is itself a FAIL (the firmware must always tell),
     # then the threshold. worst= resets every beat (per-beat margin); the
@@ -2950,7 +3036,8 @@ def selftest_control_margin():
     silence). Each must redden the check named for it.
     """
     def hb(worst, lskip, sskip, cont=0, tail="stk=1408 u2stk=1536", cfggen="cfggen=4/4",
-           rail="railstate=3", fire="rfires=0 rmiss=0 rmax=0 rblind=0", pulses=4):
+           rail="railstate=3", fire="rfires=0 rmiss=0 rmax=0 rblind=0", pulses=4,
+           slot="stkslot=control"):
         return (f"HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=0 "
                 f"rec=0 vbat=12.40 stale=0 batlow=0 vote=1.320 sp=1.30 "
                 f"al=0x0000 mode=0 pulses={pulses} sol=0 ctrl=1 {tail}"
@@ -2960,14 +3047,20 @@ def selftest_control_margin():
                 + (f" {rail}" if rail else "")
                 + (f" heap=181234 heapmin=96000 heapbig=70000 expref=0"
                    if fire else "")
-                + (f" {fire}" if fire else ""))
+                + (f" {fire}" if fire else "")
+                # §1 P21: the beat ends with who holds the stk= floor. `control`
+                # beside stk=1408/u2stk=1536 is the coherent shape (stk is below
+                # u2stk, so the holder cannot be uart2).
+                + (f" {slot}" if slot else ""))
 
     def new_leg(checks):
         keep = ("worst=", "logskip=", "surfskip=", "contskip=", "cfggen=",
                 "(worst=)", "(logskip=)", "(surfskip=)", "(contskip=)",
                 "railstate=", "(railstate=)", "(rfires=)", "fire witness",
                 "judged windows", "miss counted", "recorded a peak",
-                "rblind=", "pulses= covers", "blind windows")
+                "rblind=", "pulses= covers", "blind windows",
+                "stkslot=", "the task holding the stack floor",
+                "names its holder")
         return [c for c in checks if any(s in c[0] for s in keep)]
 
     cases = [
@@ -3053,20 +3146,33 @@ def selftest_control_margin():
         ("blind windows WITHIN the pulse count: the P22 shape, and it passes",
          [hb(45, 0, 0, rail="railstate=0",
              fire="rfires=6 rmiss=0 rmax=913 rblind=3", pulses=9)], None),
+        # §1 P21's residual: stk= is the minimum over all six tasks, so a beat
+        # that publishes the number without the holder leaves the floor nameless.
+        ("the beat names no holder: stkslot= edited out of the tail",
+         [hb(45, 0, 0, slot="")], "names its holder"),
+        ("a holder outside the firmware's vocabulary: stkslot=webtask",
+         [hb(45, 0, 0, slot="stkslot=webtask")], "firmware task names"),
+        ("the named holder contradicts the numbers: uart2 named, stk below u2stk",
+         [hb(45, 0, 0, tail="stk=900 u2stk=1200", slot="stkslot=uart2")],
+         "agrees with u2stk="),
+        ("uart2 named and the numbers agree: the coherent shape, and it passes",
+         [hb(45, 0, 0, tail="stk=900 u2stk=900", slot="stkslot=uart2")], None),
     ]
     checks = []
     for name, hb_lines, want in cases:
         got = new_leg(grade_watch(list(hb_lines)))
         failed = [c[0] for c in got if not c[1]]
         if want is None:
-            # An honest capture grades fourteen checks in this leg — the four
+            # An honest capture grades seventeen checks in this leg — the four
             # thresholds, the two cfggen= pair rules, the railstate range, the
-            # fire-tail presence, the three verdict/counter coherence rules, and
-            # the three §1 P22 rows (rblind= presence, the four-counter identity,
-            # blind-vs-not-sensed coherence); the "HB reports ... (field=)"
-            # checks only appear when a field is missing.
-            checks.append((f"control margin: {name}", len(got) == 14 and not failed,
-                           f"expected the fourteen threshold checks, none failed: "
+            # fire-tail presence, the three verdict/counter coherence rules,
+            # the three §1 P22 rows (rblind= presence, the four-counter
+            # identity, blind-vs-not-sensed coherence) and the three §1 P21
+            # rows (stkslot= presence, its vocabulary join, its arithmetic
+            # coherence with u2stk=); the "HB reports ... (field=)" checks
+            # only appear when a field is missing.
+            checks.append((f"control margin: {name}", len(got) == 17 and not failed,
+                           f"expected the seventeen threshold checks, none failed: "
                            f"{len(got)} seen, {failed}"))
         else:
             checks.append((f"control margin: {name}",
@@ -4723,6 +4829,23 @@ def selftest_soak_contract():
                    bool(mfo and mho) and grp(mfo, 24) is None and mho.group(4) is None,
                    "an appended-field change that breaks the old shape is a broken "
                    "append-only rule, not an update"))
+    # §1 P21's second append (2026-12-04): `stkslot=`, after rblind=. Same
+    # pinning as every other tail: both graders must read the name off the
+    # newest shape, and neither may invent a holder for the older lines that
+    # never printed one — a soak straddling that flash sees both eras.
+    line_slot = line_fire + " stkslot=supervisor"
+    checks.append(("both copies read stkslot= off the 2026-12-04 shape",
+                   bool(soak_logger.HB_RE.match(line_slot)
+                        and soak_logger.HB_STKSLOT_RE.search(line_slot)
+                        and HB_STKSLOT_RE.search(line_slot))
+                   and soak_logger.HB_STKSLOT_RE.search(line_slot).group(1)
+                   == HB_STKSLOT_RE.search(line_slot).group(1) == "supervisor",
+                   "the floor-holder name drifted between the two graders"))
+    checks.append(("neither copy names a holder for a pre-stkslot line",
+                   soak_logger.HB_STKSLOT_RE.search(line_fire) is None
+                   and HB_STKSLOT_RE.search(line_fire) is None,
+                   "a phantom task name on a line from an image that never "
+                   "printed one"))
     # And the heap tail, same discipline: matching past `heap=` while failing to
     # CAPTURE it is the silent half of §1 P12 — the soak reports a healthy machine
     # next to a heap it never read. hw_accept grades the same tail with its own

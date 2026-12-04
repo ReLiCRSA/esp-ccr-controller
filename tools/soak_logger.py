@@ -85,7 +85,21 @@ HB_RE = re.compile(
     # pulses=; a line with railstate= but no tail is pre-re-spec firmware, and
     # the soak says how long that was true (rail_pre_fire_lines).
     r"(?:.*? rfires=(\d+) rmiss=(\d+) rmax=(\d+)(?: rblind=(\d+))?)?"
+    # ...and `stkslot=`, appended after rblind= on 2026-12-04 (docs/REVIEW.md
+    # §1 P21): WHICH task holds the `stk=` floor. `stk=` has always been
+    # stackwatch::worstFree() — the minimum over all six tasks — and every
+    # capture on file predating this field read it as "control's" because
+    # control was in fact the tightest task. Naming it is what lets a soak say
+    # "the floor belongs to supervisor, and it has been supervisor for 24 h".
+    # Optional for the same era reason as every other tail here.
+    r"(?: stkslot=(\S+))?"
 )
+# The pair `stkslot=` is folded with, read off the line rather than from HB_RE's
+# group numbering: `stk=` was never a numbered group here (a soak had no use for
+# it before §1 P21 closed), and renumbering a 24-group contract that hw_accept
+# pins against is how two graders of one wire format drift apart.
+HB_STK_RE = re.compile(r"\bstk=(\d+)\b")
+HB_STKSLOT_RE = re.compile(r"\bstkslot=(\S+)")
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
 
@@ -179,6 +193,21 @@ def apply_hb(m, stats) -> dict:
         stats["max_rmax"] = max(stats["max_rmax"], int(rmax))
         if m.group(24) is not None:
             stats["max_rblind"] = max(stats["max_rblind"], int(m.group(24)))
+    # §1 P21 (2026-12-04): WHICH task holds the `stk=` floor. `stk=` is the
+    # minimum over all six task slots, so a soak that only tracks the number
+    # cannot answer the question the number is asked for — "is CONTROL tight,
+    # or is something else". Fold the pair per task: the floor each named task
+    # was ever seen holding, and a count of the beats from an image that
+    # published the number without the name (era-aware, like every other tail
+    # here: a soak straddling that reflash must keep reading both halves).
+    stkm, slotm = HB_STK_RE.search(m.string), HB_STKSLOT_RE.search(m.string)
+    if stkm and slotm:
+        name, free = slotm.group(1), int(stkm.group(1))
+        stats["stk_slot_lines"] += 1
+        prev = stats["stk_floor_by_slot"].get(name)
+        stats["stk_floor_by_slot"][name] = free if prev is None else min(prev, free)
+    elif stkm:
+        stats["stk_pre_slot_lines"] += 1
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -328,6 +357,7 @@ def selftest() -> int:
         "rail_stuck_lines": 0,
         "rail_pre_batch_e_lines": 0, "rail_pre_fire_lines": 0,
         "max_rmiss": 0, "max_rmax": 0, "max_rblind": 0, "fire_pre_blind_lines": 0,
+        "stk_slot_lines": 0, "stk_pre_slot_lines": 0, "stk_floor_by_slot": {},
         "heap_pre_p12_lines": 0, "heap_pre_p15_lines": 0, "heap_min_free": None,
         "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
         "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
@@ -413,6 +443,51 @@ def selftest() -> int:
         if stats["fire_pre_blind_lines"] != 1:
             fails.append(f"pre-blind fire lines miscounted: "
                          f"{stats['fire_pre_blind_lines']} of 1")
+    # §1 P21 (2026-12-04): `stkslot=` — the same era discipline on the stack
+    # floor's NAME. Both halves graded: a named beat folds its floor under that
+    # task, a beat from the older image counts as pre-slot instead of naming a
+    # task the firmware never printed. Two named beats for the same task grade
+    # the MINIMUM, which is what "how tight did supervisor ever get" asks.
+    stats["hb_lines"] += 1
+    fixtures += 1
+    m = HB_RE.match(hb_fire.format(r="0", f="7", mi="2", mx="912",
+                                   blind=" rblind=0") + " stkslot=supervisor")
+    if not m:
+        fails.append("stkslot= tail did not match HB_RE")
+    else:
+        apply_hb(m, stats)
+        if stats["stk_slot_lines"] != 1:
+            fails.append(f"named beat not counted: {stats['stk_slot_lines']} of 1")
+        if stats["stk_floor_by_slot"].get("supervisor") != 1408:
+            fails.append(f"named floor folded wrong: {stats['stk_floor_by_slot']}")
+    stats["hb_lines"] += 1
+    fixtures += 1
+    m = HB_RE.match(hb_fire.format(r="0", f="7", mi="2", mx="912",
+                                   blind=" rblind=0") + " stkslot=control")
+    apply_hb(m, stats)
+    m = HB_RE.match(hb_fire.format(r="0", f="7", mi="2", mx="912",
+                                   blind=" rblind=0") + " stkslot=supervisor")
+    apply_hb(m, stats)
+    if stats["stk_floor_by_slot"].get("supervisor") != 1408:
+        fails.append(f"per-task minimum drifted: {stats['stk_floor_by_slot']}")
+    if stats["stk_floor_by_slot"].get("control") != 1408:
+        fails.append(f"tasks merged into one bucket: {stats['stk_floor_by_slot']}")
+    # the pre-slot era: the SAME line without the field parses (append-only) and
+    # counts as pre-slot, never silently naming a task. Counted as a DELTA on
+    # the counter: every earlier fixture line here carries stk= without
+    # stkslot=, so the running total is not the fixture's claim.
+    stats["hb_lines"] += 1
+    fixtures += 1
+    pre_before = stats["stk_pre_slot_lines"]
+    m = HB_RE.match(hb_fire.format(r="0", f="7", mi="2", mx="912",
+                                   blind=" rblind=0"))
+    if not m:
+        fails.append("stkslot-less beat (pre-P21-field image) did not match HB_RE")
+    else:
+        apply_hb(m, stats)
+        if stats["stk_pre_slot_lines"] != pre_before + 1:
+            fails.append(f"pre-slot beats miscounted: "
+                         f"{stats['stk_pre_slot_lines'] - pre_before} of 1")
     # the straddle: a pre-batch-E line after a rail line clears the keys
     stats["hb_lines"] += 1
     fixtures += 1
@@ -753,6 +828,15 @@ def main() -> int:
         # the same reason rmiss is: one un-witnessed drive in 24 h is a fact.
         "max_rblind": 0,
         "fire_pre_blind_lines": 0,  # fire tail there, rblind= not yet appended
+        # §1 P21 (2026-12-04): `stkslot=` — WHICH task holds the `stk=` floor.
+        # stk= is a minimum over all six tasks, so without the name a 24 h soak
+        # can say "something ran down to 1.4 KB" but not whether it is the task
+        # that holds the solenoid. `stk_floor_by_slot` keeps the lowest reading
+        # every named holder ever had; the era counter says how many beats came
+        # from an image that published the number without the name.
+        "stk_slot_lines": 0,
+        "stk_pre_slot_lines": 0,
+        "stk_floor_by_slot": {},
         # Memory (docs/REVIEW.md §1 P12). heap_floor is the board's own floor for
         # the whole boot; heap_min_free/heap_min_block are the SOAK's minima over
         # the beats it saw, and heap_min_block is the one that decides whether a

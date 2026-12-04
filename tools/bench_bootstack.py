@@ -35,6 +35,11 @@ Checks, all graded on the exit code (0 = the trace is internally honest):
      tighter — which is what P21's fix looks like). The impossible direction
      is the probe floor BELOW HB's worst-of-all: then the probe is not
      reading the task it claims, and every tag in the file is worthless.
+      The same-day append `stkslot=` names WHOSE floor each beat published:
+      a beat naming control is a reading of control's own watermark, so it
+      can never sit below the probe's control floor — equality is demanded
+      exactly where the beat says it is real. Captures predating that field
+      pass this half with a loud ungradeable-note, never a silent one.
   7  the crossing, if there is one: the first sample under
      `stackwatch::kWarnFreeBytes` (512 B) must carry a usable tag — a number
      with no name on it is not an attribution — and if the probe's floor is
@@ -72,6 +77,11 @@ BS = re.compile(r"^BOOTSTACK t=(\d+) cyc=(\d+) tag=(\S+) hwm=(\d+) heap=(\d+)(.*
 CREATOR = re.compile(r"^BOOTSTACK-creator name=(\S+) stack=(\d+) ok=(\d) heap=(\d+)")
 BS_BANNER = re.compile(r"^BOOTSTACK probe:")
 HB_STK = re.compile(r"^HB st=.*\bstk=(\d+)\b")
+# The floor-holder name, appended to HB on 2026-12-04 (docs/REVIEW.md §1 P21):
+# stk= is a minimum over six tasks, and `stkslot=` says whose number it is.
+# Optional — every capture predating that image has no name, and those replays
+# must stay gradeable.
+HB_STKSLOT = re.compile(r"^HB st=.*\bstkslot=(\S+)")
 SHOUT = re.compile(r"stack low", re.I)
 STACK_FLOOR = 512          # stackwatch::kWarnFreeBytes
 JOIN_TOL = 64              # two readers of one watermark, in bytes
@@ -86,6 +96,7 @@ class Trace:
         self.creators = []    # (name, stack, ok)
         self.banner = False
         self.hb_stk = []      # stk= from every HB beat
+        self.hb_slot = []     # stkslot= for those beats, None when unnamed
         self.rise = []        # the probe's own violation lines
         self.shouts = []
 
@@ -110,6 +121,10 @@ def parse_console(ln, tr):
     if ln.startswith("HB st="):
         if (m := HB_STK.match(ln)):
             tr.hb_stk.append(int(m.group(1)))
+            if (s := HB_STKSLOT.match(ln)):
+                tr.hb_slot.append(s.group(1))
+            else:
+                tr.hb_slot.append(None)
         return
     if SHOUT.search(ln):
         tr.shouts.append(ln)
@@ -174,14 +189,49 @@ def grade(tr):
           f"probe(control) floor {bs_floor} B below HB(worst-of-all) floor "
           f"{hb_floor} B by more than {JOIN_TOL} B — the probe is not reading "
           f"the control task, or the capture stitched two boots ({len(tr.hb_stk)} beats)")
-        if ok6 and bs_floor > hb_floor + JOIN_TOL:
-            notes6 = (f"    note: HB's stk= floor {hb_floor} B is BELOW the control "
-                      f"task's {bs_floor} B — some other task is now the tightest. "
-                      f"That is P21 closing, not regressing: control is no longer worst.")
+        # The name join, added the day HB gained `stkslot=` (§1 P21's residual).
+        # A beat that names control publishes a READING OF CONTROL'S OWN
+        # watermark, and the watermark only ever falls: no control-named beat
+        # can read below the probe's final control floor, in either direction.
+        # That pins the equality where equality is real, instead of demanding
+        # it where another task legitimately owns the minimum.
+        named = [(stk, slot) for stk, slot in zip(tr.hb_stk, tr.hb_slot)
+                 if slot not in (None, "none")]
+        if not named:
+            g("6 and the beats naming their stk= holder agree with the probe",
+              True,
+              "no named beats: a pre-stkslot capture — the era counter below "
+              "says how many beats stayed nameless")
+            notes6 += ("\n    note: no HB beat in this capture named its stk= "
+                       "holder (pre-stkslot image): the floor's OWNER is "
+                       "ungradeable here, only its depth")
+        else:
+            phantom = [(stk, slot) for stk, slot in named
+                       if slot == "control" and stk < bs_floor - JOIN_TOL]
+            g("6 and the beats naming their stk= holder agree with the probe",
+              not phantom,
+              f"control-named beats read BELOW the control floor: {phantom[:3]} "
+              f"(the watermark only falls — a reading of control under its own "
+              f"final floor is the probe or the beat lying)")
+            holder = next((slot for stk, slot in zip(tr.hb_stk, tr.hb_slot)
+                           if stk == hb_floor), None)
+            if ok6 and bs_floor > hb_floor + JOIN_TOL:
+                notes6 = (f"    note: HB's stk= floor {hb_floor} B"
+                          + (f" (stkslot={holder})" if holder else "")
+                          + f" is BELOW the control task's {bs_floor} B — some "
+                          f"other task is now the tightest. That is P21 closing, "
+                          f"not regressing: control is no longer worst.")
+        nameless = sum(1 for s in tr.hb_slot if s is None)
+        if named and nameless:
+            notes6 += (f"\n    note: {nameless} of {len(tr.hb_slot)} beats carried "
+                       f"no stkslot= (straddled reflash): ungradeable beats are "
+                       f"never silently read as agreeable")
     else:
         g("6 the probe's control floor is consistent with HB's worst-of-all stk=",
           False,
           "one of the two readers produced nothing: the join cannot be graded")
+        g("6 and the beats naming their stk= holder agree with the probe",
+          False, "no HB beats to name")
 
     # The answer of the leg, printed as a graded line so an unattributed floor
     # cannot pass as an attributed one.
@@ -289,7 +339,9 @@ def _fixture():
 
 def _fixture_6144():
     """The 2026-12-04 stack-fix shape: control floors at 2440 B, HB's
-    worst-of-all `stk=` at 2164 B because another task is now tightest."""
+    worst-of-all `stk=` at 2164 B because another task is now tightest. The
+    later beats carry `stkslot=` — the name HB gained the same day — naming
+    supervisor as the floor's owner."""
     return [
         "BOOTSTACK probe: control-task stack attribution "
         "(-DBOOTSTACK; not a dive image).",
@@ -300,7 +352,7 @@ def _fixture_6144():
         "HB st=0 c0=1558 c1=1561 c2=1558 fresh=111 vote=0.209 al=0x0000 pulses=0 "
         "stk=2628 u2stk=4380 worst=6 cfggen=1/1 railstate=0 rfires=0 rmiss=0 rmax=0 rblind=0",
         "HB st=0 c0=1558 c1=1561 c2=1558 fresh=111 vote=0.209 al=0x0000 pulses=0 "
-        "stk=2164 u2stk=4136 worst=6 cfggen=1/1 railstate=0 rfires=0 rmiss=0 rmax=0 rblind=0",
+        "stk=2164 u2stk=4136 worst=6 cfggen=1/1 railstate=0 rfires=0 rmiss=0 rmax=0 rblind=0 stkslot=supervisor",
     ]
 
 
@@ -385,6 +437,34 @@ def selftest():
                           "HB's worst-of-all stk="]
            and any("tightest" in l for l in table2),
            str([n for n, ok, _ in checks if not ok]))
+    expect("...and the note names the holder HB published, not just the depth",
+           any("stkslot=supervisor" in l for l in table2), str(table2))
+
+    # The name join, graded on its impossible case: a beat that NAMES control
+    # publishes a reading of control's own watermark, and the watermark only
+    # ever falls — a control-named 2164 B beside a 2440 B probe floor is one
+    # reader lying about which task it watched. Equality is required exactly
+    # where the beat says equality is real.
+    bad = [l.replace("stkslot=supervisor", "stkslot=control")
+           for l in _fixture_6144()]
+    checks, _ = grade(_trace(bad))
+    expect("a control-named beat reading below the control floor reddens the name join",
+           not _names(checks)["6 and the beats naming their stk= holder agree "
+                              "with the probe"])
+
+    # Era discipline on the name: a capture with NO names (every file predating
+    # the field) passes the name join with a loud note, and a straddled capture
+    # counts its nameless beats instead of reading them as agreeable.
+    checks, table3 = grade(_trace(_fixture()))
+    expect("a pre-stkslot capture passes the name join but says it is ungradeable",
+           _names(checks)["6 and the beats naming their stk= holder agree "
+                          "with the probe"]
+           and any("pre-stkslot" in l for l in table3), str(table3))
+    # _fixture_6144 already straddles: its first beat predates the field, its
+    # second names supervisor — the exact mid-soak reflash shape.
+    checks, table4 = grade(_trace(_fixture_6144()))
+    expect("a straddled capture counts its nameless beats out loud",
+           any("no stkslot=" in l for l in table4), str(table4))
 
     lines = [l.replace("tag=aircal:sample+flash", "tag=unknown")
              .replace("tag=predive:record+console", "tag=unknown") for l in _fixture()]

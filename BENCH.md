@@ -3322,11 +3322,51 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       into a phantom silent boot on one side and an invented watermark RISE on
       the other; strip-then-dedupe, with a fixture that replays the tool's own
       double-written log (`selftest` now 15 fixtures, 15 mutations in the log).
-      Still owed on P21: a `stkslot=`-style append so the floor has a name on
+      Still owed on P21 at that point: a `stkslot=`-style append so the floor
+      has a name on
       the beat, and the deepest callee inside the three tagged branches.
       The same leg set the control-cycle record to **751 ms** (`worst=`) with
       `rblind=0` still holding — `hw_accept.MEASURED_WORST_RECORD_MS`
       re-anchored 505 → 751 from this capture (§1 P22).
+
+- [x] **§1 P21's last measurement residual, closed the same evening: the beat
+      now names WHOSE floor `stk=` is.** The owner approved a `stkslot=` HB
+      append (after `rblind=`, append-only rule respected — pinned by
+      `test_heapwatch`'s order assertion and by its format/argument counter,
+      which gained a comment-and-literal blanking pass so prose inside the
+      call cannot be miscounted as arguments). The value comes from
+      `stackwatch::name()` (the one slot vocabulary), prints `none` before
+      the first sample, and `test_stackwatch` reddens the field's absence,
+      a foreign vocabulary, and a missing `none`-case. Metal, probe image,
+      the same command shape: `logs/bootstack_cmds4_20261204_stkslot.log` —
+      **the floor belongs to `hud` at 2084 B** (early beats name `supervisor`
+      at 2628 B; no beat names `control` after the fix, exactly the shape the
+      join note predicts), control's own probe floor 2440 B, 12 checks 0
+      failures with the new name-join row graded live. Shipping image
+      re-flashed and re-run (`logs/airpoint_predive_20261204_stkslot.log`):
+      **48 of 48 HB beats carry `stkslot=`** (46 `hud`, 2 `supervisor`),
+      tightest-task floor 1956 B, 0 shouts; the pre-dive leg still FAILs on
+      the same known unrelated halves (step-2 rail-rating refusal, `worst=`
+      507 ms > 300 ms pulse). Grader-side: `hw_accept` grades field presence
+      per beat, joins the names against `kNames` READ OUT OF
+      `src/util/stackwatch.cpp` at import (refuses to invent a vocabulary),
+      and grades arithmetic coherence with `u2stk=` (a beat naming uart2
+      must have `stk == u2stk`); `soak_logger` folds a per-task floor
+      (`stk_floor_by_slot`) plus a pre-field era counter; `bench_bootstack`
+      demands equality exactly where a beat claims it (a control-named beat
+      reading below the probe's control floor is impossible and reddens) and
+      passes pre-field captures with a loud ungradeable-note. The two graders'
+      HB_RE copies are pinned against the new shape and against the old one,
+      era-aware, by `hw_accept --selftest`. Witnesses: host gate **1064 /
+      1064**; `bench_bootstack --selftest` 21 fixtures exit 0 and its four
+      replays stay green; `soak_logger --selftest` 30 fixtures; `hw_accept`
+      and `bench_airpoint_predive --selftest` exit 0; battery **21 mutations
+      0 problems** (`logs/p21_stkslot_mutation_20261204.log`) — the five new
+      rows each reddened when weakened, restores byte-identical; the two new
+      FIRMWARE tests probed at the source too: `stkslot=` deleted from the
+      beat format → 3 tests red, argument dropped beside a kept field → 2
+      red, restore `sha256` byte-identical (`6456512…3871ea95`), re-green.
+      Still owed on P21: the deepest callee inside the three tagged branches.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

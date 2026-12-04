@@ -587,6 +587,15 @@ static void hudTask(void*) {
             // host and invisible on the bench until it rebooted the controller.
             // Free bytes left in the tightest task is now a number we watch.
             //
+            // What `stk=` IS, stated where the bench will read it (§1 P21,
+            // 2026-12-04): stackwatch::worstFree() — the MINIMUM over all six
+            // task slots — not the control task's number. It read as control's
+            // for every capture on file because control was the tightest task;
+            // after the P21 stack raise (6144 B) the floor moved to another
+            // task, and a reader that assumed "control" would grade the wrong
+            // question. `stkslot=`, appended at the end of the beat from the
+            // same day, names whose number it is.
+            //
             // The H2 fields follow the same precedent, appended:
             //   worst=    worst ControlTask cycle since the last beat, ms. The
             //             supervisor reboots at 1500 ms of silence; this is the
@@ -701,7 +710,7 @@ static void hudTask(void*) {
                           " cfggen=%u/%u"
                           " railstate=%d"
                           " heap=%lu heapmin=%lu heapbig=%lu expref=%lu expab=%lu"
-                          " rfires=%u rmiss=%u rmax=%u rblind=%u\n",
+                          " rfires=%u rmiss=%u rmax=%u rblind=%u stkslot=%s\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -728,7 +737,16 @@ static void hudTask(void*) {
                           (unsigned long)mem.largestBlock, (unsigned long)mem.exportRefusals,
                           (unsigned long)mem.exportAborts,
                           (unsigned)g_rail.fires(), (unsigned)g_rail.fireMisses(),
-                          (unsigned)g_rail.lastFireMaxMv(), (unsigned)g_rail.blind());
+                          (unsigned)g_rail.lastFireMaxMv(), (unsigned)g_rail.blind(),
+                          // §1 P21's residual: stk= is the MINIMUM over all six
+                          // task slots, so the number alone does not say which
+                          // task is tight. Until 2026-12-04 control always was,
+                          // which let a bare `stk=` read as "control's floor";
+                          // with control at 6144 B it is not. Appended last, per
+                          // the HB rule. "none" while nothing has sampled yet
+                          // (worstOf leaves the index at 0 with a 0 reading —
+                          // printing "sensor" there would be a lie).
+                          (stackFree ? stackwatch::name(stackSlot) : "none"));
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {

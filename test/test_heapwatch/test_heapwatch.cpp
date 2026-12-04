@@ -381,7 +381,8 @@ void test_the_console_beat_appends_the_heap_fields() {
     TEST_ASSERT_TRUE(rail != std::string::npos);
     const std::string tail = main.substr(rail, 400);
     for (const char* f : {"heap=%lu", "heapmin=%lu", "heapbig=%lu", "expref=%lu",
-                          "expab=%lu", "rfires=%u rmiss=%u rmax=%u rblind=%u"})
+                          "expab=%lu", "rfires=%u rmiss=%u rmax=%u rblind=%u",
+                          "stkslot=%s"})
         TEST_ASSERT_MESSAGE(tail.find(f) != std::string::npos,
                             (std::string("HB no longer carries ") + f +
                              ": the trace a soak reads is gone").c_str());
@@ -395,6 +396,10 @@ void test_the_console_beat_appends_the_heap_fields() {
     // the existing triple — a soak straddling this flash reads both eras, and the
     // old three-counter order is what every pre-P22 line still holds.
     TEST_ASSERT_TRUE(tail.find("rfires=%u rmiss=%u rmax=%u") < tail.find("rblind=%u"));
+    // 2026-12-04 (§1 P21 residual): stkslot= is appended after rblind=, same
+    // rule again — a soak that straddles THIS flash must keep parsing the old
+    // lines, so nothing already published may shift by one position.
+    TEST_ASSERT_TRUE(tail.find("rblind=%u") < tail.find("stkslot=%s"));
     // The beat must take a sample, and the device read must be the block a
     // big malloc would have come from — MALLOC_CAP_DEFAULT is what std::malloc
     // uses, which is what §1 P13's legs measured against the export block.
@@ -413,6 +418,9 @@ void test_the_console_beat_appends_the_heap_fields() {
 // (§1 P22, 2026-12-04) prints garbage or the wrong counter, on the target only,
 // where no host test is running. The compiler will not catch it here —
 // Serial.printf is not printf()-attributed — so the count is graded in source.
+// (Defined below this test: the scanner that makes the count honest.)
+static std::string blankCommentsAndLiterals(const std::string& s);
+
 void test_the_beat_prints_as_many_fields_as_it_passes_arguments() {
     const std::string main = readFile("src/main.cpp");
     const size_t at = main.find("Serial.printf(\"HB st=");
@@ -454,17 +462,24 @@ void test_the_beat_prints_as_many_fields_as_it_passes_arguments() {
     // argument list — `numfmt::fixed(vb, sizeof vb, g_battery.volts(), 2)`,
     // `static_cast<int>(...)` — carry their own commas, so the walk tracks paren
     // depth and only counts commas at depth zero.
-    const size_t open = main.find('(', at);
+    //
+    // And the walk runs on a copy with COMMENTS AND STRING LITERALS blanked:
+    // the beat's argument list now carries prose explaining the appended
+    // fields, and a comma in a sentence inside the call would otherwise be
+    // counted as an argument — exactly the kind of accident that would make
+    // this test report a mismatch that does not exist, or miss one that does.
+    const std::string clean = blankCommentsAndLiterals(main);
+    const size_t open = clean.find('(', at);
     size_t depth = 0, argsEnd = std::string::npos;
-    for (size_t i = open; i < main.size(); ++i) {
-        if (main[i] == '(') ++depth;
-        else if (main[i] == ')') {
+    for (size_t i = open; i < clean.size(); ++i) {
+        if (clean[i] == '(') ++depth;
+        else if (clean[i] == ')') {
             --depth;
             if (depth == 0) { argsEnd = i; break; }
         }
     }
     TEST_ASSERT_TRUE(argsEnd != std::string::npos);
-    const std::string arglist = main.substr(open + 1, argsEnd - open - 1);
+    const std::string arglist = clean.substr(open + 1, argsEnd - open - 1);
     int commas = 0;
     depth = 0;
     for (char c : arglist) {
@@ -476,6 +491,40 @@ void test_the_beat_prints_as_many_fields_as_it_passes_arguments() {
                               "HB's format fields and its argument list no longer match: "
                               "a varargs printf prints the wrong number in silence, and "
                               "the bench reads it as a real measurement");
+}
+
+// Blank (same length, content replaced by spaces) C/C++ comments and the inside
+// of string/char literals, so a source scanner can count syntactic things
+// without reading prose. Same length keeps every offset in the caller valid.
+static std::string blankCommentsAndLiterals(const std::string& s) {
+    std::string out = s;
+    enum { CODE, LINE_COMMENT, BLOCK_COMMENT, STRING, CHARLIT } state = CODE;
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        const char n = (i + 1 < out.size()) ? out[i + 1] : '\0';
+        switch (state) {
+            case CODE:
+                if (c == '/' && n == '/') { state = LINE_COMMENT; }
+                else if (c == '/' && n == '*') { state = BLOCK_COMMENT; }
+                else if (c == '"') { state = STRING; }
+                else if (c == '\'') { state = CHARLIT; }
+                break;
+            case LINE_COMMENT:
+                if (c == '\n') state = CODE; else out[i] = ' ';
+                break;
+            case BLOCK_COMMENT:
+                if (c == '*' && n == '/') { out[i] = ' '; out[++i] = ' '; state = CODE; }
+                else if (c != '\n') out[i] = ' ';
+                break;
+            case STRING:
+            case CHARLIT:
+                if (c == '\\') { out[i] = ' '; if (i + 1 < out.size()) { out[++i] = ' '; } }
+                else if (c == (state == STRING ? '"' : '\'')) state = CODE;
+                else if (c != '\n') out[i] = ' ';
+                break;
+        }
+    }
+    return out;
 }
 
 // The web layer must not grow its own minimum again. It had one, exported a

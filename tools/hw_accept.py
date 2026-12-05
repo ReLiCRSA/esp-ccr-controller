@@ -290,8 +290,17 @@ PROTOCOL_CHECKS = [
     # protocol (and as an unsolicited E, row — graded after
     # the matrix, see the stream checks in main()).
     ("CAL AIR", r"^OK CAL AIR$", "accepted at the surface (the reply is only ever a receipt)", "dwell:1.5"),
-    ("GET CALAIR", r"^CALAIR,3,\d+,0,0,0,0,0,[1-9]\d*$",
-     "warm-up refusal is on the protocol with the seconds left, not only on the console"),
+    # Two-sided, and the side is decided by the board's own sentence, not by luck.
+    # This row used to demand `CALAIR,3,…` (the warm-up refusal) alone, which was safe
+    # while PREDIVE_WARMUP_MS was 120 s and became a coin toss when the owner cut the
+    # budget to 30 s on 2026-12-03: the run reaches this row 35-40 s after the cold
+    # boot, when the gate has already opened. A row that cannot be answered is what
+    # stalled the 2026-12-04 run for 40 minutes. Both shapes here are exact — this is
+    # not "accept anything" — and grade_warmup_side joins the chosen shape to the
+    # console's own sentence and grades the verdict row that must follow.
+    ("GET CALAIR", r"^(CALAIR,3,\d+,0,0,0,0,0,[1-9]\d*|CALAIR,1,\d+,\d+,0,0,0,0,0)$",
+     "either the warm-up refusal with the seconds left, or sampling started because "
+     "the gate had opened — which one is true is decided from the console"),
     (f"TIME SET {_NOW_EPOCH}", r"^OK TIME", "wall clock accepted from the bench"),
     ("TIME SET 7", r"^ERR epoch out of range", "implausible epoch refused, clock unchanged"),
     ("GET TIME", r"^TIME,\d{10},1,", "clock set since this boot, read back"),
@@ -438,6 +447,16 @@ HB_WORST_CYCLE_MS = 800
 # §1 P22 metered 445-662 ms and this run metered 751 ms with `rblind=0` still
 # holding. The record climbing is the finding; the number follows it.
 MEASURED_WORST_RECORD_MS = 751
+
+# The ceiling on ONE matrix row's reply window, 2026-12-04. Not a measured number:
+# a judgement, stated so it can be argued with. A single-line answer arrives in
+# milliseconds and a multi-line `family:` answer drains in well under a second on
+# this bench; the window exists to cover a slow control task, not to be patient
+# forever. It replaced `time.monotonic() + 3000.0`, which was not a timeout at all:
+# the handset link volunteers telemetry twice a second, so the "link went quiet"
+# exit never fires and one unanswerable row cost 40+ minutes of a run that then
+# produced no report at all (see run_protocol).
+ROW_WAIT_S = 8.0
 
 # Batch D: the applied-rules generation pair, appended after contskip= (again
 # append-only). `<published>/<chain>` is how many control-configuration
@@ -2508,6 +2527,39 @@ def selftest_matrix_window():
                    ok2 and seen2[-1] == next_answer and seen1 + seen2 == flood,
                    f"second window saw {len(seen2)} lines, last "
                    f"{seen2[-1:] }: nothing may be lost or doubled"))
+
+    # 8. The OTHER livelock, and the one that cost this bench a run on 2026-12-04.
+    #    Case 7 bounded a drain that started after a MATCH. This is the scan BEFORE a
+    #    match: a row whose answer never arrives, on a link that never goes quiet.
+    #    `read()`'s only exits there are "the link went quiet for a tick" (never
+    #    happens over the bridge) and the deadline — which the call site passed as
+    #    `time.monotonic() + 3000.0`. So `GET CALAIR` asking for a warm-up refusal the
+    #    board could no longer produce consumed 40+ minutes, the matrix never finished,
+    #    and no phase log or report was ever written.
+    flood2 = [bench_t] * 4000
+    win2 = ReplyWindow(src(flood2))
+    # Capped, so a mutated ROW_WAIT_S cannot make the suite itself hang; the
+    # constant's own size is graded by the third check below.
+    ok3, seen3 = win2.read(re.compile(r"^CALAIR,3,"), None, lambda l: None,
+                           time.monotonic() + min(ROW_WAIT_S, 5.0))
+    checks.append(("an unanswerable row on a live link reports NO MATCH instead of spinning",
+                   ok3 is False, f"read() returned {ok3} on a stream that never answers"))
+    checks.append(("and it keeps every line it scanned as evidence",
+                   len(seen3) == len(flood2),
+                   f"{len(seen3)} of {len(flood2)} lines kept"))
+    checks.append(("the reply window is a named, bounded wait, not an eon",
+                   0 < ROW_WAIT_S <= 30.0,
+                   f"ROW_WAIT_S={ROW_WAIT_S}: >30 s hides a stuck bench behind a wait; "
+                   "0 or less means no window at all"))
+    # Targeted at the function that had the bug, not at the whole file: this file's
+    # own comments quote the old `+ 3000.0` text, and a text scan over the module
+    # would read those as call sites (it did, once).
+    body = inspect.getsource(run_protocol)
+    checks.append(("and run_protocol actually uses that bound (the eon deadline is gone)",
+                   re.search(r"monotonic\(\)\s*\+\s*\d{2,}(?:\.\d+)?\)", body) is None
+                   and "time.monotonic() + ROW_WAIT_S" in body,
+                   "a call site inside run_protocol still passes its own huge deadline: "
+                   "the bound exists only if the row waits by it"))
     return checks
 
 
@@ -2594,24 +2646,31 @@ def selftest():
     return checks
 
 
-def grade_stream(stream):
+def grade_stream(stream, console_lines=()):
     """The facts the controller volunteers, graded over everything it sent.
 
     A command's reply only ever speaks for the command. The air calibration's
     verdict is a fact about the machine, so it has to arrive UNPROMPTED, as an
     `E,<t>,7,<code>` row: that is what a handset with no query in flight sees, and
-    it is the half of the story the `OK CAL AIR` receipt cannot tell."""
+    it is the half of the story the `OK CAL AIR` receipt cannot tell.
+
+    `console_lines` is the console text of the same run: it is what says whether a
+    streamed CALAIR_OK was earned by a sampling run or invented next to a refusal."""
     checks = []
-    ev = next((l for l in stream if re.match(r"^E,\d+,7,3$", l)), None)
-    checks.append(("the warm-up refusal was streamed unprompted as E,<t>,7,3",
-                   ev is not None,
-                   "no `E,*,7,3` row in the stream: the verdict stayed on the console"
-                   if ev is None else ev))
-    # And nothing claimed a calibration happened: id 7 with value 2 (CALAIR_OK)
-    # would be a lie on a board whose cells were refused for warm-up.
+    # The warm-up half used to be graded here unconditionally (`E,<t>,7,3` required,
+    # `E,<t>,7,2` forbidden). Both assume the matrix's `CAL AIR` landed INSIDE the
+    # warm-up gate, which is no longer true since the 30 s budget (2026-12-03); on a
+    # post-gate boot the second check called a legitimate CALAIR_OK a lie. The pair
+    # moved to grade_warmup_side, which first asks the board which side this boot could
+    # show and then grades that side strictly.
+    # And nothing claimed a calibration happened without one: id 7 with value 2
+    # (CALAIR_OK) would be a lie on a board whose cells were refused for warm-up.
     lie = next((l for l in stream if re.match(r"^E,\d+,7,2$", l)), None)
-    checks.append(("no CALAIR_OK row for a calibration that was refused",
-                   lie is None, lie or ""))
+    checks.append(("no CALAIR_OK row while the air calibration was still being refused",
+                   lie is None or any(WARMUP_SAMPLING_SENTENCE in c for c in console_lines),
+                   (lie or "") + ("" if not lie else
+                                  " — a CALAIR_OK arrived although the console never "
+                                  "showed the sampling run that would earn it")))
 
     # The clamp verdict (id 19). The matrix inverts the GF pair at the surface
     # and restores it, so the honest board streams EXACTLY one `E,<t>,19,32`:
@@ -2649,6 +2708,89 @@ def grade_stream(stream):
                    f"confirms: want none, or one `E,*,8,4`; a DONE/RUNNING row "
                    f"is a verdict for a run that never happened"))
     return checks
+
+
+# The console's own two sentences about how the air calibration started. They are the
+# arbiter for which side of the warm-up gate a run actually crossed, so they are copied
+# out of the firmware's printf rather than paraphrased: if the firmware's wording moves,
+# the join stops matching and says so, instead of quietly grading the wrong side.
+WARMUP_REFUSED_SENTENCE = "cal air: REFUSED - cells still warming up"
+WARMUP_SAMPLING_SENTENCE = "cal air: sampling"
+
+
+def grade_warmup_side(console_lines, pairs, stream):
+    """The air calibration's warm-up half, graded against the side THIS boot could show.
+
+    Written on 2026-12-04 after the acceptance run hung 40 minutes on a row that could
+    not be answered. The matrix asks `CAL AIR` and then demanded the warm-up refusal
+    (`CALAIR,3,…` plus an unprompted `E,<t>,7,3`). That was safe while `PREDIVE_WARMUP_MS`
+    was 120 s; the owner cut it to 30 s on 2026-12-03, and an acceptance run reaches that
+    row 35-40 s after its own cold boot — so on today's bench the refusal is normally
+    unreachable when the row runs, and demanding it either stalls the run or fails a
+    healthy board.
+
+    So the board's own console sentence chooses the side, and EACH side is graded
+    strictly: the refusal side needs the wire's code 3 with non-zero seconds left and
+    its `E,<t>,7,3` row and no CALAIR_OK; the sampling side needs the wire's code 1 and
+    the `E,<t>,7,2` verdict that run earned. If neither sentence is on the console, the
+    calibration produced no act the bench can see and the whole half fails. The one
+    thing this cannot do is witness the refusal side on a post-gate boot: that comes
+    back as an explicit SKIP, not a pass — the refusal side is owed by a leg that asks
+    inside the gate (see the --cal-air phase and BENCH.md).
+    """
+    refused = any(WARMUP_REFUSED_SENTENCE in l for l in console_lines)
+    sampled = any(WARMUP_SAMPLING_SENTENCE in l for l in console_lines)
+
+    # The reply to the matrix's OWN `CAL AIR` followed by `GET CALAIR` — found by
+    # pairing, not by scanning the stream, because the stream carries the same code
+    # from other asks and from the boot-state row earlier in the matrix.
+    reply = None
+    for i, (cmd, _lines) in enumerate(pairs):
+        if cmd == "CAL AIR":
+            for cmd2, lines2 in pairs[i + 1:i + 4]:
+                if cmd2 == "GET CALAIR":
+                    reply = next((l for l in lines2 if l.startswith("CALAIR,")), None)
+                    break
+            break
+
+    ev3 = next((l for l in stream if re.match(r"^E,\d+,7,3$", l)), None)
+    ev2 = next((l for l in stream if re.match(r"^E,\d+,7,2$", l)), None)
+    out = []
+    if refused and not sampled:
+        fields = reply.split(",") if reply else []
+        out.append(("check",
+                    "the warm-up refusal is on the protocol: CALAIR,3 with seconds left",
+                    len(fields) == 9 and fields[1] == "3" and int(fields[8]) > 0,
+                    f"`GET CALAIR` answered {reply!r}; the console says the cells were "
+                    f"refused, so the wire has to say it too, with the wait named"))
+        out.append(("check", "the warm-up refusal was streamed unprompted as E,<t>,7,3",
+                    ev3 is not None,
+                    ev3 or "no `E,*,7,3` row: the verdict stayed on the console"))
+        out.append(("check", "no CALAIR_OK row for a calibration that was refused",
+                    ev2 is None, ev2 or ""))
+    elif sampled and not refused:
+        fields = reply.split(",") if reply else []
+        out.append(("check",
+                    "the gate had opened: CAL AIR started sampling, and the protocol says so",
+                    len(fields) == 9 and fields[1] == "1",
+                    f"`GET CALAIR` answered {reply!r}; the console shows a sampling run, "
+                    f"so the wire has to be mid-window, not reporting the old state"))
+        out.append(("check", "that sampling run ended with a streamed verdict (E,<t>,7,2)",
+                    ev2 is not None,
+                    ev2 or "the console shows sampling started and no verdict row arrived"))
+        out.append(("skip",
+                    "NOT WITNESSED this run: the warm-up refusal side (CALAIR,3 + E,<t>,7,3)",
+                    True,
+                    "the gate opens at boot + PREDIVE_WARMUP_MS and this run reached "
+                    "`CAL AIR` after it, so a refusal was unreachable; the refusal half "
+                    "is owed by a leg that asks inside the gate"))
+    else:
+        out.append(("check", "the air calibration's start is visible on the console",
+                    False,
+                    f"the console shows neither {WARMUP_REFUSED_SENTENCE!r} nor "
+                    f"{WARMUP_SAMPLING_SENTENCE!r}: the matrix's `CAL AIR` produced no "
+                    f"act this bench can see, so neither side of the gate can be graded"))
+    return out
 
 
 # ApplyClamp's bits, in one place: the grader and its lying captures both
@@ -2707,6 +2849,75 @@ def selftest_stream():
     res = grade_stream(["E,12,7,3", "E,31,19,32", "E,40,8,4", "E,52,8,4"])
     out.append(("two CAL O2 verdict rows for one arm are refused",
                 any(not ok for _, ok, _ in res), ""))
+
+    # --- grade_warmup_side (2026-12-04): the console chooses which side of the warm-up
+    # gate this boot crossed, and each side is then graded strictly. Both sides, plus
+    # the lies: a wire that reports the OTHER side, a verdict row that never arrives, a
+    # refusal that also claims to have sampled, and a run where the calibration is
+    # invisible. The SKIP is graded too: it must exist on a post-gate run (an
+    # unreachable half has to be named) and must NOT exist on an in-gate run (where the
+    # refusal half is reachable and so is not excusable).
+    console_open = ["control: SP=0.40 warmup=30s",
+                    WARMUP_SAMPLING_SENTENCE + " (1 Hz x 12, trend-band-limited)"]
+    console_shut = [WARMUP_REFUSED_SENTENCE + " (24 s left)"]
+    pairs_open = [("CAL AIR", ["OK CAL AIR"]),
+                  ("GET CALAIR", ["CALAIR,1,0,4,0,0,0,0,0"])]
+    pairs_shut = [("CAL AIR", ["OK CAL AIR"]),
+                  ("GET CALAIR", ["CALAIR,3,9,0,0,0,0,0,24"])]
+
+    def _bad(res):
+        return [d for k, n, ok, d in res if k != "skip" and not ok]
+
+    res = grade_warmup_side(console_open, pairs_open, ["E,44,7,2"])
+    out.append(("a post-gate boot grades the sampling side and NAMES the refusal half as "
+                "not witnessed",
+                not _bad(res) and sum(1 for k, *_ in res if k == "skip") == 1, _bad(res)))
+    res = grade_warmup_side(console_shut, pairs_shut, ["E,12,7,3"])
+    out.append(("an in-gate boot grades the refusal half strictly and skips nothing",
+                not _bad(res) and not any(k == "skip" for k, *_ in res), _bad(res)))
+    res = grade_warmup_side(console_open,
+                            [("CAL AIR", ["OK CAL AIR"]),
+                             ("GET CALAIR", ["CALAIR,2,44,12,98,1590,1577,1506,0"])]
+                            + [("x", [])], ["E,44,7,2"])
+    out.append(("a post-gate boot whose wire answers the OLD state (code 2 beside a "
+                "sampling console) is refused", any(not ok for k, n, ok, d in res), ""))
+    res = grade_warmup_side(console_open, pairs_open, ["T,0.2,0.22,0.22,0.22,0.22,0.4,STANDBY,FLAGS0x00,3.6"])
+    out.append(("sampling that never streamed its verdict is refused",
+                any(not ok for k, n, ok, d in res), ""))
+    res = grade_warmup_side(console_shut, pairs_shut, ["T,0.2,0.22,0.22,0.22,0.22,0.4,STANDBY,FLAGS0x00,3.6"])
+    out.append(("a refusal that stayed on the console (no E,<t>,7,3) is refused",
+                any(not ok for k, n, ok, d in res), ""))
+    res = grade_warmup_side(console_shut, pairs_shut, ["E,12,7,3", "E,14,7,2"])
+    out.append(("a CALAIR_OK streamed beside a refusal is refused",
+                any(not ok for k, n, ok, d in res), ""))
+    res = grade_warmup_side(["control: SP=0.40 warmup=30s", "HB st=0"], pairs_open, ["E,44,7,2"])
+    out.append(("a `CAL AIR` the console never speaks about fails the whole half instead "
+                "of picking a side", sum(1 for k, n, ok, d in res if not ok) >= 1
+                and not any(k == "skip" for k, *_ in res), ""))
+
+    # The console watch's half of the same rule (grade_watch): exactly ONE of the two
+    # sentences. Graded here because the old version hard-required the REFUSED line and
+    # became a false failure on every post-gate boot once the warm-up budget dropped to
+    # 30 s — a check that fails healthy hardware is as bad as one that passes faults.
+    def _watch_warm(lines):
+        return [(n, ok) for n, ok, _ in grade_watch(lines)
+                if n.startswith("the console names how the air calibration started")
+                or n.startswith("and the console did not claim both")]
+
+    w_open = [WARMUP_SAMPLING_SENTENCE + " (1 Hz x 12, trend-band-limited)"]
+    w_shut = [WARMUP_REFUSED_SENTENCE + " (24 s left)"]
+    resw = _watch_warm(w_open)
+    out.append(("watch: a sampling-only console passes the exactly-one rule",
+                len(resw) == 2 and all(ok for _, ok in resw), resw))
+    resw = _watch_warm(w_shut)
+    out.append(("watch: a refused-only console passes it too (that was the false-failure bug)",
+                len(resw) == 2 and all(ok for _, ok in resw), resw))
+    resw = _watch_warm(w_open + w_shut)
+    out.append(("watch: both sentences at once is refused",
+                any(not ok for _, ok in resw), resw))
+    resw = _watch_warm(["HB st=0 stk=1956"])
+    out.append(("watch: neither sentence is refused",
+                any(not ok for _, ok in resw), resw))
     return out
 
 
@@ -2761,20 +2972,25 @@ def grade_watch(lines, boot_lines=None, cal_lines=None):
     checks.append(("DIVE END brought the radio back", ups >= downs and ups >= 1,
                    f"{downs} down / {ups} up; {window} — a surface with no AP is "
                    f"a fault the handset reply cannot show"))
-    # The matrix asked for a CAL AIR inside the warm-up gate, so the console must
-    # have said REFUSED. Two records of one event, and they have to agree: the
-    # protocol answered CALAIR,3 (handset side) and this is the machine's own
-    # console. A console that says "sampling" while the protocol says "refused" is
-    # the drift this whole change exists to kill.
+    # The console's half of the air calibration's start. It used to read "the matrix
+    # asked inside the warm-up gate, so the console must say REFUSED" — true while
+    # PREDIVE_WARMUP_MS was 120 s, false by construction since the 30 s cut of
+    # 2026-12-03 (the run reaches that row 35-40 s after its own cold boot), which made
+    # it a false failure on a healthy board. What is actually load-bearing is the
+    # AGREEMENT: exactly one of the two sentences appears, and it is the side the wire
+    # reported — that join is graded by grade_warmup_side, which also says out loud when
+    # a side was unreachable this run.
     window = cal_lines if cal_lines is not None else lines
     refused = next((l for l in window if l.startswith("cal air: REFUSED")), None)
-    checks.append(("the console refused the warm-up calibration too",
-                   refused is not None,
-                   refused or "no 'cal air: REFUSED' line — the protocol's refusal has "
-                              "no counterpart in the machine's own output"))
     started = next((l for l in window if l.startswith("cal air: sampling")), None)
-    checks.append(("a refused calibration did not also start sampling",
-                   started is None, started or ""))
+    checks.append(("the console names how the air calibration started — refused, or sampling",
+                   (refused is None) != (started is None),
+                   f"console showed refused={refused!r} and sampling={started!r}: exactly "
+                   "one must appear, or the matrix's `CAL AIR` did nothing visible"))
+    checks.append(("and the console did not claim both — refused AND sampling is the drift "
+                   "this change exists to kill",
+                   not (refused and started),
+                   f"{refused!r} alongside {started!r}"))
 
     for marker, meaning in (("softAP failed", "AP would not come up"),
                             ("captive DNS failed to bind", "captive portal dead")):
@@ -5108,6 +5324,7 @@ def run_protocol(port, baud, log, settle=1.5, stream=None, pairs=None):
                 log.append(f"[{time.time() - t0:7.2f}s] >> {cmd.strip()}")
                 ser.write((cmd.strip() + "\r\n").encode())
                 ser.flush()
+                waited = 0.0
                 if burst:
                     payload = (cmd.strip() + "\r\n").encode()
                     ok = _await_burst(ser, pat, seen, log,
@@ -5115,18 +5332,37 @@ def run_protocol(port, baud, log, settle=1.5, stream=None, pairs=None):
                     if stream is not None:
                         stream.extend(seen)
                 else:
+                    # Bounded, and bounded BY NAME. This call used to pass
+                    # `time.monotonic() + 3000.0`: on a live handset link the
+                    # controller volunteers `T,`/`D,` rows twice a second, so
+                    # `read()`'s "silence ends the window" exit NEVER fires, and a
+                    # row whose answer cannot arrive scans lines for 50 minutes
+                    # instead of reddening. Seen 2026-12-04: the matrix stopped on
+                    # `GET CALAIR` expecting a warm-up refusal the board could no
+                    # longer give (the gate had opened) and burned 40 minutes until
+                    # the run was interrupted — 12 boot checks passed and the rest
+                    # of the matrix never ran. `read()` already returns as soon as
+                    # the link goes quiet; this is the ceiling for a link that
+                    # never does.
+                    row_deadline = time.monotonic() + ROW_WAIT_S
+                    row_t0 = time.monotonic()
                     ok, seen = window.read(
                         pat, family,
                         lambda l: (stream.append(l) if stream is not None else None,
                                    log.append(f"[{time.time() - t0:7.2f}s] << {l}")),
-                        time.monotonic() + 3000.0)
+                        row_deadline)
+                    waited = time.monotonic() - row_t0
                 if ok or seen:
                     break
                 log.append(f"[{time.time() - t0:7.2f}s] (no line at all for "
                            f"{cmd!r}: retrying once)")
             if pairs is not None:
                 pairs.append((cmd.strip(), list(seen)))
-            got = "; ".join(seen[-4:]) if seen else "(no reply in 3 s)"
+            # The old text said "(no reply in 3 s)" whatever actually happened.
+            # Name the wait the tool really did, so a bounded window cannot be
+            # mistaken for the fast path.
+            got = ("; ".join(seen[-4:]) if seen
+                   else f"(no matching line in {waited:.1f}s)")
             results.append((cmd if len(cmd) < 24 else cmd[:20] + "...", ok,
                             f"want {want}, got {got} — {why}"))
             if dwell:
@@ -5376,21 +5612,53 @@ def run_cal_air(console, port, baud, watch, settle=1.5, log=None,
         while time.time() < end:
             ser.readline()
 
-        # 1. Ask inside the warm-up gate and read the seconds left off the reply.
+        # 1. Ask, then read the board's own state to decide what can be witnessed.
+        # Inside the warm-up gate the refusal names the wait (`warmup_left_s`) and that
+        # number schedules the phase — the honest reply is what sets the clock, and this
+        # phase has been budget-agnostic about it since 2026-11-29. What it was NOT
+        # agnostic about is the gate being OPEN: since the owner cut PREDIVE_WARMUP_MS to
+        # 30 s (2026-12-03), an acceptance run normally reaches this phase ~2 minutes
+        # after its own cold boot, so there is no refusal to read, and the phase returned
+        # after one red check without ever grading the verdict chain it exists for.
         ask("CAL AIR", r"^OK CAL AIR$")
-        left = None
-        for l in ask("GET CALAIR", r"^CALAIR,3,"):
-            f = l.split(",")
-            if len(f) == 9:
-                left = int(f[8])
-        checks.append(("warm-up refusal says how long is left", left is not None and left > 0,
-                       f"warmup_left_s={left} — without it this phase would be guessing"))
-        if left is None:
+        state, left = None, None
+        deadline = time.monotonic() + 20.0
+        while state is None and time.monotonic() < deadline:
+            for l in ask("GET CALAIR"):
+                f = cal_air_fields(l)
+                if f and int(f[1]) in (1, 3):
+                    state = f
+                    if f[1] == "3":
+                        left = int(f[8])
+                    break
+            if state is None:
+                # The `OK CAL AIR` is a receipt: ControlTask starts the window on its
+                # next cycle, so the first GET can honestly answer the state from
+                # BEFORE the request (a terminal code 2 from the matrix's own earlier
+                # ask). Asking again is the only honest way to catch the window opening.
+                time.sleep(1.0)
+        in_gate = left is not None and left > 0
+        sampling = state is not None and state[1] == "1"
+        checks.append(("the calibration's start is on the wire: refused with the wait named, "
+                       "or a window that has started",
+                       in_gate or sampling,
+                       f"`GET CALAIR` answered {state!r} after `CAL AIR`: neither a named "
+                       f"wait nor a started window, so this phase cannot follow the run"))
+        if not (in_gate or sampling):
             return checks
-
-        log.append(f"[{time.time() - t0:7.2f}s] (waiting out the warm-up: "
-                   f"{left} s, as the controller said)")
-        time.sleep(left + 3.0)
+        if in_gate:
+            log.append(f"[{time.time() - t0:7.2f}s] (waiting out the warm-up: "
+                       f"{left} s, as the controller said)")
+            time.sleep(left + 3.0)
+            # Past the gate now: the request has to be made again, because the first one
+            # was refused. (Post-gate, the first ask already started the window — asking
+            # twice would restart the 12 s window for no reason.)
+            ask("CAL AIR", r"^OK CAL AIR$")
+        else:
+            log.append(f"[{time.time() - t0:7.2f}s] (no warm-up wait to read: the gate had "
+                       f"already opened when this phase ran, so the refusal half is the "
+                       f"matrix's and grade_warmup_side's to name — this phase follows the "
+                       f"window the first ask started)")
 
         # 2. Ask again: this time it samples. Watch until a TERMINAL code appears.
         #
@@ -6595,6 +6863,7 @@ def main() -> int:
     (logdir / f"accept_{stamp}_console.log").write_text("\n".join(lines) + "\n")
 
     failures = 0
+    skipped = 0   # graded checks this run could not reach — printed, never passed
     print("\n--- boot checks ---")
     for name, ok, detail in grade_boot(lines, args.expect_web, args.expect_depth):
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f": {detail}"))
@@ -6615,9 +6884,22 @@ def main() -> int:
         # Facts the controller volunteers: graded over the whole stream, not over
         # one command's reply.
         print("\n--- unsolicited rows (the verdict, not the receipt) ---")
-        for name, ok, detail in grade_stream(proto_stream):
+        for name, ok, detail in grade_stream(proto_stream, list(lines) + list(watch)):
             print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f": {detail}"))
             failures += 0 if ok else 1
+
+        # Which side of the warm-up gate this boot actually crossed, decided by the
+        # console and then graded strictly. A side the run could not reach comes back
+        # as SKIP — printed, counted, and never mistaken for a pass.
+        print("\n--- the warm-up half: the side this boot could show ---")
+        for kind, name, ok, detail in grade_warmup_side(list(lines) + list(watch),
+                                                        proto_pairs, proto_stream):
+            tag = "SKIP" if kind == "skip" else ("PASS" if ok else "FAIL")
+            print(f"  [{tag}] {name}" + ("" if ok or kind == "skip" else f": {detail}"))
+            if kind != "skip":
+                failures += 0 if ok else 1
+            else:
+                skipped += 1
 
         # One sensor, two views: the console prints the pressure, the handset
         # gets the metres. They come from the same sample, so a scale error in
@@ -6792,7 +7074,8 @@ def main() -> int:
             print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {detail}")
             failures += 0 if ok else 1
 
-    print(f"\n{failures} failure(s)")
+    print(f"\n{failures} failure(s)" + (f", {skipped} not witnessed (§1: named, not passed)"
+                                       if skipped else ""))
     return 1 if failures else 0
 
 

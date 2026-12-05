@@ -3688,10 +3688,13 @@ own reading:
 
 So the pack-absent witness and the two fire legs are **different wiring states**, and during the
 fire legs something near 4 V was feeding the pack divider and never read the absent signature.
-Until the input is named (real 1S pack vs the bench supply standing in for one), the honest
-reading of a witnessed fire on this bench is "**the node reached ~10 V through the boost and
-relay from whatever is feeding it**" — not "the boost does this off a pack". §1 P9's
-pack-side legs still need the pack named and in circuit.
+**Named the same day by the owner: the board and the boost are fed by a real 1S pack** (only the
+pack-absent capture above had it out of circuit). That changes what today's fire legs are worth:
+run 2's 15 witnessed fires — every commanded window reaching 909–943 mV at the pin, `rblind=0`,
+`batlow=0`, `vbat` 3.70–4.06 — are the **first witness this repo has that the boost produces the
+rail off a pack**, at the widest pulse the firmware accepts. The honest wording for the pin-vs-
+node number is still "≈10 V at the node at the assumed ratio", because the ratio itself is
+unmetered.
 
 **Fail-closed on an absent pack, seen live.** With the pack unplugged, a read-only
 capture (`logs/railwire_20261205_console.log`, plus a 30 s console read) shows
@@ -3743,9 +3746,14 @@ and the console said it in words: `rail: FIRE WITHOUT RAIL. The gate was high an
 node never reached 800 mV (worst window peaked at 142 mV; 1 of 1 windows failed)`.
 `rblind=0` the whole way, so those windows were **sampled and found empty** — the
 witness is not dodging them. `vbat` fell to 1.32 V in the same seconds and the BATTERY
-bit latched. The owner reports the bench supply was disturbed, so this is recorded as a
-rig event, **not** as P9's fault-side witness: that leg asks for `railstate=1 rmiss>0`
-while `vbat` stays healthy, and here both moved together.
+bit latched. The owner reports the bench was disturbed at the supply end, and the shape did
+not recur at the same width in run 2, so it is recorded as a rig event, **not** as P9's
+fault-side witness: that leg asks for `railstate=1 rmiss>0` while `vbat` stays healthy, and
+here both moved together. Worth naming before it is forgotten: with a real 1S pack in circuit
+(owner, same day), a pack terminal reading 1.4 V under a commanded window is also simply what
+that pack does under an 800 ms pulse, and P9's owed margin question is exactly how much lower
+that goes on a weak or cold cell. At the shipped 300 ms width nothing sagged today — run 2 and
+the idle leg hold `batlow=0` throughout.
 
 **Run 2, supply back: 15 pulses, every one witnessed, zero new misses.** With the board
 *not* re-flashed and *not* reset (run 2's capture contains no boot banner and the counters
@@ -3792,15 +3800,15 @@ one not:
   idle and inside a window, read on the plateau.
 
 **Still not proven here:** the actual divider ratio at the fitted node (see above); what
-the rail node sits at, idle and under a pulse, on a correctly fitted divider with the
-input known; whether the boost produces the rail off a real pack (what feeds the boost
-input on this bench is unrecorded — the "supply arrangement" note above says the pack was
-unplugged, and the owner's same-day answer that the rail comes through the boost **and the
-injection relay** means that paragraph needs restating once the input is known); the
-starved-boost fault side of §1 P9
+the rail node sits at in volts, idle and under a pulse, metered at the node itself (the pin
+side is metered and in range); the starved-boost fault side of §1 P9
 (`railstate=1 rmiss>0` while `vbat` stays healthy) — today's fire-without-rail had
-`vbat` collapsing with it; and the ADC gain/floor question a resistor meter cannot
-answer.
+`vbat` collapsing with it; the pack terminal's behaviour at the **shipped 300 ms width**
+(today's sag leg happened at the 800 ms ceiling and the bench was disturbed, so it proves
+nothing about the shipping width); the boost's output with the coil unpowered; and the ADC
+gain/floor question a resistor meter cannot answer. What the day **did** close is the chain:
+with the 1S pack named as the input, run 2's 15 witnessed windows are the first metal
+evidence that `pack → boost → coil` delivers.
 
 ### The separating leg for §1 P24: a fresh boot, nothing commanded, 355 s (same day)
 

@@ -56,11 +56,17 @@ void test_bench_two_cell_uses_conservative_min() {
 void test_single_cell_vertical_collapse_is_sensor_fault() {
     Engine e{Config{}};
     feed(e, 0.40f, 0.40f, 0.41f);
-    // cell 1 collapses to 0.04 in one 225 ms step (huge negative slope). The
-    // target sits ABOVE the 0.02 plausibility floor on purpose: below it the
+    // cell 1 collapsing to 0.04 has to be CONFIRMED by a second falling sample
+    // (owner's call 2026-12-04: two consecutive fresh samples, ~0.4 s at the
+    // board's cadence). Before that, one sample condemned a cell — and on metal
+    // that one sample was a 0.021 bar step measured over the wrong dt.
+    // The target sits ABOVE the 0.02 plausibility floor on purpose: below it the
     // sample is not a collapse to be measured, it is nonsense to be skipped,
     // and the sustained-implausibility rule excludes that cell instead.
-    feedRet(e, 0.40f, 0.04f, 0.41f);
+    feedRet(e, 0.40f, 0.20f, 0.41f);          // fall 1: not enough on its own
+    TEST_ASSERT_FALSE(last.dropoutEvent);
+    TEST_ASSERT_TRUE(last.activeMask & 0x2);  // still in the vote
+    feedRet(e, 0.40f, 0.04f, 0.41f);          // fall 2: confirmed
     TEST_ASSERT_TRUE(last.dropoutEvent);
     TEST_ASSERT_FALSE(last.hypoxiaSuspect);
     TEST_ASSERT_FALSE(last.activeMask & 0x2);
@@ -69,6 +75,178 @@ void test_single_cell_vertical_collapse_is_sensor_fault() {
     // exclusion is persistent: staying low does NOT re-admit it
     for (int i = 0; i < 20; ++i) feedRet(e, 0.40f, 0.04f, 0.41f);
     TEST_ASSERT_FALSE(last.activeMask & 0x2);
+}
+
+// ---------------------------------------------------------------------------
+// Sample boundaries (2026-12-04). The engine is called every control cycle
+// (100 ms on the board) while one ADS channel converts every ~300 ms, so a
+// step divided by the CALL interval is a rate 3x too large: on this bench cell
+// 1 stepped 0.212 -> 0.191 bar (150 counts, a third of the 0.05 bar drift band)
+// and was excluded as a vertical collapse, latching the handset's CELL DRIFT
+// bit on a board whose cells agree to 0.003 bar calibrated. These cases feed
+// freshMask the way loop.cpp does on metal: freshMask=0xFF means "the caller
+// has no sample clock" (sim/tests), explicit bits mean "this channel converted
+// this tick".
+// ---------------------------------------------------------------------------
+static constexpr uint32_t CYCLE = 100;  // CONTROL_TASK_PERIOD_MS
+
+static void feedMask(Engine& e, float a, float b, float c, uint8_t mask,
+                     uint32_t dt = CYCLE) {
+    const float v[3] = {a, b, c};
+    last = e.update(v, dt, mask);
+}
+
+void test_one_step_inside_the_drift_band_never_excludes_a_cell() {
+    Engine e{Config{}};
+    // Warm up: all three fresh, live dither so nothing looks frozen.
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.212f, i), live(0.212f, i), live(0.209f, i), 0b111);
+    // Two cycles where NO channel converted (the ADC is round-robin): the same
+    // numbers again are not a rate.
+    feedMask(e, 0.212f, 0.212f, 0.209f, 0b000);
+    // cell 1's next conversion lands: one 0.021 bar step.
+    feedMask(e, 0.212f, 0.191f, 0.209f, 0b010);
+    TEST_ASSERT_FALSE(last.dropoutEvent);
+    TEST_ASSERT_EQUAL_UINT8(0b111, last.activeMask);
+    TEST_ASSERT_EQUAL_UINT8(Mode::OK_3CELL, last.mode);
+    TEST_ASSERT_FALSE(last.disagreement);
+    // and it stays quiet: the step is inside the band, so no drift strikes either
+    for (int i = 0; i < 12; ++i)
+        feedMask(e, live(0.212f, i), live(0.191f, i), live(0.209f, i), 0b111);
+    TEST_ASSERT_EQUAL_UINT8(0b111, last.activeMask);
+    TEST_ASSERT_FALSE(last.disagreement);
+}
+
+void test_a_cell_declining_every_conversion_is_not_a_vertical_collapse() {
+    // The shape this whole fix is about, at the bench's real cadence: cell 1
+    // converts every 3rd cycle (300 ms) and each conversion is 0.021 bar lower
+    // than the last — 0.063 bar/s, a loop gently coming down. Measured over the
+    // cell's own sample interval that is under the 0.15 bar/s collapse line;
+    // measured over the 100 ms control cycle it is 0.21 bar/s and the cell is
+    // condemned as a sensor fault within two samples. That mis-scale is what
+    // latched CELL DRIFT on this bench on 2026-12-04, and this case is the
+    // witness that it stays fixed: dropoutEvent must never fire.
+    // (A cell that keeps walking away from its neighbours IS excluded — by the
+    // drift gate, with disagreement, and that is correct. What must not happen
+    // is the collapse verdict and its dropoutEvent.)
+    Engine e{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.400f, i), live(0.400f, i), live(0.400f, i), 0b111);
+    float ppo1 = 0.400f;
+    bool sawDropout = false, sawHypoxia = false;
+    for (int i = 1; i <= 12; ++i) {          // 1.2 s of control cycles
+        const bool conv = (i % 3) == 0;      // cell 1 converts every 3rd cycle
+        if (conv) ppo1 -= 0.021f;
+        feedMask(e, live(0.400f, i), ppo1, live(0.400f, i), conv ? 0b010 : 0b000);
+        sawDropout = sawDropout || last.dropoutEvent;
+        sawHypoxia = sawHypoxia || last.hypoxiaSuspect;
+    }
+    TEST_ASSERT_FALSE_MESSAGE(sawDropout, "0.063 bar/s read as a vertical collapse");
+    TEST_ASSERT_FALSE_MESSAGE(sawHypoxia, "one declining cell reported as the loop dropping");
+}
+
+void test_a_step_measured_over_its_own_sample_interval_is_the_rate_that_counts() {
+    // Same numbers, two sample timings. At the board's ~300 ms channel interval a
+    // 0.021 bar step is 0.07 bar/s — not a fall at all. Delivered as if the
+    // channel converted every 100 ms it is 0.21 bar/s — a fall — and one fall is
+    // still not a verdict (dropoutSamples = 2). The values are identical in both
+    // halves; only the timing differs, which is exactly the defect.
+    Engine e{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.40f, i), live(0.40f, i), live(0.41f, i), 0b111);
+    for (int k = 0; k < 3; ++k) {  // cell 1 converts every third cycle (300 ms)
+        feedMask(e, 0.40f, 0.379f, 0.41f, 0b000);
+        feedMask(e, 0.40f, 0.379f, 0.41f, 0b000);
+        feedMask(e, 0.40f, 0.379f, 0.41f, 0b010);
+    }
+    TEST_ASSERT_FALSE(last.dropoutEvent);
+    TEST_ASSERT_TRUE(last.activeMask & 0x2);
+
+    Engine f{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(f, live(0.40f, i), live(0.40f, i), live(0.41f, i), 0b111, 100);
+    feedMask(f, 0.40f, 0.379f, 0.41f, 0b111, 100);  // 0.21 bar/s: one fall strike
+    TEST_ASSERT_FALSE(last.dropoutEvent);
+    TEST_ASSERT_TRUE(f.cell(1).active);
+}
+
+void test_confirmed_collapse_over_real_sample_intervals_excludes() {
+    Engine e{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.40f, i), live(0.40f, i), live(0.41f, i), 0b111);
+    for (int i = 0; i < 2; ++i) {   // cell 1 converts every other cycle (200 ms)
+        feedMask(e, 0.40f, 0.40f, 0.41f, 0b000);
+        feedMask(e, 0.40f, i == 0 ? 0.25f : 0.10f, 0.41f, 0b010);  // -0.75 bar/s
+        if (i == 0) TEST_ASSERT_FALSE(last.dropoutEvent);
+    }
+    TEST_ASSERT_TRUE(last.dropoutEvent);           // confirmed on the 2nd fall
+    TEST_ASSERT_FALSE(last.activeMask & 0x2);
+    TEST_ASSERT_EQUAL_UINT8(Mode::DEGRADED_2CELL, last.mode);
+}
+
+void test_a_cell_that_steps_down_and_stays_low_is_still_excluded() {
+    // The persistence rule must not open a hole: a dead channel that drops once
+    // and then sits still is not a confirmed collapse, but the drift gate gets
+    // it inside driftWindow cycles. The safety property (it stops voting, the
+    // disagreement bit goes up) survives; only the diagnosis word changes.
+    Engine e{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.40f, i), live(0.40f, i), live(0.41f, i), 0b111);
+    feedMask(e, 0.40f, 0.20f, 0.41f, 0b010);       // one big step, then flat
+    TEST_ASSERT_FALSE(last.dropoutEvent);
+    TEST_ASSERT_TRUE(last.activeMask & 0x2);
+    for (int i = 0; i < Config{}.driftWindow + 1; ++i)
+        feedMask(e, live(0.40f, i), live(0.20f, i), live(0.41f, i), 0b111);
+    TEST_ASSERT_FALSE(last.activeMask & 0x2);      // excluded on drift
+    TEST_ASSERT_TRUE(last.disagreement);
+}
+
+void test_hypoxia_claim_clears_when_a_cell_stops_falling() {
+    // The "all falling together" claim is about each cell's NEWEST sample. A cell
+    // whose next conversion is not a fall refutes it for the whole group: that is
+    // the difference between a loop still dropping and one that stopped dropping.
+    Engine e{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.40f, i), live(0.40f, i), live(0.40f, i), 0b111);
+    feedMask(e, 0.20f, 0.40f, 0.40f, 0b001);
+    feedMask(e, 0.20f, 0.20f, 0.40f, 0b010);
+    feedMask(e, 0.20f, 0.20f, 0.20f, 0b100);
+    TEST_ASSERT_TRUE(last.hypoxiaSuspect);
+    feedMask(e, 0.20f, 0.20f, 0.20f, 0b001);   // cell 0 converts: steady now
+    TEST_ASSERT_FALSE(last.hypoxiaSuspect);
+}
+
+void test_hypoxia_claim_ages_out_on_a_silent_sample_stream() {
+    // If the channels stop converting, the claim must not stand forever: it is a
+    // claim about samples this old. Beyond hypoxiaWindowMs it is withdrawn (the
+    // LOW alarm and the staleness path carry the story from there).
+    Engine e{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.40f, i), live(0.40f, i), live(0.40f, i), 0b111);
+    feedMask(e, 0.20f, 0.40f, 0.40f, 0b001);
+    feedMask(e, 0.20f, 0.20f, 0.40f, 0b010);
+    feedMask(e, 0.20f, 0.20f, 0.20f, 0b100);
+    TEST_ASSERT_TRUE(last.hypoxiaSuspect);
+    const uint32_t age = (static_cast<uint32_t>(Config{}.hypoxiaWindowMs) / CYCLE) + 2;
+    for (uint32_t i = 0; i < age; ++i) feedMask(e, 0.20f, 0.20f, 0.20f, 0b000);
+    TEST_ASSERT_FALSE(last.hypoxiaSuspect);
+}
+
+void test_staggered_fresh_edges_still_report_hypoxia() {
+    // A real loop drop, sampled round-robin: the three cells' fresh edges land in
+    // DIFFERENT control cycles, so a same-cycle test of "all falling together"
+    // cannot see it on metal. They still fall within hypoxiaWindowMs.
+    Engine e{Config{}};
+    for (int i = 0; i < 4; ++i)
+        feedMask(e, live(0.40f, i), live(0.40f, i), live(0.40f, i), 0b111);
+    feedMask(e, 0.20f, 0.40f, 0.40f, 0b001);       // cell 0 falls
+    TEST_ASSERT_FALSE(last.hypoxiaSuspect);
+    feedMask(e, 0.20f, 0.20f, 0.40f, 0b010);       // cell 1 falls
+    TEST_ASSERT_FALSE(last.hypoxiaSuspect);
+    feedMask(e, 0.20f, 0.20f, 0.20f, 0b100);       // cell 2 falls
+    TEST_ASSERT_TRUE(last.hypoxiaSuspect);         // the loop is dropping
+    TEST_ASSERT_FALSE(last.dropoutEvent);          // and no cell loses its seat
+    TEST_ASSERT_EQUAL_UINT8(0b111, last.activeMask);
 }
 
 void test_all_cells_collapsing_is_hypoxia_not_sensor_fault() {
@@ -112,12 +290,15 @@ void test_drifted_cell_excluded_then_returns_with_hysteresis() {
 void test_lone_cell_reports_single_mode() {
     Engine e{Config{}};
     feed(e, 0.40f, 0.40f, 0.40f);
-    feedRet(e, 0.40f, 0.04f, 0.40f); // dropout 1 (0.04: plausible, just low)
-    feedRet(e, 0.40f, 0.04f, 0.04f); // dropout 2
+    feed(e, 0.40f, 0.20f, 0.40f);    // cell 1 fall 1 of 2
+    feedRet(e, 0.40f, 0.04f, 0.40f); // cell 1 fall 2 (0.04: plausible, just low)
+    TEST_ASSERT_FALSE(last.activeMask & 0x2);
+    feed(e, 0.40f, 0.04f, 0.20f);    // cell 2 fall 1 of 2
+    feedRet(e, 0.40f, 0.04f, 0.04f); // cell 2 fall 2: two cells gone
     TEST_ASSERT_EQUAL_UINT8(Mode::SINGLE, last.mode);
     TEST_ASSERT_FLOAT_WITHIN(0.001, 0.40, last.votedPpo2);
 
-    feedRet(e, 0.04f, 0.04f, 0.04f); // last one collapses too: hypoxia path
+    feedRet(e, 0.20f, 0.04f, 0.04f); // the last trusted cell falls: hypoxia path
     TEST_ASSERT_TRUE(last.hypoxiaSuspect);
 }
 
@@ -470,6 +651,14 @@ int main() {
     RUN_TEST(test_bench_two_cell_uses_conservative_min);
     RUN_TEST(test_single_cell_vertical_collapse_is_sensor_fault);
     RUN_TEST(test_all_cells_collapsing_is_hypoxia_not_sensor_fault);
+    RUN_TEST(test_one_step_inside_the_drift_band_never_excludes_a_cell);
+    RUN_TEST(test_a_cell_declining_every_conversion_is_not_a_vertical_collapse);
+    RUN_TEST(test_a_step_measured_over_its_own_sample_interval_is_the_rate_that_counts);
+    RUN_TEST(test_confirmed_collapse_over_real_sample_intervals_excludes);
+    RUN_TEST(test_a_cell_that_steps_down_and_stays_low_is_still_excluded);
+    RUN_TEST(test_staggered_fresh_edges_still_report_hypoxia);
+    RUN_TEST(test_hypoxia_claim_clears_when_a_cell_stops_falling);
+    RUN_TEST(test_hypoxia_claim_ages_out_on_a_silent_sample_stream);
     RUN_TEST(test_glitch_sample_skipped_not_voted);
     RUN_TEST(test_drifted_cell_excluded_then_returns_with_hysteresis);
     RUN_TEST(test_lone_cell_reports_single_mode);

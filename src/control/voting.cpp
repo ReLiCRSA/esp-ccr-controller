@@ -51,16 +51,30 @@ void Engine::setResponsiveness(uint8_t ch, float r) {
     st_[ch].responsiveness = std::max(0.0f, std::min(1.0f, r));
 }
 
-Result Engine::update(const float ppo2[NCELL], uint32_t dtMs) {
+Result Engine::update(const float ppo2[NCELL], uint32_t dtMs, uint8_t freshMask) {
     Result res;
-    const float dtS = std::max(1u, dtMs) / 1000.0f;
+    const uint32_t d = std::max(1u, dtMs);
+    clockMs_ += d;
 
     // ---- gate + dropout discrimination -----------------------------------
-    float slope[NCELL];
-    bool collapsingAny = false, collapsingAll = true;
+    // Rate gates are measured on SAMPLE boundaries, never on the call interval,
+    // and a collapse must be confirmed by dropoutSamples consecutive falling
+    // samples. Both halves were missing until 2026-12-04 and together they made
+    // a healthy board lose a cell: the slope divided a step by the 100 ms control
+    // cycle although one channel converts every ~200-450 ms, so cell 1's single
+    // 0.021 bar step (150 counts, 0.212 -> 0.191 bar) read as a 0.2 bar/s
+    // vertical collapse and the cell was excluded outright — reporting CELL DRIFT
+    // on a board whose three cells agree to 0.003 bar calibrated. The step was
+    // also a third of the drift band the layer is supposed to watch, so the loud
+    // claim came from a gate that was 3x more sensitive than the drift rule and
+    // acted on ONE sample.
+    // What still catches everything that used to be caught: a cell that steps
+    // down once and STAYS down is excluded by the drift gate within driftWindow
+    // cycles; a cell that reads nonsense is excluded by the implausible window
+    // below (that one still counts cycles — it is a statement about a value, not
+    // a rate); a confirmed collapse excludes at dropoutSamples fresh samples.
     int activeCandidates = 0;
     for (uint8_t i = 0; i < NCELL; ++i) {
-        slope[i] = 0.0f;
         if (!(present_ & (1u << i))) continue;
 
         if (!plausible(i, ppo2[i])) {
@@ -92,17 +106,30 @@ Result Engine::update(const float ppo2[NCELL], uint32_t dtMs) {
             continue; // keep previous value for this cycle
         }
         implausibleStrikes_[i] = 0;  // plausible again: the streak is broken
-        slope[i] = (ppo2[i] - st_[i].last) / dtS;
-        st_[i].last = ppo2[i];
         seen_[i] = true; // excluded cells still track their reading: that is
                          // how hysteresis measures them for re-admission
+
+        // Only a NEW conversion can say anything about a rate: a cell the ADC has
+        // not re-sampled this cycle has not moved as far as this call's dt.
+        sampleAgeMs_[i] += d;
+        if (freshMask & (1u << i)) {
+            const float sampleS = std::max(1u, sampleAgeMs_[i]) / 1000.0f;
+            const float slope = (ppo2[i] - st_[i].last) / sampleS;
+            sampleAgeMs_[i] = 0;
+            st_[i].last = ppo2[i];
+            if (slope < -cfg_.dropoutRateBarS) {
+                if (fallStrikes_[i] < cfg_.dropoutSamples) fallStrikes_[i]++;
+                lastFallMs_[i] = clockMs_;
+            } else {
+                fallStrikes_[i] = 0;
+                lastFallMs_[i] = 0;  // this cell's newest sample is not falling,
+                                     // so "falling together" is over for it
+            }
+        }
 
         if (!st_[i].active) continue; // already-excluded cells can't vote on
                                       // dropout/hypoxia; they can only return
         activeCandidates++;
-        const bool collapsing = slope[i] < -cfg_.dropoutRateBarS;
-        if (collapsing) collapsingAny = true;
-        else collapsingAll = false;
     }
 
     // Does the engine have any believable cell data at all yet — including this
@@ -111,20 +138,39 @@ Result Engine::update(const float ppo2[NCELL], uint32_t dtMs) {
     // owns, and it is the difference between a boot-time alarm and a real one.
     res.cellsSeen = seen_[0] || seen_[1] || seen_[2];
 
-    if (collapsingAny && collapsingAll && activeCandidates >= 1) {
-        // ALL still-trusted cells fell together: the loop really dropped
-        // (or the last cell died) — treat as hypoxia, keep cells trusted.
-        res.hypoxiaSuspect = true;
-    } else if (collapsingAny) {
+    // ---- confirmed collapse: exclude; simultaneous falls: alarm, keep trust --
+    // "ALL still-trusted cells fell together" is measured across
+    // cfg_.hypoxiaWindowMs, not within one call: the three channels convert
+    // round-robin, so their fresh edges land in different control cycles and a
+    // same-cycle test cannot see a real loop drop on metal — it would blame
+    // whichever channel happened to convert first. Hypoxia is an ALARM and leaves
+    // the cells trusted, so it stays a one-sample claim; losing a cell's seat is
+    // the decision that needs the second sample.
+    if (activeCandidates >= 1) {
+        bool allFell = true;
         for (uint8_t i = 0; i < NCELL; ++i) {
-            if ((present_ & (1u << i)) && slope[i] < -cfg_.dropoutRateBarS && st_[i].active) {
-                st_[i].active = false; // vertical collapse = sensor fault
-                st_[i].driftStrikes = cfg_.driftWindow; // persistent exclusion;
-                                                        // recovers only via
-                                                        // hysteresis window
-                res.dropoutEvent = true;
+            if (!(present_ & (1u << i)) || !st_[i].active) continue;
+            if (lastFallMs_[i] == 0 ||
+                clockMs_ > lastFallMs_[i] + cfg_.hypoxiaWindowMs) {
+                allFell = false;
+                break;
             }
         }
+        if (allFell) res.hypoxiaSuspect = true;
+    }
+    for (uint8_t i = 0; i < NCELL; ++i) {
+        if (!(present_ & (1u << i)) || !st_[i].active) continue;
+        if (fallStrikes_[i] < cfg_.dropoutSamples) continue;
+        st_[i].active = false;              // vertical collapse = sensor fault
+        fallStrikes_[i] = 0;                // the exclusion IS the event; re-arm,
+                                            // the hysteresis governs the return
+        st_[i].driftStrikes = cfg_.driftWindow;  // persistent exclusion; recovers
+                                                 // only via the hysteresis window
+        res.dropoutEvent = true;
+        // bar_ deliberately stays BAR_NONE, as before this change: the
+        // last-resort tier admits a cell excluded for DISAGREEING because its
+        // reading still tracks the loop, and re-litigating that is not what the
+        // sample-boundary fix is about.
     }
 
     // ---- (re)activate the base set on first plausible samples --------------

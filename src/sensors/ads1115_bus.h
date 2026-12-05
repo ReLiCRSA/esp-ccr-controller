@@ -54,6 +54,12 @@ public:
     // Volts interpreted at 0.21 bar air target: mV against nominal 11 mV.
     bool fresh(uint8_t ch, uint32_t nowMs) const;
     bool anyStale(uint32_t nowMs) const;
+    // When this channel's last VALID conversion was stored (millis(), 0 = never).
+    // An EDGE, not an age: the control layer asks this every cycle and votes a
+    // rate only when the number changed, because its own cycle (100 ms) is not
+    // the channel's sample interval (~200-450 ms round-robin) and dividing by the
+    // wrong dt turns a normal step into a "collapse". See voting.cpp 2026-12-04.
+    uint32_t lastSampleMs(uint8_t ch) const { return _lastValidMs[ch]; }
 
     const Stats& stats() const { return _stats; }
     bool busHealthy() const { return _stats.consecutiveFails < 3; }

@@ -1157,8 +1157,13 @@ static void controlTask(void*) {
         CYCLEPROBE_ACT("cycle:fuse-check+sensorcopy");  // the fused-pin look, the
         // cell/depth/vbat copies and the rail sample: one bracket, all reads
         ctrl::SensorData sd;
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 3; i++) {
             sd.cells[i] = g_cellCal[i].apply(static_cast<float>(g_ads.raw(i)));
+            // The conversion's own timestamp, so the control layer can tell a new
+            // sample from the same sample repeated (voting's rate gates divide by
+            // the sample interval, not by this 100 ms cycle).
+            sd.cellSampleMs[i] = g_ads.lastSampleMs(i);
+        }
         // The last depth the bus actually measured, believed or not — and
         // NOT 0.0f standing in for "unknown". 0 m is a reading (the surface):
         // it wins the depth filter's median, the setpoint engine walks to the

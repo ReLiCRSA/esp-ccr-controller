@@ -2475,6 +2475,108 @@ is a `PLAN.md` decision, and it is the same territory §1 P2's flash-contention 
 **Still not proven:** the lost-window shape — no capture has shown `rblind>0` — and whether
 moving those two writes off the control task brings `worst=` back under `INJ_PULSE_MS`.
 
+### P23 — the `CELL DRIFT` this bench has been showing is a units error: the collapse gate divided by the control cycle, not by the sample interval (2026-12-04, closed on metal)
+
+**What the operator saw.** On STANDBY, depth 0.15 m, loop unmodified, no gas touched: the
+handset's `T,` FLAGS toggled `0x00 ↔ 0x04` (bit 2 = CELL DRIFT), cell 1 stepped 0.212 → 0.191
+bar while the other two held, and the board's own
+`CALAIR,10,587,0,0,1718,1720,1597,0` line showed the three cells agreeing at **0.212 / 0.212 /
+0.209 bar calibrated** — 0.003 bar apart, well inside the `CELL_DRIFT_BAR = 0.050` band the
+machine was configured with. The acceptance capture of 23:03
+(`logs/accept_20261204_230348_handset.log`, read back with `tools/celldrift_probe.py --replay`)
+holds 41 `T,` rows of which **16 carry bit 2**, with **10** `E,<t>,5,<cell>` exclusion rows and
+11 rejoins, spread 0.002..0.017 bar.
+
+**The rule the owner asked for, and what the code was doing instead.** His statement (PLAN.md's
+cell row): calibration brings the cells into line, and afterwards the machine watches for
+**drift on calibrated values, not raw cell mV**; a new pair starts ~13 mV apart, a pack is
+replaced below 9 mV, and an 11 mV cell beside a new 13 mV cell is a valid pack that must not
+alarm. The level machinery already honours that — `voting.cpp` measures each cell's distance
+from the median of the others **after** `cal::CellCal::apply()` (`src/main.cpp`), so the mixed
+pack reads as ~0.003 bar, not as 2 mV. The alarm was not coming from the level rule.
+
+**The defect, measured.** `src/control/voting.cpp` computed `slope = (ppo2[i] − st_[i].last) /
+dtS` with `dtMs = nowMs − lastCycleMs_` (`src/control/loop.cpp`) — the **control cycle**,
+`CONTROL_TASK_PERIOD_MS = 100` — while one ADS1115 channel converts every ~200-450 ms
+(`ADS_SLOT_MS 65`, round-robin over three channels, `include/config/defaults.h`). Every rate
+was read ~3× hot, and one sample was enough: a single −0.021 bar step is 0.21 bar/s against
+`dropoutRateBarS = 0.15`, so the cell was excluded and `src/control/alarms.cpp` maps any
+exclusion to bit 2. In counts, at the factory slope (0.21 bar / 1490 counts): **any
+single-sample fall over ~0.015 bar ≈ 106 counts condemned a cell** — a third of the drift band
+the same layer is supposed to watch. Cell 1's 150-count step did exactly that.
+
+**The remedy the owner chose (option A, 2026-12-04):** judge each cell's fall on **that cell's
+own sample boundary**, and require the fall to persist over **2 consecutive fresh samples**
+(~0.4 s) before the seat is lost. Shipped:
+
+- `Ads1115Bus::lastSampleMs(ch)` — the channel's own conversion stamp (an edge, not an age);
+- `SensorData::cellSampleMs[3]` (filled in `src/main.cpp`), and `src/control/loop.cpp` derives
+  a **`freshMask`** of which channels produced a new conversion since the previous cycle;
+- `voting::Engine::update(ppo2[], dtMs, freshMask = 0xFF)` — per-cell `sampleAgeMs_`
+  accumulators, slope measured over that age, `cfg_.dropoutSamples = 2` (`fallStrikes_`), and
+  `cfg_.hypoxiaWindowMs = 1200` so "all cells fell together" is judged across staggered
+  round-robin edges instead of inside one control cycle;
+- the `0xFF` default keeps callers with no sample clock (simulator, older host fixtures) on the
+  old synchronous reading rather than silently measuring no rate at all.
+
+No fault shape is lost by demanding the second sample: a cell that steps down **once** and stays
+down is still excluded — by the drift gate within `driftWindow` cycles, with `disagreement`
+set — and a cell reading nonsense is still excluded by the implausibility window, which counts
+cycles because it is a statement about a value, not a rate. Only the diagnosis word changes.
+Host: `test_a_cell_declining_every_conversion_is_not_a_vertical_collapse`,
+`test_one_step_inside_the_drift_band_never_excludes_a_cell`,
+`test_confirmed_collapse_over_real_sample_intervals_excludes`,
+`test_a_cell_that_steps_down_and_stays_low_is_still_excluded`,
+`test_staggered_fresh_edges_still_report_hypoxia`, two hypoxia-lifecycle cases, and the
+plumbing witness `test_cells_sinking_with_the_loop_are_not_called_collapsing` (`test_loop`:
+three cells sinking 0.02 bar per 300 ms conversion must not be called a collapse).
+
+**Witnessed.** Host gate `pio test -e native -e native_o2`: **1110/1110, exit 0** (+9 cases).
+Mutation battery **8 mutants, exit 0**, restores byte-identical
+(`logs/voting_sampling_mutation_20261204.log`): restore the control-cycle denominator (2 named
+cases red), drop the persistence (6), stop reporting sample edges (1), never refute a hypoxia
+claim (1), never age it out (1), remove the collapse gate (13), remove the hypoxia path (9),
+judge hypoxia only inside one cycle (3). **Two grader bugs of my own were caught before they
+could mislead:** the battery's first version called mutant 1 caught because it matched the case
+name anywhere in the runner's output — a name also appears in a *passing* run — and the
+loop-level test graded only the last cycle's `Result`, so a fault that appeared at tick 6 and
+healed by tick 12 passed. Fixed by reading only `[FAILED]` lines and accumulating every cycle;
+the numbers above come from the corrected battery.
+
+**Metal** (`tools/celldrift_probe.py`, three legs on one exit code: quiet window → tighten
+`CELL_DRIFT_BAR` under the real spread → restore it): the same grader **refuses the pre-fix
+bytes** (`--replay logs/accept_20261204_230348_handset.log` → exit 1, naming `E,24,5,1` and a
+bit-2 `T,` row) and **passes the post-fix image**: `logs/celldrift_postfix_20261204_run2.log`
+and `_run3.log` **exit 0** — quiet windows of 120 s / 90 s with **zero exclusions and zero
+bit-2 rows**, worst calibrated spread 0.013 / 0.014 bar; exactly one exclusion per run, landing
+inside the deliberately tightened leg (`>> SET CELL_DRIFT_BAR=0.010` → `E,1125,5,0` in that
+leg's own read window), each answered by a rejoin when the band went back to 0.050
+(`E,1160,6,0`), band read back at 0.050 at the end of every leg. The grader is itself
+mutation-checked: `--selftest` 15 fixtures exit 0, **11 mutants, exit 0**, byte-identical
+(`logs/celldrift_probe_mutation_20261204.log`), and its first live run reddened on two of its
+own bugs — replies logged above their `>> cmd` marker (so a response to a SET read as if it
+preceded it), and a restore leg demanding a rejoin inside its own window, which a cell that
+rejoined early cannot satisfy; that leg now folds every `E,` row seen and asks *is any cell
+still barred*. `run1`'s exit 1 was that probe bug, not the board.
+
+**Interaction with §1 P18, stated carefully.** P18 suspected a calibration scale step (a
+`CAL AIR` apply moved the cells −0.014 / −0.011 / −0.017 bar in one second, largest −0.021 bar)
+reading as a falling loop through this same gate. After P23 that shape needs **two consecutive
+falling fresh samples per cell** to do damage and a scale write is one step, so the single-step
+suspicion P18 carried is gone — without re-anchoring `st_[i].last`. P18 stays **open** on its
+own two questions (re-anchor on a scale write? keep the HYPOXIA event latch?), deferred by the
+owner until the unit is on gas.
+
+**Still not proven.** (a) The positive half — that a *real* vertical collapse (starved, shorted,
+or disconnected cell) still costs the cell its seat ~0.4 s later — is **host-witnessed only**;
+it needs the gas / starved-cell rig. (b) The `hypoxiaWindowMs` reasoning is host-shaped
+(`test_staggered_fresh_edges_still_report_hypoxia`, the window-0 mutant); no metal capture of a
+genuine all-cell drop yet. (c) `dropoutSamples = 2` buys ~0.4 s of detection delay for a dead
+channel; that bound is arithmetic from the bench's ~300 ms channel cadence, not metered on
+metal. (d) The probe's `--drain` attribution and the live `run_live()` exit aggregation are not
+fixture-witnessed (the fixtures grade the judgements; the drain exists because the bridge
+queues `E,` rows behind the 2 Hz stream).
+
 ## 2. The finding index
 
 One row per finding. The review's own labels are **M-2, M-3, m-1, m-2, m-4 and N1**; the
@@ -2531,6 +2633,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P20** (2026-12-04) | the solenoid pre-dive step answered "did the valve move" and "did ppO2 rise" with one verdict, so a bench with no chamber FAILed a provably healthy coil — metered: 3 pulses, 3 witnessed rail windows, `rmiss=0`, peaks 918-931 mV, still FAIL | **split shipped + host-graded; both fault sides owed on metal (§1 P20)** | FIRE step = pulses delivered + the rail's window arithmetic; the rise becomes a 6th step (`S_INJECT`) appended at `PRE,` field 7 with fields 1-5 and the passed bit untouched; the schedule (`predive::kOrder`) is separated from the addresses; planted `PRE,` answer lines in `hw_accept.py --selftest`, mutation-checked in both directions; the reordered run and the 8-field line witnessed on metal (`PRE,2,2,2,2,2,0,3`, fire tail 3/3/0/0) | §1 P20 |
 | **P21** (2026-12-04) | the control task boots with **384 B / 592 B** free on two of four captures and **1908 B** on two others — 384 B is under the firmware's own 512 B shout line (`hw_accept`'s `stk=` row fails that boot) | **closed 2026-12-04: attributed, remedy shipped (owner: raise the stack), metal-witnessed; the floor now carries its holder's name on the beat (`stkslot=`).** Owed: the deepest callee inside the named branches | `tools/bench_bootstack.py` + `env:esp32_bootstack` (watermark-only-falls probe): idle boot floors at 1520 B with no drop after the first 0.4 s, and the deep-boot shape crosses **592 B tagged `aircal:gate`** (0.5 s after the CAL AIR refusal print) and **384 B tagged `predive:record+console`** — a twin run put the same crossing 6 ms after `cal air: saved to flash`. The 1908-vs-384 spread is which command branches a boot ran. Fix: `TASK_STACK_CONTROL_BYTES 6144` in `defaults.h` (one define, reddens a literal at the create site and an undersized value); same driver, same shape, shipping image → **0 shouts, control floor 2440 B** (`logs/airpoint_predive_20261204_stack6144.log`, `logs/bootstack_cmds3_20261204_stack6144.log`). Residual closed the same evening: `stkslot=` appended to HB names the minimum's owner — metal answer **`hud` at 2084 B** beside control's 2440 B (`logs/bootstack_cmds4_20261204_stkslot.log`, name join graded live, 12 checks 0 failures) | §1 P21 |
 | **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04, and the period stretch now attributed to named calls the same day; the lost-window shape stays unobserved** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`). **The stretch half, same evening:** `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` time P21's region tags per control iteration (`span` == HB's `worst=`, `attr` inside named brackets, `unattr` = not running), graded by `tools/bench_cycleprobe.py`; the probe first went **blind** (24-byte name width truncated `cycle:fuse-check+sensorcopy`, 1983 violation lines, zero attribution) and then printed a **false** line (`attr=508ms` over four `=0ms` names, the printer reading a table `step()` had cleared) — both fixed with host tests, 6 mutants reddened (`logs/cycleprobe_fixes_mutation_20261204.log`, exit 0). Metal `logs/cycleprobe_20261204_run5.log`, grade **exit 0**: 524 ms = `predive:record+console=508ms` + `predive:announce=11ms`, 522 ms = `aircal:sample+flash=521ms`, `unattr=0ms` on both, probe max span == HB max `worst=` — the stretch is ControlTask's own LittleFS commits, and the console `printf` every earlier leg suspected is the 11 ms term | §1 P22 |
+| **P23** (2026-12-04) | the bench's `CELL DRIFT` (handset FLAGS bit 2) was lighting on a board whose cells agree to 0.003 bar calibrated: the collapse gate measured each ppO2 step over the **100 ms control cycle** while one ADS channel converts every ~200-450 ms, so a −0.021 bar step (150 counts, a third of the drift band) read as 0.21 bar/s against a 0.15 line and **one sample** took the cell's seat | **closed 2026-12-04: fixed on the owner's option A and metal-witnessed; the "a real collapse still excludes" half is host-witnessed only (§1 P23 owed list)** | rates are now measured on **each cell's own sample boundary** (`Ads1115Bus::lastSampleMs` → `SensorData::cellSampleMs` → `loop.cpp`'s `freshMask` → `voting::update(..., freshMask)`), and a collapse must be **confirmed by 2 consecutive falling fresh samples** (`dropoutSamples = 2`, ~0.4 s); "all cells fell" (hypoxia, an alarm not an exclusion) is judged across `hypoxiaWindowMs = 1200` because round-robin edges never share a cycle. Host **1110/1110**, 8-mutant battery exit 0 byte-identical (`logs/voting_sampling_mutation_20261204.log`) — including the original mis-scale, which the battery's **first version missed** (it matched a case name in a passing run; graders now read only `[FAILED]` lines). Metal: `tools/celldrift_probe.py` (quiet → tighten `CELL_DRIFT_BAR` → restore, one exit code) refuses the pre-fix capture at exit 1 (16/41 `T,` rows with bit 2, 10 exclusions) and passes the new image at exit 0 — 300 s of quiet window, **0 exclusions, 0 bit-2 rows**, spread 0.013/0.014 bar, and exactly one exclusion per run inside the deliberately tightened leg, each answered by a rejoin (`logs/celldrift_postfix_20261204_run{2,3}.log`); 15 fixtures + 11 mutants exit 0 (`logs/celldrift_probe_mutation_20261204.log`), the probe's own first run having reddened on two of its own attribution bugs | §1 P23 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

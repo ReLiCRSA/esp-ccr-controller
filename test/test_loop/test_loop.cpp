@@ -200,6 +200,61 @@ void test_stale_sensors_stop_injection() {
     TEST_ASSERT_TRUE(loop.alarmBits() & (1u << alarms::BIT_SENSOR_STALE));
 }
 
+// Sample edges, not ticks (2026-12-04). The control cycle runs every 100 ms
+// (CONTROL_TASK_PERIOD_MS) while one ADS channel converts every ~300 ms, and the
+// voting layer's collapse/hypoxia gates are per-second rates. If the loop hands
+// that layer "a new sample every tick", three cells sinking 0.02 bar per
+// conversion — 0.067 bar/s, a loop gently coming down — read as 0.2 bar/s
+// vertical collapses, and the machine shouts HYPOXIA and drops cells over a
+// 0.021 bar step, which is what latched the handset's CELL DRIFT bit on metal.
+// SensorData::cellSampleMs is the only thing on this path that says which
+// channels actually converted, so this test is the plumbing's witness: it must
+// stay quiet with the edges reported, and it reddens if the loop stops reporting
+// them (mutation-checked in BENCH.md) or if a single sample becomes a verdict.
+void test_cells_sinking_with_the_loop_are_not_called_collapsing() {
+    Loop loop(benchCfg());
+    uint32_t now = 0;
+    feed(loop, now, 0.40f, 0.0f, 2.0f);            // settle three live cells
+    TEST_ASSERT_EQUAL_UINT8(0b111, loop.vote().activeMask);
+
+    uint32_t stamp[3] = {now, now, now};
+    float held = 0.40f;              // the level the ADC is holding right now
+    bool anyHypoxia = false, anyDropout = false, lostSeat = false;
+    for (int i = 1; i <= 12; ++i) {
+        SensorData sd;
+        const bool conv = (i % 3) == 0;   // all three convert every 3rd tick (300 ms)
+        if (conv) {
+            held -= 0.02f;                // the loop is coming down, gently
+            stamp[0] = stamp[1] = stamp[2] = now + Loop::kTickMs;
+        }
+        // Between conversions the channels hold their last sample: the only
+        // step on this wire is the one that arrived with a new timestamp.
+        for (int ch = 0; ch < 3; ch++) sd.cells[ch] = liveCell(held, i, ch);
+        sd.cellSampleMs[0] = stamp[0];
+        sd.cellSampleMs[1] = stamp[1];
+        sd.cellSampleMs[2] = stamp[2];
+        sd.depthM = 0.0f;
+        sd.pressureValid = true;
+        sd.cellsFresh = true;
+        sd.vbat = VBAT_CELLS * 3.90f;
+        sd.vbatMid = (VBAT_CELLS * 3.90f) / 2.0f;
+        sd.railState = 0;
+        now += Loop::kTickMs;
+        loop.cycle(sd, now);
+        // Graded on EVERY cycle, not the last one: a fault that appears at tick 6
+        // and has healed by tick 12 is still a false alarm the diver was shown.
+        anyHypoxia = anyHypoxia || loop.vote().hypoxiaSuspect;
+        anyDropout = anyDropout || loop.vote().dropoutEvent;
+        lostSeat = lostSeat || (loop.vote().activeMask != 0b111);
+    }
+    TEST_ASSERT_FALSE_MESSAGE(anyHypoxia,
+                              "0.067 bar/s on every cell is a sinking loop, not a collapse");
+    TEST_ASSERT_FALSE_MESSAGE(anyDropout,
+                              "a conversion-rate step is not a vertical collapse");
+    TEST_ASSERT_FALSE_MESSAGE(lostSeat,
+                              "cells that track each other must keep their seats");
+}
+
 // The pin may not stay HIGH for longer than the fuse allows, whatever the
 // logic above the driver asked for — and once it trips, injection stays off
 // until the diver clears it.
@@ -992,6 +1047,7 @@ void test_the_row_written_in_a_failed_vote_holds_the_number_and_marks_it() {
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_stale_sensors_stop_injection);
+    RUN_TEST(test_cells_sinking_with_the_loop_are_not_called_collapsing);
     RUN_TEST(test_enrich_pulses_run_outside_auto_and_cancel_drains);
     RUN_TEST(test_output_fuse_cuts_a_valve_that_will_not_close);
     RUN_TEST(test_auto_refused_until_pre_dive_passes);

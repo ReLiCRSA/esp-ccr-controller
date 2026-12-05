@@ -34,7 +34,29 @@ struct Config {
     float driftBar = 0.05f;      // disagreement threshold
     uint8_t driftWindow = 10;    // consecutive samples before exclusion
     float glitchMaxJump = 0.5f;  // bar per sample: beyond = implausible
+    // Vertical collapse -> sensor fault. MEASURED OVER THE CELL'S OWN SAMPLE
+    // INTERVAL, never the call interval (see Engine::update): on the board the
+    // control cycle is 100 ms (CONTROL_TASK_PERIOD_MS) while one channel converts
+    // every ~200-450 ms (ADS_SLOT_MS 65, round-robin over 3 channels), and
+    // dividing by the cycle made a single ~0.02 bar step look like a 0.2 bar/s
+    // collapse — a healthy cell lost its seat over a step 3x smaller than the
+    // drift band below. Bench, 2026-12-04: cell 1 stepped 0.212 -> 0.191 bar and
+    // the handset's CELL DRIFT bit latched on a board whose cells agree to
+    // 0.003 bar calibrated.
     float dropoutRateBarS = 0.15f; // vertical collapse -> sensor fault
+    // How many CONSECUTIVE falling fresh samples confirm a collapse before the
+    // cell is excluded. 1 = today's old behavior (one sample condemns); 2 was the
+    // owner's call on 2026-12-04: ~0.4 s, fast for a dead channel, immune to a
+    // one-sample step. A cell that steps down ONCE and stays down is caught by
+    // the drift gate within driftWindow cycles instead, so no fault shape is left
+    // unmonitored — only the diagnosis word differs.
+    uint8_t dropoutSamples = 2;
+    // Falls this far apart still count as "all cells falling together" (hypoxia,
+    // an ALARM, not an exclusion). The window exists because the three channels
+    // are sampled round-robin: their fresh edges never land in the same control
+    // cycle, so a synchronous-only test of "together" cannot see a real loop
+    // drop on real metal. One full round of 3 channels + margin.
+    uint16_t hypoxiaWindowMs = 1200;
     // Plausibility floor. Raised from -0.05 on 2026-11-26 (residual #2 of the
     // held-ppO2 batch: three dead galvanic cells reading a PLAUSIBLE value kept
     // the vote alive). What is defensible here is the physics of the cell, not a
@@ -165,8 +187,17 @@ public:
     void setProofExclusion(uint8_t mask) { proofMask_ = static_cast<uint8_t>(mask & present_); }
     uint8_t proofExclusion() const { return proofMask_; }
 
-    // One update per sensor cycle. ppo2[] in bar; dtMs since previous update.
-    Result update(const float ppo2[NCELL], uint32_t dtMs);
+    // One update per CONTROL cycle. ppo2[] in bar; dtMs since the previous call.
+    // `freshMask`: bit i set when channel i produced a NEW conversion since the
+    // last call. It is not decoration — it is what makes the rate gates mean
+    // what their numbers say. Measured per call, a ppO2 step is divided by the
+    // control cycle (100 ms) no matter how often the channel actually converted
+    // (~200-450 ms here), so a step of 0.015 bar — a third of the drift band —
+    // already reads as a 0.15 bar/s collapse. With the mask, each cell's slope
+    // is measured over that cell's own sample interval. Defaulted to "everything
+    // fresh" so a caller with no sample timestamps (sim, tests) keeps the old
+    // synchronous reading rather than silently never measuring a slope at all.
+    Result update(const float ppo2[NCELL], uint32_t dtMs, uint8_t freshMask = 0xFF);
 
     const CellStatus& cell(uint8_t ch) const { return st_[ch]; }
 
@@ -220,6 +251,14 @@ private:
     uint8_t bar_[NCELL] = {BAR_NONE, BAR_NONE, BAR_NONE};
     // Sustained implausibility: consecutive rejected samples per cell.
     uint8_t implausibleStrikes_[NCELL] = {0, 0, 0};
+    // Rate gates measured on sample boundaries (see update()): the ms since this
+    // cell's last counted sample, the consecutive falling samples that confirm a
+    // collapse, and the clock time of that cell's most recent falling sample
+    // (0 = none standing) for the "falling together" test.
+    uint32_t sampleAgeMs_[NCELL] = {0, 0, 0};
+    uint8_t fallStrikes_[NCELL] = {0, 0, 0};
+    uint32_t lastFallMs_[NCELL] = {0, 0, 0};
+    uint32_t clockMs_ = 0;   // engine-relative time, advanced by dtMs
     // Frozen-reading detection: the BAND ([min,max] since the last break) of
     // consecutive fresh plausible readings per cell, and how many samples that
     // band has held. A band of cfg_.stuckWindow samples inside eps bar = frozen

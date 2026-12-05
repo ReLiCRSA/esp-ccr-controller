@@ -249,7 +249,24 @@ State Loop::cycle(const SensorData& in, uint32_t nowMs) {
     //     nobody dosed is not evidence about the cell.
     voting_.setSampleSourceLive(in.cellsFresh);
     voting_.notePulses(injector_.pulsesTotal());
-    vote_ = voting_.update(cellBar_, dt);
+    // Which channels produced a NEW conversion since the previous cycle. The
+    // engine cannot see this by comparing values: a steady channel and a channel
+    // the ADC has not re-sampled look identical, and only one of them is evidence
+    // about a RATE. Without it, the control layer's 100 ms cycle became the
+    // denominator of a per-second threshold and a 0.015 bar step condemned a cell
+    // (voting.cpp, 2026-12-04).
+    uint8_t freshMask;
+    if (in.cellSampleMs[0] == 0 && in.cellSampleMs[1] == 0 && in.cellSampleMs[2] == 0)
+        freshMask = 0xFF;   // caller has no sample clock (sim, host tests): every
+                            // tick carries a sample, exactly the old reading
+    else {
+        freshMask = 0;
+        for (int i = 0; i < 3; i++)
+            if (in.cellSampleMs[i] != lastSampleMs_[i]) freshMask |= (1u << i);
+    }
+    for (int i = 0; i < 3; i++)
+        if (in.cellSampleMs[i] != 0) lastSampleMs_[i] = in.cellSampleMs[i];
+    vote_ = voting_.update(cellBar_, dt, freshMask);
     haveVote_ = vote_.mode != voting::Mode::FAILED;
 
     // ---- 2b. the ppO2 the diver is shown ----------------------------------

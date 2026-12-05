@@ -3051,7 +3051,14 @@ Three owner rulings landed together; each carries its own witness.
       `dropoutRateBarS` = 0.15 bar/s**. **HYPOXIA was not raised** (`al` never gained
       `0x200`); the `al=0x0004` CELL_DRIFT live around the apply was raised *before* it,
       by cell 2 wandering 1622 → 1589 → 1624 counts, and self-cleared
-      (`logs/calair_step_measure_20261203.log`). A second, untouched 110 s boot capture
+      (`logs/calair_step_measure_20261203.log`). **Re-based 2026-12-04 (§1 P23):** that
+      100 ms denominator *was* the defect — the gate now divides each cell's fall by that
+      cell's own sample interval (~200-450 ms round-robin) and requires two consecutive
+      falling samples, so the numbers above stay as the capture while the "against 0.15"
+      comparison no longer describes the shipped rule; and the CELL_DRIFT this paragraph
+      blamed on cell 2 wandering 33 counts cannot have come from that wander (0.0046 bar
+      over 100 ms is 0.046 bar/s, under the line even then).
+      A second, untouched 110 s boot capture
       shows the boot-time `FLAGS0x08` (bit 3, sensor class, not hypoxia) self-clearing at
       t+1.8 s → t+3.3 s and a CELL_DRIFT episode self-clearing at t+69 → t+107 s
       (`logs/boot_hypoxia_watch_20261203.log`) — the transient states behave as the
@@ -3542,6 +3549,76 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       has not run since the edit. It runs in the first web leg the Wi-Fi allows. No
       `CAL AIR CLEAR` button was added to the page: the verb is destructive and the handset
       carries it; that is an owner call, not an omission to paper over.
+
+## 2026-12-04 late night — the `CELL DRIFT` on the wire was a units error: the voting layer's rate gates needed sample boundaries
+
+The bench has been showing handset bit 2 (`CELL DRIFT`) while its own calibration line said the
+three cells agreed to 0.003 bar. §1 P23 (docs/REVIEW.md) carries the finding, the owner's ruling
+and what stays owed; this section is the leg: how to run it and what it printed.
+
+- [x] **Host gate: `pio test -e native -e native_o2` → 1110/1110, exit 0** (+9 cases over the
+      1092 of the CAL AIR CLEAR leg: 8 in `test/test_voting`, 1 in `test/test_loop`;
+      `/tmp/opencode/hostgate_votingfix3.out`). The new shape is a third argument to
+      `voting::Engine::update()`: `freshMask`, which channels converted since the last cycle.
+      `0xFF` is the default, so a caller with no sample clock keeps the old synchronous reading.
+- [x] **Mutation battery for the voting change: 8 mutants, exit 0**, restores byte-identical
+      (`logs/voting_sampling_mutation_20261204.log`, script `/tmp/opencode/mutate_voting.py`,
+      `applied=` asserted per mutant). Each mutant and the named case it reddens:
+      slope divided by the control cycle again — **the original defect** — 2 cases; persistence
+      removed (one sample condemns) 6; loop stops reporting sample edges 1; hypoxia claim never
+      refuted 1; hypoxia claim never ages out 1; collapse gate removed 13; hypoxia path removed
+      9; hypoxia judged only inside one cycle 3.
+- [x] **Two grader defects found while building that battery, both closed.** (1) It graded
+      "expected case named" by searching the *whole* runner output for the case name — a name
+      also appears in a passing run — so the first mutant, the mis-scale itself, was reported
+      caught while the suite was green. Grading now reads only `[FAILED]` lines, and the mutant
+      reddens 2 named cases. (2) `test_cells_sinking_with_the_loop_are_not_called_collapsing`
+      first asserted on the **last** cycle's `Result`; a false collapse at tick 6 that healed by
+      tick 12 passed it. It now accumulates across every cycle. A test that samples the end of a
+      sequence is not a witness of the sequence — same lesson as the near-miss watch windows.
+- [x] **New bench tool `tools/celldrift_probe.py`** (handset port, three legs, one exit code):
+      `--handset PORT --window 90 --settle-window 30`
+      1. **quiet** — no `E,<t>,5,<cell>` row and no `T,` row with FLAGS bit 2, and the window
+         must actually carry `T,` rows (an empty capture is not a quiet board);
+      2. **tighten** — `SET CELL_DRIFT_BAR=0.010`, read it back (a value that a `SET` refused
+         must never be the one running), and the alarm path must be seen **alive**: with the band
+         under the real spread a cell is excluded or bit 2 goes up. A flag that cannot light is
+         a dead instrument, not a quiet board, so this leg failing is a finding by itself;
+      3. **restore** — `SET CELL_DRIFT_BAR=0.050`, read back, every exclusion answered by an
+         `E,<t>,6,<cell>` (folded over the whole session, because the bridge queues `E,` rows and
+         a cell that rejoins early leaves nothing for the last window), and bit 2 clear.
+      `--replay FILE` grades a capture instead of a port; `--selftest` is **15 fixtures, exit 0**;
+      its own mutation battery is **11 mutants, exit 0**, byte-identical
+      (`logs/celldrift_probe_mutation_20261204.log`, `/tmp/opencode/mutate_celldrift.py`), and
+      its baseline includes the negative half: replaying `logs/accept_20261204_230348_handset.log`
+      (the 23:03 pre-fix bytes: 41 `T,` rows, **16 with bit 2**, 10 exclusions, 11 rejoins,
+      spread 0.002..0.017) must exit non-zero.
+- [x] **Metal, on the flashed image** (`pio run -e esp32 -t upload`, upload gate clean):
+      `logs/celldrift_postfix_20261204_run2.log` and `_run3.log` **exit 0**. Quiet windows
+      120 s and 90 s: **0 exclusions, 0 bit-2 rows**, worst calibrated spread **0.013 / 0.014
+      bar** (the same bench that stepped cell 1 by 0.021 bar before the fix). One exclusion per
+      run, and it lands inside the tightened leg: `>> SET CELL_DRIFT_BAR=0.010` → `E,1125,5,0`
+      in that leg's own read window; the restore brings the cell back (`E,1160,6,0`) and the band
+      reads back **0.050** at the end of every run, so nothing is left seeded (§ bench-seed rule).
+      `run1` exited 1 on the probe's own pairing bug, not on the board — the pairing fix and the
+      `>> cmd` marker ordering above are that leg's output.
+- [ ] **Owed from this leg.** (a) The positive half on metal: a *real* vertical collapse —
+      starved, shorted or unplugged cell — still costing the seat ~0.4 s later. Host-only today
+      (`test_confirmed_collapse_over_real_sample_intervals_excludes`); needs the gas /
+      starved-cell rig. (b) A genuine all-cell loop drop on metal, which is what
+      `hypoxiaWindowMs` exists for: host-shaped so far (staggered-edge case + window-0 mutant).
+      (c) The ~0.4 s detection cost of `dropoutSamples = 2` is arithmetic from the measured
+      ~300 ms channel cadence, not metered. (d) The probe's live-path exit aggregation and its
+      `--drain` are not fixture-witnessed. (e) `CELL_DRIFT_BAR` is a settings knob the probe
+      moves and restores; if a future leg wants the alarm leg witnessed on a *wide* spread, it
+      needs cells that disagree, i.e. a fitted suspect cell — the same part the P19 under-floor
+      refusal leg needs.
+- [ ] **Process hazard this session hit, worth keeping:** a mutation battery restores its
+      backup copy of the file it mutates (`shutil.copy(BAK, TOOL)`). If anything edits that file
+      *while the battery runs in the background*, the battery's restore silently reverts those
+      edits. It cost the `hw_accept.py` pre-dive grader work of this same session (found when
+      `--selftest`'s fixture count dropped); the battery's own `--selftest`/battery run stays
+      valid, it just cannot be interleaved with edits to the file it holds.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

@@ -77,6 +77,17 @@ struct SensorData {
     /// integrate).
     bool pressureValid = true;            // pressure bus healthy: depthM believed
     bool cellsFresh = true;               // ADC readings are not stale
+    /// When each channel's LAST conversion was taken, in the same clock as the
+    /// `nowMs` handed to step() — 0 = never. This is not a freshness flag: it is
+    /// what lets the control layer tell "a new number arrived" from "the same
+    /// number, again". The voting layer's rate gates need that distinction, and
+    /// nothing else in this struct carries it: `cellsFresh` is a staleness flag
+    /// for the whole chain (BIT_SENSOR_STALE), and a channel can be perfectly
+    /// fresh and still not have converted since the last tick.
+    /// Filled from Ads1115Bus::lastSampleMs(); leave it 0 to say "the caller has
+    /// no sample timing" — the loop then treats every tick as a new sample,
+    /// which is what the simulator and the host tests do (see loop.cpp).
+    uint32_t cellSampleMs[3] = {0, 0, 0};
     // Last on purpose (the same rule as predive::Inputs::vbatMid): 12.0 is not a
     // plausible 1S pack, and an input left at its default must fail closed.
     float vbat = VBAT_MIN_V + 0.5f;
@@ -417,6 +428,9 @@ private:
     float vbat_ = 0.0f;  // last sample seen: telemetry, never a control input
     float spTarget_ = 0.0f;
     uint32_t lastCycleMs_ = 0;
+    // Last conversion timestamp seen per channel (SensorData::cellSampleMs): the
+    // edge, not the age. 0 = never seen one from this caller.
+    uint32_t lastSampleMs_[3] = {0, 0, 0};
     bool cycleSeen_ = false;
 
     // scripted pulse-and-check cell test: runs at the pre-dive INJECT step,

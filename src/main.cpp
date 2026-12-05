@@ -1193,12 +1193,41 @@ static void controlTask(void*) {
 #if VRAIL_SENSE
         if (g_rail.fireWindowOpen()) {
             g_rail.fireSample(analogReadMilliVolts(PIN_VRAIL_SENSE));
+#ifdef CYCLEPROBE
+            // The drive-window reads, metered on the probe image too: without
+            // them the decay leg cannot line up the last sample DURING a fire
+            // with the first sweep after it.
+            Serial.printf("cp fire_sample: node=%d mV t=%u ms state=%d\n",
+                          analogReadMilliVolts(PIN_VRAIL_SENSE), (unsigned)now,
+                          g_rail.state());
+#endif
         } else {
             static uint32_t s_railSweepMs = 0;
+            static uint32_t s_railMeterMs = 0;   // probe print cadence only
             if (now - s_railSweepMs >= 1000) {
+                // The shipping diagnostic look, unchanged on both images: one
+                // undriven sample per second feeds the stuck check. (P24's
+                // decay question was first metered at a 200 ms sweep on the
+                // probe image; that changed the check's clock, so the sweep
+                // rate was reverted and the NODE — not the check — is what the
+                // probe now prints more often. BENCH.md 2026-12-05.)
                 s_railSweepMs = now;
                 g_rail.noteUndriven(analogReadMilliVolts(PIN_VRAIL_SENSE));
             }
+#ifdef CYCLEPROBE
+            if (now - s_railMeterMs >= 200) {
+                s_railMeterMs = now;
+                // The decay leg's meter, probe image only (P24): the node's
+                // own millivolts at 5 Hz plus the latch counter approaching
+                // its threshold. Printed, never fed to noteUndriven — the
+                // state machine keeps the shipping 1 s clock on this build
+                // too, so probe verdicts stay comparable to release ones.
+                Serial.printf("cp rail_sweep: node=%d mV t=%u ms stuck=%u state=%d\n",
+                              analogReadMilliVolts(PIN_VRAIL_SENSE), (unsigned)now,
+                              (unsigned)g_rail.stuckRuns(),
+                              g_rail.state());
+            }
+#endif
         }
 #endif
 

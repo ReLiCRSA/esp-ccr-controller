@@ -137,6 +137,10 @@ public:
     bool implausible() const { return aboveBand(); }
     bool fireMissSeen() const { return miss_; }
     bool stuckHigh() const { return stuck_; }
+    /// The consecutive-undriven-samples counter behind the write-once latch —
+    /// published so a probe run can watch the latch APPROACH (P24's decay half
+    /// is metered against the sample interval, not the verdict). Read-only.
+    uint8_t stuckRuns() const { return stuckRun_; }
     bool overVolts() const { return overVolt_; }
     uint16_t fires() const { return fires_; }      // windows actually judged
     uint16_t fireMisses() const { return misses_; }

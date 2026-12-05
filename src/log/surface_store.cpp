@@ -5,6 +5,8 @@
 
 #include <LittleFS.h>
 
+#include "util/cycleprobe.h"   // CYCLEPROBE_ACT: no-op unless -DCYCLEPROBE (env:esp32_cycleprobe)
+
 namespace {
 
 constexpr size_t kStride = logfmt::SURFACE_RECORD_SIZE;
@@ -99,15 +101,23 @@ bool SurfaceStore::compact(int drop) {
 }
 
 bool SurfaceStore::append(logfmt::SurfaceRecord& r) {
+    // §1 P25 Leg 1 (2026-12-05): on a full ring every append is a `count()`
+    // scan plus, when it says the ring is full, a 255-record rewrite through
+    // /surface.tmp — all of it inside the log lock the control task holds.
+    // These brackets separate the three costs on the probe image only; the
+    // shipping build compiles them to nothing.
+    CYCLEPROBE_ACT("surf:store-count");
     const int held = count();
     const int drop = logfmt::compactSurface(held, kMaxRecords);
     if (drop > 0) {
+        CYCLEPROBE_ACT("surf:store-compaction");
         if (compact(drop)) compactions_++;
         else
             Serial.printf("surface: compaction failed, log grows past %d for now\n",
                           kMaxRecords);
     }
 
+    CYCLEPROBE_ACT("surf:store-write");
     r.seq = lastSeq() + 1u;   // the file is the only durable counter
     if (r.seq > logfmt::SEQ_MAX) r.seq = logfmt::SEQ_MAX;
 
@@ -118,6 +128,7 @@ bool SurfaceStore::append(logfmt::SurfaceRecord& r) {
     const bool ok = f.write(buf, sizeof(buf)) == (int)sizeof(buf);
     f.flush();      // per record, as for the dive files: a reset costs this row only
     f.close();
+    CYCLEPROBE_ACT("surf:store-return");
     return ok;
 }
 

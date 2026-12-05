@@ -2015,10 +2015,16 @@ static void controlTask(void*) {
             // key the bench proves console↔file agreement on, and the seq only
             // exists once the store stamps it, so the announce rides the write.
             logfmt::SurfaceRecord landedSurf{};
+            // §1 P25 Leg 1: the zero-wait retry is where a DEFERRED verdict
+            // actually lands — and lands EXPENSIVE when the ring is full. On
+            // the probe image this bracket (closed by `cycle:tail`) holds the
+            // lock attempt plus the store's own tagged internals.
+            CYCLEPROBE_ACT("surf:retry+lock");
             if (comms::surfaceRetryPending(landedSurf))
                 Serial.printf("surface: record %lu id %u (delayed write)\n",
                               (unsigned long)landedSurf.seq,
                               static_cast<unsigned>(landedSurf.id));
+            CYCLEPROBE_ACT("cycle:tail");
             if (now - lastSnapMs >= DIVE_SNAPSHOT_GRID_MS) {
                 lastSnapMs = now;
                 // The grid row is filled from the plan computed HERE, now:

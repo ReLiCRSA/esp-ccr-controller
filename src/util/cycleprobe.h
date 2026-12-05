@@ -62,7 +62,7 @@
 
 namespace cycleprobe {
 
-constexpr int kMaxRegions = 24;      // distinct region tags in one boot. main.cpp
+constexpr int kMaxRegions = 32;      // distinct region tags in one boot. main.cpp
                                      // carries 17 of them today and
                                      // test/test_cycleprobe fails when the vocabulary
                                      // outgrows this table: a full table REPORTS and

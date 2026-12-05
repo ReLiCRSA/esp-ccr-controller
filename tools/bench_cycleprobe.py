@@ -81,7 +81,7 @@ class Capture:
         self.other = []
 
 
-PREFIX = re.compile(r"^\[(?:con|hs)[^\]]*\]\s*")
+PREFIX = re.compile(r"^\[(?:con|hs)[^\]]*\]\s*|^\[\s*\d+(?:\.\d+)?s\]\s*")
 
 
 def parse(text):
@@ -314,6 +314,15 @@ def selftest():
     pf = _names(grade_text(prefixed))
     expect("a stamped capture (every line carries [con t+..]) grades the same as a raw one",
            all(pf.values()), str([n for n in pf if not pf[n]]))
+
+    # The acceptance battery's own *_watch.log stamps lines `[  42.29s]` —
+    # the 2026-12-05 P25 leg feeds exactly that shape and must not read as an
+    # empty capture (an empty capture used to be graded by 6 reds BEHIND a
+    # pipe, where the shell reported the tail's exit code, not the grader's).
+    acc = "\n".join(f"[{n * 2.1:7.2f}s] {l}" for n, l in enumerate(ATTR_CODE.split("\n")))
+    af = _names(grade_text(acc))
+    expect("the battery's `[  42.29s]` watch shape grades the same as a raw one",
+           all(af.values()), str([n for n in af if not af[n]]))
 
     plant("an empty capture (the vacuous-pass trap)",
           "HB st=0 worst=40 stk=2084\n", "A the probe announced itself")

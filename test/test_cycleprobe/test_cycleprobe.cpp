@@ -268,15 +268,28 @@ void test_the_region_table_holds_the_whole_vocabulary() {
     TEST_ASSERT_MESSAGE(dev.find("cycle:probe-print") != std::string::npos,
                         "the device half no longer brackets its own print");
     std::vector<std::string> tags{"cycle:probe-print"};
-    size_t at = std::string::npos;
-    while ((at = main.find("CYCLEPROBE_ACT(\"", at + 1)) != std::string::npos) {
-        const size_t end = main.find("\")", at);
-        if (end == std::string::npos) break;
-        const std::string tag = main.substr(at + 16, end - at - 16);
-        bool seen = false;
-        for (const auto& t : tags)
-            if (t == tag) { seen = true; break; }
-        if (!seen) tags.push_back(tag);
+    // The 2026-12-05 P25 leg tagged the surface append path where it actually
+    // lives — session_wiring.cpp's seams and surface_store.cpp's internals —
+    // so the vocabulary test scans every file that states tags, not main.cpp
+    // alone. A tag outside main.cpp would overflow the table unnoticed
+    // otherwise, and an overflowing probe reports instead of attributing.
+    const char* tagged[] = {"src/main.cpp", "src/comms/session_wiring.cpp",
+                            "src/log/surface_store.cpp"};
+    for (const char* file : tagged) {
+        const std::string src = (std::string(file) == "src/main.cpp")
+                                    ? main : readFile(file);
+        TEST_ASSERT_MESSAGE(!src.empty(),
+                            (std::string("cannot read ") + file).c_str());
+        size_t at = std::string::npos;
+        while ((at = src.find("CYCLEPROBE_ACT(\"", at + 1)) != std::string::npos) {
+            const size_t end = src.find("\")", at);
+            if (end == std::string::npos) break;
+            const std::string tag = src.substr(at + 16, end - at - 16);
+            bool seen = false;
+            for (const auto& t : tags)
+                if (t == tag) { seen = true; break; }
+            if (!seen) tags.push_back(tag);
+        }
     }
     TEST_ASSERT_MESSAGE(static_cast<int>(tags.size()) <= cycleprobe::kMaxRegions,
                         (std::string("the control task names ") + std::to_string(tags.size())

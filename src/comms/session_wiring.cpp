@@ -38,6 +38,7 @@
 #include "comms/nvs_store.h"
 #include "comms/session.h"
 #include "comms/settings_apply.h"
+#include "util/cycleprobe.h"   // CYCLEPROBE_ACT: no-op unless -DCYCLEPROBE (env:esp32_cycleprobe)
 #include "comms/wallclock.h"
 #include "comms/web_server.h"
 #include "config/defaults.h"
@@ -533,6 +534,15 @@ uint32_t diveLogSkippedRows() { return g_gridGate.lostRows(); }
 // ---- control-task surface records: same shape (CAL AIR / pre-dive edges) ---
 
 SurfAppend surfaceLogAppendBounded(logfmt::SurfaceRecord& r) {
+    // Leg 1 of §1 P25's evidence chain (2026-12-05): a full-ring append is a
+    // `count()` scan plus a 255-record rewrite, inside the log lock, ON the
+    // control task — and the evening's runs paired each new `surfskip=1` with
+    // a three-digit control `worst=` (431/463/562 ms) without naming the owner
+    // of that span. These brackets name it on the probe image and vanish from
+    // the shipping one. The bracket named by `surf:append-tail` is NOT the
+    // append measured: it is the closing mark, everything after the seam until
+    // the next tag.
+    CYCLEPROBE_ACT("surf:append+lock");
     if (g_surfPendingDue) g_surfLost++;  // a record displaced is a record lost
     r.epoch = wallclock::epoch(g_clock, millis());
     r.flags = (g_clock.source == wallclock::CARRIED)
@@ -549,9 +559,11 @@ SurfAppend surfaceLogAppendBounded(logfmt::SurfaceRecord& r) {
             // the bench uses to prove the console and the file say the same
             // thing. Printing the caller's pre-append record says `record 0`.
             r = g_surfPending;
+            CYCLEPROBE_ACT("surf:append-tail");
             return SURF_WRITTEN;
         }
     }
+    CYCLEPROBE_ACT("surf:append-tail");
     return SURF_BUSY;  // pending stands; retried with a zero wait every cycle
 }
 

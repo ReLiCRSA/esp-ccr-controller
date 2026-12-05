@@ -3658,8 +3658,12 @@ had already leaned on it: §1 P22's metal
 paragraph and BENCH's `rblind=` leg both named `rmax=3155` as the reason that leg's
 pre-dive stopped at step 2's rail-rating refusal — both now say what it actually was, a
 mis-installed divider. Consequence for §1 P9: the rail **HIGH-side judgement is not
-metal-witnessed**. It stays graded where it is graded — `test_sim` S8 and the grader
-mutations — and its metal witness still has to come from a real over-volt or a
+metal-witnessed**. Its only witness is the host test
+`test_overvolt_window_is_a_divider_fault` (`test/test_battery/test_battery.cpp:298`:
+the ceiling must stay derived from the coil's rated 12 V, a window at ceiling +1 mV must
+give `Rail::kOverVolt`, and that window must **not** be counted as a fire miss) —
+`test_sim` S8 is the dead-boost/`kFireMiss` chain, a different half — and the metal side
+still has to come from a real over-volt or a
 starved-node condition on a correctly fitted divider.
 
 The code fact behind that refusal is sound and unchanged: `VRAIL_OVERVOLT_MAX_MV`

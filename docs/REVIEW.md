@@ -937,6 +937,20 @@ coil, so an open lead or shorted coil still passes. If the low-pack run trips at
 800, the constant moves, not the alarm shape.
 
 
+**Divider legs metered — 2026-12-05, owner, multimeter.** The owed item above that asks
+for "the per-leg resistor meter" is answered: **both** divider pairs, the coil rail's
+and the pack's, metered OK on the bench. Two consequences, recorded in full in BENCH.md's
+2026-12-05 section: the `legs not metered yet` caveat at `include/config/defaults.h` is
+retired, and so is the escape hatch it was guarding — a divider that cannot be blamed
+makes `railstate=2` with `rmax=3155` (38 beats across `logs/airpoint_predive_20261204_rblind.log`,
+`..._stack6144.log`, `..._stkslot.log`) a **node** reading of ≈34.7 V, which metal-witnesses
+the over-volt judgement (`VRAIL_OVERVOLT_MAX_MV` = 1255 mV at the pin) on the shipping
+image rather than only in `test_sim` S8. P9's remaining debt is unchanged in kind — the
+starved-boost fault side, the metered node under a pulse, the boost's no-load output, the
+300 ms pack-terminal sag — plus one question this metering created: is ~34.7 V what the
+coil is actually fed, or was the coil absent while the boost ran unloaded?
+
+
 ### P10 — a bus error line the bench cannot attribute, and an observation that does not exist — **closed, 2026-12-02: the healthy-24 h count came back zero**
 
 The console prints `requestFrom(): i2cWriteReadNonStop returned Error -1`. The line names

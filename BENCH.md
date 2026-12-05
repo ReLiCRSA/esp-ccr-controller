@@ -3627,6 +3627,57 @@ and what stays owed; this section is the leg: how to run it and what it printed.
       `--selftest`'s fixture count dropped); the battery's own `--selftest`/battery run stays
       valid, it just cannot be interleaved with edits to the file it holds.
 
+## 2026-12-05 — both divider pairs metered with a DMM, and what that makes the impossible readings
+
+The owner metered **both** divider resistor pairs on the bench with a multimeter — the
+coil-rail divider on GPIO39 and the pack-sense divider — and reports them OK. That
+retires the standing caveat at `include/config/defaults.h` (`VRAIL_DIVIDER_RATIO
+… legs not metered yet`), and it retires it in a specific direction: a divider that
+is not lying means an impossible reading is a **node** event or a **supply** event,
+not a scale error. What the check covers is two resistors. It does not cover the
+ADC's own gain, the 142 mV idle floor on the rail pin, or the node itself, and no
+ohm values were recorded — the pair was called good against its markings, which is
+well inside the ±15 % band these judgements use.
+
+**Side effect the meter did not ask for: the rail HIGH-side judgement is now
+metal-witnessed.** Re-reading today's three pre-dive captures
+(`logs/airpoint_predive_20261204_rblind.log`, `..._stack6144.log`,
+`..._stkslot.log`): 38 HB beats carry `railstate=2` with `rmax=3155`, and 28 carry
+`railstate=0`. `VRAIL_OVERVOLT_MAX_MV` derives to **1255 mV at the pin**
+(13.8 V ÷ 11:1, from the same rated 12 V as the band), so 3155 clears it by 2.5× and
+`railstate=2` is `Rail::kOverVolt` — the shipping image saw the over-volt state and
+published it, on metal, not only in `test_sim` S8. At a metered 11:1 that peak is
+**≈34.7 V at the boost output node**. Two readings of that number are still open and
+they are not the same fault: a boost module set ~35 V with no load on it, or a
+ringing/open-load event — the coil's connected state during those 2026-12-04 runs is
+not written anywhere in the captures. Distinguishing them needs the meter on the node
+(idle, then during `TEST CELLS`), which is the leg §1 P9 already owes for the
+no-load output figure.
+
+**Fail-closed on an absent pack, seen live.** The bench is currently fed from the
+rail side with the pack unplugged, and a read-only capture
+(`logs/railwire_20261205_console.log`, plus a 30 s console read) shows `vbat=21.14`
+steady, `batlow=1`, `al=0x0010` — bit 4 `BIT_BATTERY`. The upper gate is
+`VBAT_IMPLAUSIBLE_V` = `VBAT_CELLS × VBAT_CELL_IMPLAUSIBLE_V` = **4.60 V** at the
+shipped `VBAT_CELLS=1` (defaults.h:120), so 21.14 V is refused as a reading rather
+than believed as a
+well-charged pack: the exact `vbat=34.7` shape from §1 P1, caught. Earlier captures
+the same bench produced (`logs/accept_20261204_230348_console.log`, pack fitted) read
+`vbat=4.04–4.06` with `batlow=0`, so nothing in the sense path drifted — the pack left.
+
+**Bench consequence, recorded so a red run is not misread:** with the pack unplugged
+the pre-dive BATTERY step cannot PASS, so no dive-creating C2 leg (surface record,
+dive file, `--predive` PASS side) can be green on this physical state. Re-run those
+with the pack back on. The rail side is not the thing failing: one `TEST CELLS` on
+today's image ends with `railstate=0 … rfires=3 rmiss=0 rmax=895 rblind=0` on the beat
+(a companion beat shows `rfires=1 rmax=908`), so every commanded window reached the
+800 mV line while the pack judgement was refusing.
+
+**Still not proven here:** whether ~34.7 V is what the coil actually sees, what the
+boost puts out with no load, the starved-boost fault side of §1 P9
+(`railstate=1 rmiss>0` while `vbat` stays healthy), and the ADC gain/floor question
+a resistor meter cannot answer.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

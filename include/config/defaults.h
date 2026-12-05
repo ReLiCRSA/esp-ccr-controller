@@ -261,7 +261,12 @@
 // ~3.1 V usable top of the default 11 dB attenuation: a 12 V rail occupies the
 // middle of the range instead of its edge, which is where a sense node that has
 // fallen open can still be told apart from a rail that has really over-volted.
-#define VRAIL_DIVIDER_RATIO                 11.0f   // (100k/10k + 1) — nominal, legs not metered yet
+// The legs are metered now: the owner checked BOTH divider pairs (this one and the
+// pack's) with a DMM on 2026-12-05 and reports them OK, so the scale is no longer
+// the suspect when a rail reading looks impossible (BENCH.md 2026-12-05). The ohm
+// values were not written down, and the check covers two resistors only — not the
+// ADC's own gain, not the VRAIL_ADC_FLOOR_MV idle offset, not the node itself.
+#define VRAIL_DIVIDER_RATIO                 11.0f   // (100k/10k + 1) — pairs metered OK, 2026-12-05
 #define VRAIL_CAL                           1.00f   // trim with the pack divider, on the meter
 
 // A window peak above the coil's rating is not a strong rail: it is the divider's

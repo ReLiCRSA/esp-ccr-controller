@@ -244,8 +244,12 @@
 //
 // That 200 ms figure is owed a re-meter on the current rig: on 2026-12-05 this
 // verdict latched for the first time on metal, four seconds into a round of 800 ms
-// pulses, and nothing clears `stuck_` — so the latch, the decay time, and whether
-// the sample landed in a drive gap are §1 P24's open questions, not settled here.
+// pulses, and nothing clears `stuck_` — so the decay time and whether the sample
+// landed in a drive gap are §1 P24's open questions, not settled here. What the
+// same day DID witness is the quiet case: a fresh boot watched 355 s with nothing
+// commanded held `railstate=0` through roughly 355 undriven sweeps
+// (logs/railidle_20261205_console.log, BENCH.md), so this debounce is not firing on
+// ADC noise at idle and the standing-rail explanation is out.
 #define VRAIL_STUCK_SAMPLES                 2
 
 // How many clean windows retire a witnessed fire-miss. One sag-shaped window on a

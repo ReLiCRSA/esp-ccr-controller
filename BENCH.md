@@ -3671,12 +3671,27 @@ derives to **1255 mV at the pin** (13.8 V ÷ 11:1, from the same rated 12 V as t
 band), so any window peak above 1255 publishes `railstate=2` (`Rail::kOverVolt`). What
 was wrong is the input, not the judgement.
 
-**The supply arrangement on this bench right now, written down because the docs
-assumed otherwise:** the rail is fed **from the bench supply, not from the pack**
-(owner, 2026-12-05) — the pack is unplugged. So rail readings in this state say
-nothing about the pack, and §1 P9's chain (`pack → boost → coil`) is not the circuit
-currently metered: any P9 leg that asks what the pack does under a pulse needs the
-pack back in circuit.
+**The supply arrangement on this bench, written down because the docs assumed otherwise**
+(and restated the same day, because the first version of it was wrong): the owner states the
+coil rail comes **through the boost and the injection relay** — there is no separate bench feed
+to the rail. What is *not* recorded is what feeds the boost's input: the earlier note here said
+"the rail is fed from the bench supply, not the pack — the pack is unplugged", and that
+conflates two different physical states the captures show. The captures, by the pack divider's
+own reading:
+
+| capture | HB `vbat` | `batlow` | what that signature means |
+|---|---|---|---|
+| `logs/railwire_20261205_console.log` | 21.14 flat | **1** | pack absent (§1 P1's shape, refused by the ceiling) |
+| `logs/railmeter_20261205_console.log` (fire run 1) | 1.41–4.05 | 0 and 1, moving | a source near 4 V present, sagging under 800 ms pulses |
+| `logs/railmeter_20261205_run2_console.log` (fire run 2) | 3.70–4.06 | **0** throughout | a source near 4 V present, holding |
+| `logs/railidle_20261205_console.log` (idle leg) | 4.05–4.06 | **0** throughout | the same, quiescent |
+
+So the pack-absent witness and the two fire legs are **different wiring states**, and during the
+fire legs something near 4 V was feeding the pack divider and never read the absent signature.
+Until the input is named (real 1S pack vs the bench supply standing in for one), the honest
+reading of a witnessed fire on this bench is "**the node reached ~10 V through the boost and
+relay from whatever is feeding it**" — not "the boost does this off a pack". §1 P9's
+pack-side legs still need the pack named and in circuit.
 
 **Fail-closed on an absent pack, seen live.** With the pack unplugged, a read-only
 capture (`logs/railwire_20261205_console.log`, plus a 30 s console read) shows
@@ -3698,9 +3713,9 @@ with the pack back on. The rail side is not the thing failing: one `TEST CELLS` 
 today's image ends with `railstate=0 … rfires=3 rmiss=0 rmax=895 rblind=0` on the beat
 (a companion beat shows `rfires=1 rmax=908`), so every commanded window reached the
 800 mV line while the pack judgement was refusing. Read that peak for what this state
-is: the rail is on the bench supply, so it says **the supply reached the node**, not
-that the boost does it off the pack — the boost-under-load question stays open with the
-pack out of circuit.
+is: with the pack out of circuit the boost was being fed from the bench supply, so it says
+**the supply reached the node through the boost and the injection relay**, not that the boost
+does it off a pack — the boost-under-load question stays open with the pack out of circuit.
 
 ### The fire leg: driving pulses to pair the meter with `rmax=` (same day)
 
@@ -3778,12 +3793,60 @@ one not:
 
 **Still not proven here:** the actual divider ratio at the fitted node (see above); what
 the rail node sits at, idle and under a pulse, on a correctly fitted divider with the
-pack in circuit; that the boost produces the rail off the pack at all (the pack was out
-of circuit for these legs); the starved-boost fault side of §1 P9
+input known; whether the boost produces the rail off a real pack (what feeds the boost
+input on this bench is unrecorded — the "supply arrangement" note above says the pack was
+unplugged, and the owner's same-day answer that the rail comes through the boost **and the
+injection relay** means that paragraph needs restating once the input is known); the
+starved-boost fault side of §1 P9
 (`railstate=1 rmiss>0` while `vbat` stays healthy) — today's fire-without-rail had
 `vbat` collapsing with it; and the ADC gain/floor question a resistor meter cannot
-answer. Whether `kStuckHigh` is a correct verdict about this rig or a sample landing
-between the pulses of one wide fire is open, and it is §1 P24's question.
+answer.
+
+### The separating leg for §1 P24: a fresh boot, nothing commanded, 355 s (same day)
+
+`logs/railidle_20261205_console.log`, console only — **no command was sent during this leg**,
+so nothing in it can be mistaken for a drive. Ports named first
+(`tools/port_id.py --listen 4` → `/dev/ttyUSB0` is the controller console), no soak logger
+running. The boot itself was started by the console open a few tens of seconds earlier (the
+`port_id` listen window caught `rst:0x1 (POWERON_RESET)`), so the capture begins just after
+the banner; the counters prove the fresh boot rather than a boot line doing it:
+`pulses=0 rfires=0 rmiss=0 rmax=0 rblind=0` with `smp=326` at the first beat.
+
+72 beats, t=3.28 s to t=358.61 s, `smp 326→2669` (2343 sensor samples). Every field the rail
+block publishes stayed flat the whole way:
+
+| field | distinct values in 72 beats |
+|---|---|
+| `pulses` `rfires` `rmiss` `rmax` `rblind` | `0` only |
+| `railstate` | **`0` only** |
+| `al` | `0x0000` only (nothing latched) |
+| `vbat` / `batlow` | 4.05–4.06 / `0` |
+| `stk` (control stack free) | 2076–2124 B, `worst=5/6` |
+
+That is the negative control §1 P24 needed, and it cuts three ways:
+
+- **The node does not sit at drive level while nothing is commanded.** The undriven sweep runs
+  at ≥1 Hz on the control cycle, so roughly 355 `noteUndriven()` samples were taken in this
+  window, and `stuck_` never reached its 2-in-a-row latch. So the rig's rail — fed through the
+  boost and the injection relay, as the owner states — behaves the way `rail.h:117` expects:
+  an idle node at 0 V. The standing-rail / wiring explanation for today's `railstate=4` is now
+  **witnessed against**, and the post-drive sample is the live suspect.
+- **The idle check is not noise-prone at idle.** ~355 sweeps through a floor of 142 mV produced
+  no latch, so a 2-sample debounce is not tripping on ADC wander. Whatever produced the latch
+  today was not bad luck at quiet idle.
+- **`railstate=0` is itself a witness on the fitted divider:** `Rail::state()` returns 0 only
+  when `witnessed()` is true, i.e. GPIO39 produced reads with no drive ever commanded. The
+  pin is wired and producing samples; `kNotSensed` is not falsely quiet on this build.
+
+What this does **not** settle: the node's decay time after a fire (the 200 ms figure quoted
+next to `VRAIL_STUCK_SAMPLES` in `defaults.h` predates the current rig), and therefore whether
+a 1 Hz idle sweep can land on a not-yet-decayed node between the pulses of a wide fire. That
+needs the one-fire decay leg: fire once at 300 ms and once at the 800 ms seed, watch whether
+`4` latches in the following seconds, with a meter at the node to put a number on the slope.
+
+**Still not proven here:** whether the latch of 2026-12-05 can be reproduced deliberately at
+the widest legal pulse, and whether a *correct* verdict (a drive stage that really holds the
+node up after the gate drops) can be told apart from a sampling artifact without a meter.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

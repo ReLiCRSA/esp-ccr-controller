@@ -3613,6 +3613,13 @@ and what stays owed; this section is the leg: how to run it and what it printed.
       moves and restores; if a future leg wants the alarm leg witnessed on a *wide* spread, it
       needs cells that disagree, i.e. a fitted suspect cell — the same part the P19 under-floor
       refusal leg needs.
+- [ ] **Owed again (lost, not skipped): `hw_accept.py`'s pre-dive leg still grades only
+      `PRE,` vs the protocol, so it can PASS a run whose AIR step agreed while the board
+      quietly excluded a cell in the same window. The quiet-vote facts — verdict plus the
+      `T,` cell spread and no `E,<t>,5,<cell>` row — were written this session and were
+      reverted by a background mutation battery's restore (hazard line below), together with
+      their planted answer fixtures. `tools/celldrift_probe.py`'s quiet leg covers the same
+      claim today, standalone; folding it into the battery leg needs the fixtures redone.
 - [ ] **Process hazard this session hit, worth keeping:** a mutation battery restores its
       backup copy of the file it mutates (`shutil.copy(BAK, TOOL)`). If anything edits that file
       *while the battery runs in the background*, the battery's restore silently reverts those

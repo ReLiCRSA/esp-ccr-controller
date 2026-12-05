@@ -119,14 +119,18 @@ tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
                                   # firmware: the leg took a stale warm-up refusal for
                                   # the verdict — see "Calibration honesty" below.)
 tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
-                                  --cal-air --predive --dive-persist   # exit 1: 204 PASS, 1 FAIL,
-                                  # 1 NOT WITNESSED — 2026-12-05, today's image, no
+                                  --cal-air --warmup-gate --predive --dive-persist   # exit 1: 205 PASS, 1 FAIL —
+                                  # 2026-12-05 evening run, today's image, no
                                   # --expect-depth (no squeeze operator at this bench). The one red
                                   # row is board-side, not a grader: `surfskip= == 0` fails at max
                                   # 1 because the surface log's single pending slot is displaced at
                                   # the dive edge and the record lost is the aborted air-calibration
-                                  # verdict — §1 P25, 4 of 4 dive-creating runs. The rest of this
-                                  # line's history: three of the six red rows in the 2026-12-04 run
+                                  # verdict — §1 P25, 7 of 7 dive-creating runs. The morning run of
+                                  # this line ended "1 NOT WITNESSED" (the warm-up refusal half);
+                                  # `--warmup-gate` now carries that half as its own leg and it
+                                  # PASSed on metal at +10.0 s of a leg-owned cold boot (console
+                                  # sentence + CALAIR,3 + E,<t>,7,3 joined in one window).
+                                  # The rest of this line's history: three of the six red rows in the 2026-12-04 run
                                   # were grader arithmetic — a 256-record ring asked for 260 records,
                                   # a verdict joined on "some row of this name anywhere", and a CAL
                                   # AIR check demanding code 2 while the board correctly answered
@@ -135,10 +139,14 @@ tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
                                   # in the dated 2026-12-05 section. Reboot first if a §1 P24
                                   # `railstate=4` is latched: predive refuses on any non-zero
                                   # railState, whatever the rig does.
-tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window/memory/air-calibration graders, no board: 352 cases, exit 0 (re-counted 2026-12-05 — the count had drifted from the 227
+tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window/memory/air-calibration/warmup-gate graders, no board: 361 cases, exit 0 (re-counted 2026-12-05 — the count had drifted from the 227
                                   # taken on 2026-11-29 after §1 P15, exactly the drift this line
                                   # exists to warn about; the additions are the ring-aware surface
-                                  # graders and the CAL AIR console↔wire pairing, both landed today).
+                                  # graders and the CAL AIR console↔wire pairing, both landed today,
+                                  # plus the evening's eight warmup-gate matcher fixtures — honest
+                                  # refusal transcript plus seven planted lies, mutation-checked
+                                  # both directions (constant-only mutant -> 1 failure; byte-
+                                  # identical restore -> 0)).
                                   # Batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read. The 2026-11-29 additions are the four
                                  # memory fields — a beat with no tail, `heapbig > heap`, a floor
                                  # that RISES, a refusal reported clean, a block one byte under the
@@ -3877,6 +3885,76 @@ needs the one-fire decay leg: fire once at 300 ms and once at the 800 ms seed, w
 the widest legal pulse, and whether a *correct* verdict (a drive stage that really holds the
 node up after the gate drops) can be told apart from a sampling artifact without a meter.
 
+### The coil-node decay legs, 300 ms and 800 ms: the node is back at the floor by the first idle look (same day, evening)
+
+The meter this leg needed went into the probe build the same day (`env:esp32_cycleprobe`
+now prints `cp fire_sample:` for every read inside a drive window and `cp rail_sweep:` at
+5 Hz outside it, plus `Rail::stuckRuns()` so the latch counter can be seen approaching its
+threshold). The state machine itself keeps the shipping 1 s `noteUndriven()` clock in the
+probe too — a first cut swept the *check* at 200 ms, which changed the measured behaviour
+rather than only printing it, and was reverted before any number was cited. Probe build,
+never a dive image, same rule as every other CYCLEPROBE print.
+
+Two runs, both cold boots, both fires the pre-dive sequence's own commanded pulses:
+
+* `logs/p24_decay_probe_20261205_193107.log` — shipped width: 18 in-window reads over six
+  drive windows (three samples per window, 200 ms spans — the 100 ms control cycle's own
+  witness of the 300 ms width), peaks 896–931 mV; 727 undriven 5 Hz samples, the first after
+  each window at the 142 mV floor; **zero** undriven reads at or above `VRAIL_FIRE_MIN_MV`
+  (800 mV), `stuck=` never above 0, `railstate=0` in all 33 beats.
+* `logs/p24_decay_probe_20261205_202956.log` — **800 ms** width: 3 drive windows with eight
+  in-window reads each, sample spans 700/701/701 ms — the width is witnessed inside the log,
+  not assumed. The width got there over the wire (`SET INJ_PULSE_MS=800`,
+  `SET INJ_MAX_DUTY=25`): a compile-time seed in `defaults.h` had been built and uploaded
+  first and the bursts came out at 200–300 ms spans anyway, because `settings_apply.cpp:76`
+  overlays the NVS register value over `main.cpp:2200` — the register is what drives the
+  pulses. Both registers were reverted the same day and the revert is witnessed by
+  `GET INJ_PULSE_MS=300` and `GET INJ_MAX_DUTY=10`. In-window peak 922 mV; the last
+  in-window read sits 893 mV at t=82819 ms and the first undriven sample **100 ms later** is
+  142 mV; 740 undriven samples, again zero at or above 800 mV, `stuck=` never above 0.
+
+What that settles: a node at floor **within 100 ms of the window closing, at twice the
+shipped width**, on this rig and supply — so the 1 Hz idle sweep cannot sample a decaying
+fire at either width, and neither a post-drive grace in `noteUndriven()` nor a wider
+`VRAIL_STUCK_SAMPLES` debounce is needed for this decay. The 200 ms figure in `defaults.h`
+(2026-12-03, different supply state) is now re-metered and consistent. What it does not
+settle, and what keeps §1 P24 open: the latch that did happen at t=142.35 s remains a
+sighting whose two tripping readings nobody published, and no leg today reproduced it.
+
+### The C2 battery, evening: the warm-up refusal witnessed by its own leg, and the bench flake that masqueraded as a web fault
+
+`tools/hw_accept.py --expect-web --handset /dev/ttyACM1 --cal-air --warmup-gate --predive
+--dive-persist` — `logs/accept_20261205_200738_*`, exit 1: **205 PASS, 1 FAIL**, and the one
+red row is the §1 P25 `surfskip= == 0` witness kept red on purpose. The warm-up half the
+morning run left as NOT WITNESSED is now the `--warmup-gate` leg and it PASSed on metal:
+the leg resets the controller itself (bridge-held console, EN pulse, boot banner from the
+watcher's stamped copy as the clock witness), asks `CAL AIR` at **+10.0 s** after the banner
+— inside the 30 s gate — and joins three halves in one window: the console sentence
+`cal air: REFUSED - cells still warming up`, `CALAIR,3` (asked with `GET CALAIR`, which is
+where that row lives: the refusal pushes the `E,` event, not a `CALAIR,` row), and the first
+terminal `E,<t>,7,<code>` = **3 at +10.6 s**. The matcher battery (8 fixtures) is mutation-
+checked both directions: a constant-only mutant reddens `--selftest` (1 failure), the
+byte-identical restore returns it to 0 — and a first mutant that also rewrote the fixtures
+was caught passing vacuously and replaced.
+
+Three harness faults and one bench fault died on the way, each witnessed by a failed run:
+the leg read the console while the watcher thread owned the fd (two readers on one port:
+`device reports readiness to read but returned no data`); it assumed the console-open reset
+while dispatch already held the port open (DTR/RTS alone do nothing on this board — ask
+landed 90 s into a live boot, gate legitimately open, `CALAIR,1,0,2,...`); its own reset
+cleared the wall clock the protocol phase had set, which cost the next run's dive its epoch
+stamp, so the leg now restores `TIME SET` before releasing the port. And the 19:48 run's two
+`GET /surface.csv` timeouts were **the §1 P14/P16 PC-side association flake, not the board**:
+the bench had quietly left the AP, and a manual GET after a rejoin answered in 0.24 s.
+`fetch_surface_csv` now runs exactly one association re-arm before grading such a failure —
+web_storm's rule, exit condition a server that ANSWERS, not an nmcli exit code — prints what
+it did into the transcript, and keeps the FAIL if the board still will not answer.
+
+The evening's three dive-creating runs (19:36, 19:48, 20:07) all re-printed the §1 P25 shape:
+two `DEFERRED` within 30 ms, one `(delayed write)` surviving as `id 17`, `surfskip=1` at the
+next beat — and on all three, the beat that first carries the loss also carries a three-digit
+control `worst=` (431, 463, 562 ms). Seven dive-creating runs, seven sightings.
+
 ### The C2 acceptance battery, run on today's image: 204 rows pass, 1 fails, and that 1 is the board's
 
 Ports named first (`tools/port_id.py --listen 4` → `/dev/ttyUSB0` console, `/dev/ttyACM1` handset
@@ -3943,13 +4021,12 @@ rewrites the log. `soak_logger`'s `fs_missing_lines` bucket matches that shape o
 web listing dive files that do not exist) and 23 for `surface.tmp`. So `nofile=` in a soak is "the
 VFS could not open a file", not one kind of event. §1 P25 is where that fingerprint pays.
 
-**Still not witnessed by C2 on this rig:** the warm-up refusal side (`CALAIR,3` + `E,<t>,7,3` — the
-battery reaches `CAL AIR` 35–40 s after its own cold boot, past the 30 s gate, so the refusal is
-unreachable when that row runs; it comes back as an explicit SKIP, never a pass, and is owed by a leg
-that asks **inside** the gate); the pre-dive PASS side (this boot ends at `pre_dive_fail value 5`,
+**Still not witnessed by C2 on this rig:** the pre-dive PASS side (this boot ends at `pre_dive_fail value 5`,
 the injection/rise step, because the bench has no gas — the ring holds exactly one `pre_dive_pass`
 row out of 256, from an older boot); `CAL O2` enrichment beyond the arm refusal; mid-dive cell-proof
-and `CELLPROOF_DEPTH=10`; and §1 P18's re-anchor.
+and `CELLPROOF_DEPTH=10`; and §1 P18's re-anchor. (The warm-up refusal side WAS the morning's
+open item and is witnessed since, by the evening's `--warmup-gate` leg — see the evening's
+subsection below.)
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

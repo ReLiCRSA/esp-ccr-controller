@@ -2661,7 +2661,20 @@ captures separate them only partly:
   (measured: back to the floor inside 200 ms)" — and a 1 Hz sweep cannot land inside a 200 ms
   tail. But that figure is from 2026-12-03, on the divider as fitted then, and the rail is fed
   differently today; the decay time has not been metered on the current rig, so the figure
-  constrains the hypothesis without closing it.
+  constrains the hypothesis without closing it. **Closed on this rig 2026-12-05, at both
+  widths:** the probe image now prints the node itself (`cp fire_sample:` / `cp rail_sweep:`,
+  added to the probe build the same day), and one run at the shipped 300 ms and one at a
+  wire-seeded 800 ms
+  (`logs/p24_decay_probe_20261205_193107.log`, `logs/p24_decay_probe_20261205_202956.log`)
+  both put the node back at the 142 mV floor by the FIRST undriven look after the window
+  closed — 100 ms after the last in-window read (893 mV at t=82819, floor at t=82919) in the
+  wide run. Across 727 + 740 undriven 5 Hz samples: zero reads at or above the 800 mV line,
+  `stuckRun_` never rose off 0, `railstate` 0 in every beat. The wide run's width is witnessed
+  inside the log — drive-window sample spans of 700/701/701 ms against 200 ms spans at the
+  shipped width (the compile-time seed never reached the pulses: the NVS register overlay wins
+  over `main.cpp:2200`, so the seed went over the wire as `INJ_PULSE_MS=800`/`INJ_MAX_DUTY=25`
+  and both were reverted the same day, `GET` back at 300/10). A 1 Hz idle sweep cannot land
+  inside this decay tail at either width.
 
 **Diagnosability gap this exposes.** The announcement quotes a threshold and a sample count,
 but the readings themselves are nowhere in the capture: `vrail=` was removed from HB on
@@ -2673,11 +2686,15 @@ rmax=/rblind=` are all fire-window fields; nothing publishes the undriven side.
 **What would close it.** (a) ~~A separating metal leg on a fresh boot~~ — **done the same day**
 (`logs/railidle_20261205_console.log`): 355 s with nothing commanded, `railstate=0` the whole
 way, so the standing-rail explanation is out and the post-drive window is the suspect.
-(b) **The leg that is left:** a decay leg — one commanded fire, then watch whether `4` latches
-in the following seconds, at the shipped 300 ms width and at the 800 ms seed, with a meter at
-the node to put a time constant on it. That leg decides whether the fix is a post-drive grace in
-`noteUndriven()`, a wider `VRAIL_STUCK_SAMPLES` debounce, or nothing at all because the verdict
-was true. (c) Decide, as a PLAN.md rail-verdict decision (PLAN.md "Rail verdict", 2026-12-03
+(b) ~~**The leg that is left:** a decay leg~~ — **run the same day, and it reddens the suspect**:
+one commanded fire at the shipped 300 ms and one at a wire-seeded 800 ms, the node metered at
+5 Hz by the probe build; both runs land on the 142 mV floor at the first undriven look, with
+zero ≥800 mV undriven reads in 1467 samples and `stuckRun_` never moving (numbers and the width
+witness above). `noteUndriven()` keeping its 1 s clock means it can never sample this decay
+tail, so no post-drive grace and no wider debounce is needed **for this rig's decay**; the
+800 ms seed reaching the pulses is witnessed by the 700 ms sample spans inside the log. That
+does not explain the one latch the rig did produce at t=142.35 s — see *Still not proven*.
+(c) Decide, as a PLAN.md rail-verdict decision (PLAN.md "Rail verdict", 2026-12-03
 row), whether `stuck_` should be able to retire the way `miss_` does after N clean idle sweeps —
 independent of (b), because even a *correct* stuck verdict currently locks every pre-dive for the
 rest of the boot with no path back. That is a safety-skeleton judgement, not a patch, so it is
@@ -2707,12 +2724,14 @@ floor constant rests on a default the code never states. Not a fault today, but 
 gap this finding is about: a judgement whose input range is asserted, not published.
 
 **Still not proven.** Whether the node really sat above 800 mV at those two samples — the idle
-leg rules out a *standing* high node, not a transient that outlives a wide fire by more than a
-sample interval; the node's decay time after a fire at any width, on this rig (the 200 ms figure
-in `defaults.h` is from 2026-12-03 and a different supply state); whether `kStuckHigh` has ever
-been correct on a pack-fed rail; whether the latch is reproducible on demand at 800 ms — today's
-is one sighting in one run, and the idle leg did not reproduce it; and whether `miss_` retirement
-(witnessed today for the first time) also retires a *real* single-window miss too eagerly —
+leg rules out a *standing* high node, and the decay legs (above) rule out a transient that
+outlives a fire at either width by the first idle look, but the two tripping readings were
+never published, so the latch that did happen has no witness of its own inputs; whether
+`kStuckHigh` has ever been correct on a pack-fed rail; whether the latch is reproducible on
+demand — today's is one sighting in one run, and neither the idle leg nor the 300 ms and 800 ms
+decay legs reproduced it, on the same rig and supply that produced it; and whether `miss_`
+retirement (witnessed today for the first time) also retires a *real* single-window miss too
+eagerly —
 today's retirement followed eight misses from a disturbed supply and five clean windows, which is
 exactly the shape the retire rule is written for, so it behaved; whether it behaves for a
 genuinely dead boost that comes back is untested.
@@ -2732,7 +2751,13 @@ edge — here the 14:49 run verbatim:
 
 The next heartbeat carries `surfskip=1` where the boot beats carried `surfskip=0`, and that is the
 **only** row today's full battery fails: **204 graded rows pass, 1 fails, 1 half not witnessed,
-exit 1**. Four runs, four sightings, same shape.
+exit 1**. Four runs, four sightings, same shape. The three dive-creating runs of the same
+evening — `logs/accept_20261205_193640/194800/200738_watch.log` — reproduce it 3/3: two
+`DEFERRED` inside 30 ms, one `(delayed write)` surviving as **id 17**, the beat turning
+`surfskip=1` (with a three-digit `worst=` — 431, 463, 562 ms — on the beat that first carries
+it in all three), and the final battery at **205 pass, 1 fail — this row** — after the warm-up half got
+its own witnessed leg. Seven dive-creating runs, seven sightings, same shape; in every one the
+survivor is the dive-edge record and the displaced one is the aborted-calibration verdict.
 
 **The mechanism is named in the source, not inferred.** `surfaceLogAppendBounded`
 (`src/comms/session_wiring.cpp:535`) keeps **one** pending record and opens with:
@@ -2862,8 +2887,8 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P21** (2026-12-04) | the control task boots with **384 B / 592 B** free on two of four captures and **1908 B** on two others — 384 B is under the firmware's own 512 B shout line (`hw_accept`'s `stk=` row fails that boot) | **closed 2026-12-04: attributed, remedy shipped (owner: raise the stack), metal-witnessed; the floor now carries its holder's name on the beat (`stkslot=`).** Owed: the deepest callee inside the named branches | `tools/bench_bootstack.py` + `env:esp32_bootstack` (watermark-only-falls probe): idle boot floors at 1520 B with no drop after the first 0.4 s, and the deep-boot shape crosses **592 B tagged `aircal:gate`** (0.5 s after the CAL AIR refusal print) and **384 B tagged `predive:record+console`** — a twin run put the same crossing 6 ms after `cal air: saved to flash`. The 1908-vs-384 spread is which command branches a boot ran. Fix: `TASK_STACK_CONTROL_BYTES 6144` in `defaults.h` (one define, reddens a literal at the create site and an undersized value); same driver, same shape, shipping image → **0 shouts, control floor 2440 B** (`logs/airpoint_predive_20261204_stack6144.log`, `logs/bootstack_cmds3_20261204_stack6144.log`). Residual closed the same evening: `stkslot=` appended to HB names the minimum's owner — metal answer **`hud` at 2084 B** beside control's 2440 B (`logs/bootstack_cmds4_20261204_stkslot.log`, name join graded live, 12 checks 0 failures) | §1 P21 |
 | **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04, and the period stretch now attributed to named calls the same day; the lost-window shape stays unobserved** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`). **The stretch half, same evening:** `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` time P21's region tags per control iteration (`span` == HB's `worst=`, `attr` inside named brackets, `unattr` = not running), graded by `tools/bench_cycleprobe.py`; the probe first went **blind** (24-byte name width truncated `cycle:fuse-check+sensorcopy`, 1983 violation lines, zero attribution) and then printed a **false** line (`attr=508ms` over four `=0ms` names, the printer reading a table `step()` had cleared) — both fixed with host tests, 6 mutants reddened (`logs/cycleprobe_fixes_mutation_20261204.log`, exit 0). Metal `logs/cycleprobe_20261204_run5.log`, grade **exit 0**: 524 ms = `predive:record+console=508ms` + `predive:announce=11ms`, 522 ms = `aircal:sample+flash=521ms`, `unattr=0ms` on both, probe max span == HB max `worst=` — the stretch is ControlTask's own LittleFS commits, and the console `printf` every earlier leg suspected is the 11 ms term | §1 P22 |
 | **P23** (2026-12-04) | the bench's `CELL DRIFT` (handset FLAGS bit 2) was lighting on a board whose cells agree to 0.003 bar calibrated: the collapse gate measured each ppO2 step over the **100 ms control cycle** while one ADS channel converts every ~200-450 ms, so a −0.021 bar step (150 counts, a third of the drift band) read as 0.21 bar/s against a 0.15 line and **one sample** took the cell's seat | **closed 2026-12-04: fixed on the owner's option A and metal-witnessed; the "a real collapse still excludes" half is host-witnessed only (§1 P23 owed list)** | rates are now measured on **each cell's own sample boundary** (`Ads1115Bus::lastSampleMs` → `SensorData::cellSampleMs` → `loop.cpp`'s `freshMask` → `voting::update(..., freshMask)`), and a collapse must be **confirmed by 2 consecutive falling fresh samples** (`dropoutSamples = 2`, ~0.4 s); "all cells fell" (hypoxia, an alarm not an exclusion) is judged across `hypoxiaWindowMs = 1200` because round-robin edges never share a cycle. Host **1110/1110**, 8-mutant battery exit 0 byte-identical (`logs/voting_sampling_mutation_20261204.log`) — including the original mis-scale, which the battery's **first version missed** (it matched a case name in a passing run; graders now read only `[FAILED]` lines). Metal: `tools/celldrift_probe.py` (quiet → tighten `CELL_DRIFT_BAR` → restore, one exit code) refuses the pre-fix capture at exit 1 (16/41 `T,` rows with bit 2, 10 exclusions) and passes the new image at exit 0 — 300 s of quiet window, **0 exclusions, 0 bit-2 rows**, spread 0.013/0.014 bar, and exactly one exclusion per run inside the deliberately tightened leg, each answered by a rejoin (`logs/celldrift_postfix_20261204_run{2,3}.log`); 15 fixtures + 11 mutants exit 0 (`logs/celldrift_probe_mutation_20261204.log`), the probe's own first run having reddened on two of its own attribution bugs | §1 P23 |
-| **P24** (2026-12-05) | `Rail::kStuckHigh` latched on metal for the first time (console `the node has sat above 800 mV with NOTHING commanded for 2 samples`, beat `railstate=1 → 4`), and **nothing clears it**: `stuck_` is write-once (`src/sensors/rail.h:124`) and `predive.cpp:148` fails the solenoid step on any non-zero `railState`, so two ≥800 mV undriven samples lock pre-dive for the rest of the boot — while the two readings that tripped it are unpublished (`vrail=` removed 2026-12-03), so no capture can witness the verdict it announces | **open**: the standing-rail explanation is **witnessed against** (fresh boot, 355 s, nothing commanded: `railstate=0` for ~355 undriven sweeps, `logs/railidle_20261205_console.log`), leaving a 1 Hz sweep sampling a node that has not decayed after a wide (800 ms) fire as the live suspect | filed; the separating leg is run and reddened one hypothesis; what remains is the one-fire decay leg at 300 and 800 ms, a PLAN.md verdict decision on post-drive grace / retiring `stuck_`, and one appended HB field so the idle side is publishable | §1 P24 |
-| **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 4 of 4 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open**: reproduced 4/4 (three runs today, one on 2026-12-04); the collision and the counter are witnessed, the lock-holder and the hold time are **not**; the ring is full (256/256), and a full ring makes every append a `count()` scan plus a 255-record rewrite through `/surface.tmp` (`surface_store.cpp:62-99`) inside the log lock that `logLockTry(2u)` waits one tick for | filed; the acceptance row `surfskip= == 0` is the witness and stays red — the remedies (deeper pending queue, batched compaction, publishing fill/seq-range/compactions) are owner decisions, not patches | §1 P25 |
+| **P24** (2026-12-05) | `Rail::kStuckHigh` latched on metal for the first time (console `the node has sat above 800 mV with NOTHING commanded for 2 samples`, beat `railstate=1 → 4`), and **nothing clears it**: `stuck_` is write-once (`src/sensors/rail.h:124`) and `predive.cpp:148` fails the solenoid step on any non-zero `railState`, so two ≥800 mV undriven samples lock pre-dive for the rest of the boot — while the two readings that tripped it are unpublished (`vrail=` removed 2026-12-03), so no capture can witness the verdict it announces | **open**: both named causes are now **witnessed against** — the standing-rail leg (fresh boot, 355 s, nothing commanded: `railstate=0` through ~355 undriven sweeps, `logs/railidle_20261205_console.log`), and the post-drive-decay leg at both widths (probe-image node meter at 5 Hz: floor by the first undriven look, zero ≥800 mV reads in 727+740 sweeps, `stuckRun_` never rose, `logs/p24_decay_probe_20261205_193107.log` / `..._202956.log`, wide-fire width witnessed by 700 ms in-window sample spans) — leaving the one latch itself unexplained: its two tripping readings were never published | filed; both separating legs run and reddened their hypotheses; what remains is the PLAN.md verdict decision on retiring `stuck_`, the append-only HB field that would let a future latch witness its own inputs, and the one unexplained sighting | §1 P24 |
+| **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, the lock-holder and the hold time are **not**; the ring is full (256/256), and a full ring makes every append a `count()` scan plus a 255-record rewrite through `/surface.tmp` (`surface_store.cpp:62-99`) inside the log lock that `logLockTry(2u)` waits one tick for — and the beat carrying each new loss also carries a three-digit control `worst=` (431/463/562 ms on the evening's three runs) | filed; the acceptance row `surfskip= == 0` is the witness and stays red — the remedies (deeper pending queue, batched compaction, publishing fill/seq-range/compactions) are owner decisions, not patches | §1 P25 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

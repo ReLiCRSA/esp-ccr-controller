@@ -958,6 +958,13 @@ pin, derived from the rated 12 V). P9's remaining debt is unchanged in kind: the
 starved-boost fault side, the metered node under a pulse, the boost's no-load output,
 the 300 ms pack-terminal sag.
 
+**Same day, one step sideways — §1 P24.** The fire legs of 2026-12-05 produced two rail
+verdicts this bench had never held: a witnessed `FIRE WITHOUT RAIL` whose cause was a
+disturbed bench supply (so still not P9's fault-side witness: `vbat` collapsed with it), and
+the first metal `railstate=4` (`kStuckHigh`), which latches and never clears. Both are
+written up under P24 rather than here, because the open question there is the idle check and
+the latch, not the fire window.
+
 
 ### P10 — a bus error line the bench cannot attribute, and an observation that does not exist — **closed, 2026-12-02: the healthy-24 h count came back zero**
 
@@ -2601,6 +2608,98 @@ metal. (d) The probe's `--drain` attribution and the live `run_live()` exit aggr
 fixture-witnessed (the fixtures grade the judgements; the drain exists because the bridge
 queues `E,` rows behind the 2 Hz stream).
 
+### P24 — `Rail::kStuckHigh` latches on metal for the first time, and one latched sample locks the pre-dive fire step for the rest of the boot (2026-12-05, open)
+
+**What happened.** In `logs/railmeter_20261205_run2_console.log` (the fire leg, BENCH.md
+"2026-12-05"), at t+142.35 s the console printed:
+
+> `rail: the node has sat above 800 mV with NOTHING commanded for 2 samples: the output stage is not failing closed.`
+
+and the beat went `railstate=1 → 4` — the first `4` in any capture this repo holds
+(`logs/` searched; the only other hit for `railstate=4` is the 2026-12-03 leg's *fixture*
+list in `logs/p9_rail_leg_20261203.md:206`). It arrived through the retire rule: `state()`
+reports `kFireMiss` before `kStuckHigh` (`src/sensors/rail.h:156-158`), so reaching 4 means
+run 1's `miss_` had already been retired by 5 clean windows (`rail.h:107-112`) — a retirement
+that had only ever been host-graded before today. Note the beat never passed through `0`: the
+verdict went 1 → 4, so `stuck_` was already latched when the miss retired.
+
+**Why it matters more than one odd reading.** `stuck_` is write-once. Grep `src/sensors/rail.h`
+for `stuck_`: it is assigned at `:124` (`if (stuckRun_ >= VRAIL_STUCK_SAMPLES) stuck_ = true;`)
+and read at `:139`, `:152`, `:158` — nothing clears it. `stuckRun_` resets on a low sample;
+`stuck_` never does. And `src/control/predive.cpp:148` fails the solenoid step on **any**
+non-zero `railState` (`if (in.railState != 0)`). So two ≥800 mV samples at the wrong moment
+convert into a pre-dive refusal at step 2 that lasts until reboot — a fault claim of unverified
+provenance becomes a lockout, with no `ACK` path and no way for the diver to see what was read.
+
+**What is not yet known: whether the verdict is true.** Two candidate causes, and today's
+captures separate them only partly:
+
+- *Rig, not code.* The bench's coil rail is currently fed from the bench supply, not through
+  the boost and injection relay (BENCH.md, "2026-12-05"). If the node stands at rail potential
+  whenever it is not being pulled down, the idle check is right to complain. **Against this:**
+  in run 1 the node sat through the pre-fire idle leg without latching anything — beats at
+  t=45.00 through t=71.01 read `pulses=0 rfires=0 railstate=0`, i.e. the 1 Hz undriven sweeps
+  at true idle (nothing commanded for ~25 s) were *below* the line. So this rig's node does not
+  stand high at true idle.
+- *Code: no post-drive grace in the idle check.* The fire witness brackets the fused drive level
+  each control cycle (`src/main.cpp:1240-1253`); when `driveHigh` is false the same cycle calls
+  `noteUndriven()` on a 1 Hz sweep. Inside a multi-pulse burst the gaps between pulses are full
+  seconds wide, and the boost output and coil store energy — a sweep landing in a gap samples a
+  node still decaying from a fire, and `noteUndriven()` asks only `adcMilliVolts >=
+  VRAIL_FIRE_MIN_MV` (`rail.h:122`) with no memory of the drive that just ended. The stuck
+  verdict appeared at t=142.35 s, four seconds into a commanded round of 800 ms pulses, not
+  during a quiet period — consistent with this cause. It is also worth naming that the idle
+  check reuses `VRAIL_FIRE_MIN_MV`, the *pull-in* line, as its idea of "drive level": a node
+  merely passing through 800 mV on the way down counts as "not failing closed".
+  **Against this cause:** `defaults.h:232-234` already records the decay as metered — "the coil
+  and the boost's output capacitance hold the node up for a short while after the gate goes low
+  (measured: back to the floor inside 200 ms)" — and a 1 Hz sweep cannot land inside a 200 ms
+  tail. But that figure is from 2026-12-03, on the divider as fitted then, and the rail is fed
+  differently today; the decay time has not been metered on the current rig, so the figure
+  constrains the hypothesis without closing it.
+
+**Diagnosability gap this exposes.** The announcement quotes a threshold and a sample count,
+but the readings themselves are nowhere in the capture: `vrail=` was removed from HB on
+2026-12-03 (`src/main.cpp:641-649`, owner decision, because on correct wiring its idle value is
+the ADC floor and "reads as a fault to anyone who has not metered the floor"). So no log in
+existence can show what the two tripping samples actually read. The counters `rfires=/rmiss=/
+rmax=/rblind=` are all fire-window fields; nothing publishes the undriven side.
+
+**What would close it.** (a) A separating metal leg on a fresh boot: no fires at all, idle
+≥3 min — if `4` appears with nothing ever commanded, the rig or the wiring is the answer; if it
+never appears, the post-drive window is. (b) A decay leg: one commanded fire, then watch whether
+`4` latches in the following seconds, at the shipped 300 ms width and at the 800 ms seed, with a
+meter at the node to put a time constant on it. (c) Decide, as a PLAN.md rail-verdict decision
+(PLAN.md "Rail verdict", 2026-12-03 row), whether `noteUndriven()` needs a post-drive grace
+window and/or whether `stuck_` should retire like `miss_` does after N clean idle sweeps — that
+is a safety-skeleton judgement, not a patch, so it is not being made here. (d) If the idle side
+is to stay judged, publish one field for it (the last undriven reading, or the current
+`stuckRun_`) so a capture can witness a stuck verdict instead of only hearing about it; HB fields
+are append-only, so this is additive, and `docs/HANDSET_PROTOCOL.md` is the contract to update.
+
+**Immediate consequence for the bench.** This boot's board has `4` latched, so its pre-dive
+fails at step 2 whatever the rig does — reboot before any dive-creating leg (the C2 battery's
+legs that create a dive).
+
+**Adjacent, found while citing the divider (2026-12-05, comment fixes only).** Two docs still
+described this pin as un-fitted (`README.md`'s GPIO39 row said `VRAIL_SENSE = 0` and HB
+`vrail=0.00`; `include/config/pins.h` said "NOT FITTED YET") while `defaults.h:256` has had
+`VRAIL_SENSE = 1` since the 2026-12-03 re-spec and today's captures prove the pin is read. Both
+were corrected in place. Doing that surfaced one thing worth a line: the firmware sets
+attenuation for **one** pin — `analogSetPinAttenuation(PIN_VBAT_SENSE, …)` at
+`src/main.cpp:2464` — and never for GPIO39, so the rail input runs on the Arduino core's default
+(11 dB), which is the range the 142 mV floor constant was metered on. Nothing on the beat or in
+the boot banner confirms the rail pin's range (the banner prints only the pack's enum), so the
+floor constant rests on a default the code never states. Not a fault today, but the same class of
+gap this finding is about: a judgement whose input range is asserted, not published.
+
+**Still not proven.** Whether the node really sat above 800 mV at those two samples; the node's
+decay time after a fire at any width; whether `kStuckHigh` has ever been correct on a
+pack-fed rail; and whether `miss_` retirement (witnessed today for the first time) also retires
+a *real* single-window miss too eagerly — today's retirement followed eight misses from a
+disturbed supply and five clean windows, which is exactly the shape the retire rule is written
+for, so it behaved; whether it behaves for a genuinely dead boost that comes back is untested.
+
 ## 2. The finding index
 
 One row per finding. The review's own labels are **M-2, M-3, m-1, m-2, m-4 and N1**; the
@@ -2658,6 +2757,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P21** (2026-12-04) | the control task boots with **384 B / 592 B** free on two of four captures and **1908 B** on two others — 384 B is under the firmware's own 512 B shout line (`hw_accept`'s `stk=` row fails that boot) | **closed 2026-12-04: attributed, remedy shipped (owner: raise the stack), metal-witnessed; the floor now carries its holder's name on the beat (`stkslot=`).** Owed: the deepest callee inside the named branches | `tools/bench_bootstack.py` + `env:esp32_bootstack` (watermark-only-falls probe): idle boot floors at 1520 B with no drop after the first 0.4 s, and the deep-boot shape crosses **592 B tagged `aircal:gate`** (0.5 s after the CAL AIR refusal print) and **384 B tagged `predive:record+console`** — a twin run put the same crossing 6 ms after `cal air: saved to flash`. The 1908-vs-384 spread is which command branches a boot ran. Fix: `TASK_STACK_CONTROL_BYTES 6144` in `defaults.h` (one define, reddens a literal at the create site and an undersized value); same driver, same shape, shipping image → **0 shouts, control floor 2440 B** (`logs/airpoint_predive_20261204_stack6144.log`, `logs/bootstack_cmds3_20261204_stack6144.log`). Residual closed the same evening: `stkslot=` appended to HB names the minimum's owner — metal answer **`hud` at 2084 B** beside control's 2440 B (`logs/bootstack_cmds4_20261204_stkslot.log`, name join graded live, 12 checks 0 failures) | §1 P21 |
 | **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04, and the period stretch now attributed to named calls the same day; the lost-window shape stays unobserved** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`). **The stretch half, same evening:** `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` time P21's region tags per control iteration (`span` == HB's `worst=`, `attr` inside named brackets, `unattr` = not running), graded by `tools/bench_cycleprobe.py`; the probe first went **blind** (24-byte name width truncated `cycle:fuse-check+sensorcopy`, 1983 violation lines, zero attribution) and then printed a **false** line (`attr=508ms` over four `=0ms` names, the printer reading a table `step()` had cleared) — both fixed with host tests, 6 mutants reddened (`logs/cycleprobe_fixes_mutation_20261204.log`, exit 0). Metal `logs/cycleprobe_20261204_run5.log`, grade **exit 0**: 524 ms = `predive:record+console=508ms` + `predive:announce=11ms`, 522 ms = `aircal:sample+flash=521ms`, `unattr=0ms` on both, probe max span == HB max `worst=` — the stretch is ControlTask's own LittleFS commits, and the console `printf` every earlier leg suspected is the 11 ms term | §1 P22 |
 | **P23** (2026-12-04) | the bench's `CELL DRIFT` (handset FLAGS bit 2) was lighting on a board whose cells agree to 0.003 bar calibrated: the collapse gate measured each ppO2 step over the **100 ms control cycle** while one ADS channel converts every ~200-450 ms, so a −0.021 bar step (150 counts, a third of the drift band) read as 0.21 bar/s against a 0.15 line and **one sample** took the cell's seat | **closed 2026-12-04: fixed on the owner's option A and metal-witnessed; the "a real collapse still excludes" half is host-witnessed only (§1 P23 owed list)** | rates are now measured on **each cell's own sample boundary** (`Ads1115Bus::lastSampleMs` → `SensorData::cellSampleMs` → `loop.cpp`'s `freshMask` → `voting::update(..., freshMask)`), and a collapse must be **confirmed by 2 consecutive falling fresh samples** (`dropoutSamples = 2`, ~0.4 s); "all cells fell" (hypoxia, an alarm not an exclusion) is judged across `hypoxiaWindowMs = 1200` because round-robin edges never share a cycle. Host **1110/1110**, 8-mutant battery exit 0 byte-identical (`logs/voting_sampling_mutation_20261204.log`) — including the original mis-scale, which the battery's **first version missed** (it matched a case name in a passing run; graders now read only `[FAILED]` lines). Metal: `tools/celldrift_probe.py` (quiet → tighten `CELL_DRIFT_BAR` → restore, one exit code) refuses the pre-fix capture at exit 1 (16/41 `T,` rows with bit 2, 10 exclusions) and passes the new image at exit 0 — 300 s of quiet window, **0 exclusions, 0 bit-2 rows**, spread 0.013/0.014 bar, and exactly one exclusion per run inside the deliberately tightened leg, each answered by a rejoin (`logs/celldrift_postfix_20261204_run{2,3}.log`); 15 fixtures + 11 mutants exit 0 (`logs/celldrift_probe_mutation_20261204.log`), the probe's own first run having reddened on two of its own attribution bugs | §1 P23 |
+| **P24** (2026-12-05) | `Rail::kStuckHigh` latched on metal for the first time (console `the node has sat above 800 mV with NOTHING commanded for 2 samples`, beat `railstate=1 → 4`), and **nothing clears it**: `stuck_` is write-once (`src/sensors/rail.h:124`) and `predive.cpp:148` fails the solenoid step on any non-zero `railState`, so two ≥800 mV undriven samples lock pre-dive for the rest of the boot — while the two readings that tripped it are unpublished (`vrail=` removed 2026-12-03), so no capture can witness the verdict it announces | **open**: first sighting on metal, cause unresolved between a rig fed outside the injection relay and a 1 Hz idle sweep landing in an inter-pulse gap of a wide (800 ms) burst — run 1's true-idle leg (`pulses=0 railstate=0` for 25 s) argues against the rig explanation | filed; closing legs are a no-fire idle boot, a one-fire decay leg at 300 and 800 ms, and a PLAN.md verdict decision on post-drive grace / retiring `stuck_`, plus one appended HB field so the idle side is publishable | §1 P24 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

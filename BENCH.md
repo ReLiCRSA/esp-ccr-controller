@@ -3702,12 +3702,88 @@ is: the rail is on the bench supply, so it says **the supply reached the node**,
 that the boost does it off the pack — the boost-under-load question stays open with the
 pack out of circuit.
 
-**Still not proven here:** what the rail node actually sits at, idle and under a
-pulse, with the divider fitted as it is now; that the boost produces the rail off the
-pack at all (the pack is out of circuit in this state); the starved-boost fault side of
-§1 P9
-(`railstate=1 rmiss>0` while `vbat` stays healthy), and the ADC gain/floor question
-a resistor meter cannot answer.
+### The fire leg: driving pulses to pair the meter with `rmax=` (same day)
+
+A DC-only multimeter cannot resolve the shipped 300 ms pulse, so the leg seeded the
+pulse wider over the handset bridge. Two runs, both captured:
+`logs/railmeter_20261205_console.log` (run 1) and
+`logs/railmeter_20261205_run2_console.log` (run 2). The driver was a throwaway in `/tmp` and
+is deliberately not kept — the sequence is short enough to repeat by hand: open console +
+bridge, wait out the warm-up, idle 60 s, `SET INJ_PULSE_MS=800`, `GET INJ_PULSE_MS` (read
+back), four `TEST CELLS` rounds 20 s apart, `SET INJ_PULSE_MS=300`, `GET` again, one final
+fire. The seed and its reversal are inside both captures.
+
+**The seed cannot be asked for 1000 ms, and the refusal is the feature.** Run 1 asked
+`SET INJ_PULSE_MS=1000` and the console answered `settings: CLAMPED PULSE_MS, DUTY —
+ordering enforced over what was set`: `src/comms/settings_apply.cpp:89` refuses a pulse
+as wide as the software fuse (`INJ_MAX_ON_MS 900`) and lands it at `maxOnMs − 100`.
+**800 ms is the widest pulse this machine will accept**, and run 2 asked for 800
+directly: `GET INJ_PULSE_MS → INJ_PULSE_MS=800`, restored to `300` afterwards, both
+read back from the board, with `INJ_MAX_DUTY` back at 10. No seed was left in the box.
+
+**Run 1 ended in a real fire-without-rail — and the supply was the cause.** Five of the
+windows never left the pin's idle floor: beats went `railstate=1` with `rmiss` climbing
+to 5/12 while `rmax` alternated between healthy 909–924 mV and **142 mV = `VRAIL_ADC_FLOOR_MV`**,
+and the console said it in words: `rail: FIRE WITHOUT RAIL. The gate was high and the
+node never reached 800 mV (worst window peaked at 142 mV; 1 of 1 windows failed)`.
+`rblind=0` the whole way, so those windows were **sampled and found empty** — the
+witness is not dodging them. `vbat` fell to 1.32 V in the same seconds and the BATTERY
+bit latched. The owner reports the bench supply was disturbed, so this is recorded as a
+rig event, **not** as P9's fault-side witness: that leg asks for `railstate=1 rmiss>0`
+while `vbat` stays healthy, and here both moved together.
+
+**Run 2, supply back: 15 pulses, every one witnessed, zero new misses.** With the board
+*not* re-flashed and *not* reset (run 2's capture contains no boot banner and the counters
+carry over from run 1), the beat series runs `pulses 15→30`, `rfires 15→30`, **`rmiss`
+stays at 8** (run 2's first beat already reads 8: five inside run 1's capture plus three in
+its unlogged tail), **`rblind` stays 0**, and the 14 distinct window peaks are
+**909–943 mV at the pin, median 928**. `INJ_MAX_ON_MS` at 800 ms did not brown anything
+out once the supply was sane.
+
+**First metal sighting of `Rail::kStuckHigh`, and it does not retire.** At
+t+142.35 s in run 2 the console printed `rail: the node has sat above 800 mV with
+NOTHING commanded for 2 samples: the output stage is not failing closed.` and the beat
+went `railstate=4` — the first `railstate=4` in any capture in this repo (`logs/`
+searched; the only other hit is the 2026-12-03 leg's *fixture* list). It arrived via
+the retire rule: `Rail::state()` reports `kFireMiss` before `kStuckHigh`
+(`src/sensors/rail.h:157`), so reaching 4 means `miss_` had been retired by 5 clean
+windows (`rail.h:112`) — that retirement had only ever been host-graded before today.
+And 4 then **stayed** for the rest of the run: ten more witnessed windows (`rfires` 20→30
+after the transition), peaks 922–937 mV, and nothing cleared it, because nothing in `rail.h`
+clears `stuck_` —
+`stuckRun_` resets, `stuck_` is write-once (`rail.h:124`). Since
+`src/control/predive.cpp:148` fails the solenoid step on **any** non-zero `railState`,
+one latched stuck run condemns every pre-dive for the rest of that boot. Filed as §1 P24.
+
+**The meter pairing did not close, because the two instruments disagree by 10×.**
+The operator read the meter at 0 V idle and 9.6 V under load, red lead reported on the **pin
+side** (the divider's bottom leg / GPIO39), and says the loaded reading **flickered — an average
+caught between pulses**, not a settled plateau. Two things come out of that pair, one settled and
+one not:
+
+- **Settled: the 142 mV floor is in the conversion, not on the pin.** A meter reading 0.00 V at
+  GPIO39 while the ADC reports `VRAIL_ADC_FLOOR_MV = 142` for that same pin is exactly what
+  `defaults.h` claims for the floor ("the ADC's own floor at a TRUE 0 V node"), and it kills the
+  other branch of the question written at `defaults.h:213-218`: the pin is not sitting at a real
+  142 mV, so the floor is an ADC-side offset, not a node voltage or divider loading.
+- **Not settled: the ratio, and where that 9.6 V was taken.** 9.6 V cannot be a voltage at
+  GPIO39: that pin's 11 dB input tops out near 3.1 V, and a 9.6 V drive puts the ADC at its
+  **clamp** — the exact signature voided above (`rmax≈3155`). Today's `rmax=909–943` is an
+  in-range, un-clamped reading, so the pin was near 0.93 V, not 9.6 V. The reading that fits all
+  three numbers is a **node** reading: 9.6 V at the node against 928 mV at the pin is a ratio of
+  **10.3**, next to the coded 11.0 — but it was an average of an 800 ms pulse inside a
+  multi-second cycle, so it is a **lower bound** on the plateau, not a scale measurement. The
+  pairing stays open; the leg that closes it is one reading at each divider leg, point named,
+  idle and inside a window, read on the plateau.
+
+**Still not proven here:** the actual divider ratio at the fitted node (see above); what
+the rail node sits at, idle and under a pulse, on a correctly fitted divider with the
+pack in circuit; that the boost produces the rail off the pack at all (the pack was out
+of circuit for these legs); the starved-boost fault side of §1 P9
+(`railstate=1 rmiss>0` while `vbat` stays healthy) — today's fire-without-rail had
+`vbat` collapsing with it; and the ADC gain/floor question a resistor meter cannot
+answer. Whether `kStuckHigh` is a correct verdict about this rig or a sample landing
+between the pulses of one wide fire is open, and it is §1 P24's question.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

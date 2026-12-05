@@ -74,10 +74,14 @@
 // ever gets claimed; 37/38 are not broken out on a WROOM-32 at all. Input-only, no
 // internal pull, and nothing else in this file uses it.
 //
-// NOT FITTED YET. `VRAIL_SENSE` in defaults.h is 0, so the firmware does not read
-// this pin, does not judge the rail, and says so on the boot line and in HB
-// (`vrail=0.00` = not sensed). Fitting the divider without flipping that constant
-// is how a sense input becomes a decoration.
+// FITTED AND READ. `VRAIL_SENSE` in defaults.h is 1 (since the 2026-12-03 fire-witness
+// re-spec), so the firmware reads this pin, brackets every commanded drive window,
+// and publishes the verdict in HB (`railstate=`, plus `rfires=/rmiss=/rmax=/rblind=`).
+// Both divider legs were metered with a DMM on 2026-12-05 (BENCH.md, "2026-12-05");
+// what the meter could not answer — the ADC's gain and floor — is written up in
+// defaults.h next to `VRAIL_ADC_FLOOR_MV`. Fitting the divider without flipping that
+// constant is how a sense input becomes a decoration; the reverse (reading a pin with
+// nothing attached) is what `railstate=3` refuses.
 #define PIN_VRAIL_SENSE   39
 
 // --- ADS1115 DRDY/READY (optional) --------------------------------------------

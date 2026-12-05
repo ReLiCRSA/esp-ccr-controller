@@ -54,7 +54,7 @@ mirror it (and today's fitted state); if they ever disagree, `pins.h` wins.
 | 17 → handset, 16 ← handset | Handset UART, 115200 | the in-water transport (`docs/HANDSET_PROTOCOL.md`). On WROOM these are free; on PSRAM-mapped modules they are not |
 | 35 | Pack sense `PIN_VBAT_SENSE` | ADC1 (ADC2 is unusable while Wi-Fi runs). Divider below; attenuation compiled at `ADC_6db` and printed by the boot banner |
 | 36 | Series midpoint `PIN_VBAT_MID_SENSE` | **2S only** — compiled out entirely while `VBAT_CELLS = 1` (the 1S bench leaves it unwired, on purpose). ADC1, input-only, no internal pull. When built for 2S, an unwired tap is a **refusal**, not a pass: pack volts alone cannot see one dead cell (6.80 V = 4.00 + 2.80) |
-| 39 | Coil-rail sense `PIN_VRAIL_SENSE` | ADC1, input-only. **Divider NOT fitted yet**: `VRAIL_SENSE = 0`, so the firmware does not read it and says so out loud (boot, and HB `vrail=0.00 railstate=3`) instead of letting silence read as a pass |
+| 39 | Coil-rail sense `PIN_VRAIL_SENSE` | ADC1, input-only. **Divider fitted and read**: `VRAIL_SENSE = 1`, so the firmware brackets every commanded drive window and publishes the verdict in HB (`railstate=`, with `rfires=/rmiss=/rmax=/rblind=`). An unwired or unread pin is still a **refusal**, not a pass: `railstate=3` says "no reading yet" instead of letting silence read as a pass |
 | — | ADS1115 `DRDY` | not wired: `PIN_ADS_DRDY = -1` |
 
 ### Power architecture (what feeds what)
@@ -116,13 +116,21 @@ Same ratio as the pack, so one metering procedure serves both:
                      pin ≈ rail / 11.0   (12.00 V → ~1.09 V)
 ```
 
-Band from one rated number: `VRAIL_NOMINAL_V = 12.0` ± the 2V-family's ±15 %
-→ low at 10.20 V (3 consecutive 1 Hz sweeps), implausible above 13.80 V; verdict
-rides the pre-dive BATTERY step, `BIT_BATTERY`, and HB. Fitting the divider
-without flipping `VRAIL_SENSE` to 1 (and metering `VRAIL_CAL` first) is how a
-sense input becomes a decoration — BENCH.md's rail legs order that. The rail pin
-will also want its **own** attenuation: a range chosen for a 3.7 V pack is not
-automatically right at 12 V.
+What is judged is a **fire witness**, not a standing band (owner decision, 2026-12-03,
+PLAN.md "Rail verdict"): the boost is fed *through* the injection relay, so an idle node
+at 0 V is correct and no standing level can pass a rated band. Every commanded drive
+window must reach `VRAIL_FIRE_MIN_MV = 800` **at the pin** or the fire is witnessed as a
+miss; the rated numbers survive only as a diagnostic ceiling (`VRAIL_OVERVOLT_MAX_MV`) and
+as the stuck-output check. Verdict codes `railstate=` 0-4 ride the pre-dive solenoid step,
+`BIT_BATTERY` (raised only by a *witnessed* fault, never by "not read"), and HB. Fitting
+the divider without flipping `VRAIL_SENSE` to 1 is how a sense input becomes a decoration
+— BENCH.md's rail legs order that. Both legs were metered with a DMM on 2026-12-05; what
+the meter could not settle (the ADC's gain, the 142 mV idle floor, whether 11.0 is the
+ratio to assume) is written up there and in `defaults.h`. One asymmetry to know about:
+the rail pin's ADC range is **not set by this firmware** — only `PIN_VBAT_SENSE` gets an
+explicit `analogSetPinAttenuation()` (`src/main.cpp:2464`), so GPIO39 runs on the Arduino
+core's default (11 dB), which is the range the 142 mV floor was metered on. A change to
+global attenuation would move that floor, and then `VRAIL_ADC_FLOOR_MV` has to be re-metered.
 
 ### Handset link, per board
 

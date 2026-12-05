@@ -210,20 +210,29 @@
 // and still click fine. If that run shows nuisance trips, THIS number moves — the
 // alarm shape does not.
 //
-// What 800 mV is AT THE COIL, honestly: between 7.2 V and 8.0 V depending on
-// whether VRAIL_ADC_FLOOR_MV is an additive offset at the pin or an artifact of
-// the divider's loading — (800-142)*11 vs 800*11. Both readings keep this a
-// pull-in-line check either way, and the metered pair plus one known node voltage
-// (BENCH.md C3-c) settles which. Until then no document here claims the line is
-// exactly 8.00 V at the coil.
+// What 800 mV is AT THE COIL, honestly: the arithmetic branch is
+// (800-142)*ratio, not 800*ratio, because the floor sits in the conversion rather
+// than on the pin — metered 2026-12-05: a meter at GPIO39 read 0.00 V at idle while
+// the ADC reported 142 mV for the same pin (BENCH.md, "2026-12-05"). What is still
+// not metered is `ratio` itself on the divider as fitted now: the one loaded pair
+// taken that day (meter 9.6 V, an average caught between pulses, against
+// rmax=928 mV at the pin) implies about 10.3 if the meter was on the node, and it
+// cannot have been on the pin at that value. So this stays a pull-in-line check in
+// pin millivolts, and no document here claims the line is exactly 8.00 V at the
+// coil: at the coded 11.0 the offset branch puts the line at 7.24 V at the node
+// ((800-142)*11) and the no-offset branch at 8.80 V (800*11) — the earlier prose in
+// this comment said "7.2 V and 8.0 V", which does not match either product; the
+// numbers here are the ones that multiply out.
 #define VRAIL_FIRE_MIN_MV                   800
 
 // The ADC's own floor at a TRUE 0 V node, measured at the pin (2026-12-03: 142
 // mV steady across 26 idle reads and most of a 324-sample trace, on an 11 dB
-// attenuated input). A constant at the pin, which a divider ratio cannot cancel
-// — the same lesson the pack block writes about. It is written down because the
-// sim has to model it for the idle node to read what the bench sees, and because
-// any future VRAIL_CAL trim has to account for it.
+// attenuated input). A constant in the conversion, which a divider ratio cannot
+// cancel — the same lesson the pack block writes about. It is NOT a voltage on the
+// pin: metered 2026-12-05, the pin itself sat at 0.00 V while the ADC reported 142
+// (BENCH.md, "2026-12-05"). It is written down because the sim has to model it for
+// the idle node to read what the bench sees, and because any future VRAIL_CAL trim
+// has to account for it.
 #define VRAIL_ADC_FLOOR_MV                  142
 
 // The same line used the other way round: the node above the pull-in line while
@@ -232,6 +241,11 @@
 // and the boost's output capacitance hold the node up for a short while after the
 // gate goes low (measured: back to the floor inside 200 ms), and a stuck relay is
 // a steady condition that no amount of patience hides.
+//
+// That 200 ms figure is owed a re-meter on the current rig: on 2026-12-05 this
+// verdict latched for the first time on metal, four seconds into a round of 800 ms
+// pulses, and nothing clears `stuck_` — so the latch, the decay time, and whether
+// the sample landed in a drive gap are §1 P24's open questions, not settled here.
 #define VRAIL_STUCK_SAMPLES                 2
 
 // How many clean windows retire a witnessed fire-miss. One sag-shaped window on a

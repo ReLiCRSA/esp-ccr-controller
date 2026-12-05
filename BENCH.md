@@ -3493,8 +3493,9 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       Per closed control iteration: `span` (start-to-start — the same quantity HB calls
       `worst=`), `attr` (inside named brackets), `unattr` (not running). Grader:
       `~/.platformio/penv/bin/python tools/bench_cycleprobe.py logs/<capture>.log
-      --report 200` — exit code graded, `--selftest` **14 fixtures, exit 0**, checks
-      including `attr + unattr == span` on every line and *probe max span == HB max
+      --report 200` — exit code graded, `--selftest` **15 fixtures, exit 0** (re-counted
+      2026-12-05: 14 before the P25 leg added the acceptance-`[  42.29s]`-stamp fixture),
+      checks including `attr + unattr == span` on every line and *probe max span == HB max
       `worst=`* in the same capture (one quantity, two code paths).
       **The probe went blind, then lied, before it answered.** Capture 1: `kNameLen` was
       24 and the tag `cycle:fuse-check+sensorcopy` is 27 — the stored name was truncated,
@@ -3954,6 +3955,52 @@ The evening's three dive-creating runs (19:36, 19:48, 20:07) all re-printed the 
 two `DEFERRED` within 30 ms, one `(delayed write)` surviving as `id 17`, `surfskip=1` at the
 next beat — and on all three, the beat that first carries the loss also carries a three-digit
 control `worst=` (431, 463, 562 ms). Seven dive-creating runs, seven sightings.
+
+### §1 P25 Leg 1: the surface append path bracketed on the probe image — the holder is the
+### control task's own full-ring compaction, 305–530 ms per append (same night, after the battery)
+
+The pairing of each new `surfskip=1` with a three-digit `worst=` named a symptom, not an owner,
+so the probe build got brackets on the path that actually runs on ControlTask: the seams of
+`surfaceLogAppendBounded` and the every-cycle retry (`surf:append+lock`, `surf:append-tail`,
+`surf:retry+lock`) and, inside the store, `surf:store-count` / `surf:store-compaction` /
+`surf:store-write` / `surf:store-return`. The shipping env compiles every one to nothing
+(the header's `#else` branch — `test_cycleprobe` fails if that branch ever names a real symbol).
+The vocabulary grew to 27 tags, so `kMaxRegions` went 24 → 32 and the host vocabulary test now
+counts tags across **all** tagged files (`main.cpp`, `session_wiring.cpp`, `surface_store.cpp`),
+not `main.cpp` alone. Mutation-checked both directions: `kMaxRegions=20` reddens the suite
+naming "the control task names 27 regions and the probe's table holds 20" (exit 1); restore
+byte-identical → native exit 0.
+
+Metal: `env:esp32_cycleprobe` flashed (app-only; the coredump partition at `0x3f0000` untouched),
+dive-creating battery re-run — `logs/accept_20261205_205246_*`, battery exit 1 with the same sole
+red row (`surfskip=` — the P25 witness stays red on purpose, now WITH its mechanism metered).
+`bench_cycleprobe.py` over console+watch: **9 checks, 0 failures, exit 0** — and the attribution
+summary answers P25's open question:
+
+* four three-digit iterations (540/593/630/792 ms), each owned end to end: `surf:store-compaction`
+  305/325/530/347 ms (1160 ms total), `surf:store-write` 165–180 ms, `surf:store-count` 63–96 ms;
+* probe max span 792 ms == the capture's max HB `worst=` (tolerance 8 ms), `attr + unattr == span`
+  on every line, **unattributed total 0 ms** — no three-digit control span in that run belongs to
+  anything else;
+* the `surf:append-tail=26ms surf:append+lock=6ms` line at 41.29 s is the displacement moment
+  itself: the append attempt that found the lock busy cost 6 ms (one 10 ms tick) and parked the
+  record — the loss happens while a *previous* control-task append is mid-compaction.
+
+What that settles: the holder of the log lock at the dive edge is the control task's own
+full-ring append, and its cost is a few hundred ms of compaction plus ~170 ms of record write —
+so `logLockTry(2u)`'s single tick structurally cannot cover it, and P22's un-ratified "LittleFS
+commits off ControlTask" half now has a number attached to its P25 half. What stays unwitnessed:
+a direct lock-hold duration (the brackets measure the holder's own call, not what a blocked
+waiter would have waited), and the gas-rig questions in §1 P25's "Still not proven".
+
+`bench_cycleprobe.py` also learned one new capture shape the hard way: its first grading of
+today's `*_watch.log` parsed **0 probe lines** — the battery stamps `[  42.29s]`, the grader only
+knew `[con t+..]` — and went red six ways *behind a pipe* where the shell reported `tail`'s exit
+code, not the grader's. A fixture now plants the battery's exact shape; mutation-checked:
+`PREFIX` reverted → selftest exit 1 naming the watch-shape case, restore byte-identical → exit 0.
+
+Reflash note: the board runs the **release** image again before any battery re-run or soak;
+the probe build prints on the task it measures and is never a dive image.
 
 ### The C2 acceptance battery, run on today's image: 204 rows pass, 1 fails, and that 1 is the board's
 

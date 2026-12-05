@@ -3257,8 +3257,10 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       `rblind=`, the identity holds on every beat (`pulses=6 rfires=6
       rmiss=0 rblind=0`), the fire line closes `3 delivered, 3 windows
       witnessed, 0 never sampled`. The leg exits 1 for its known unrelated
-      halves (step-2 rail-rating refusal at `rmax=3155` mV — the un-metered
-      divider, §1 P9; `worst=` 508 ms > 300 ms — §1 P22's other half; steps
+      halves (step-2 rail-rating refusal at `rmax=3155` mV — a **void** reading:
+      the owner reports the divider was not installed correctly during those
+      runs, so that refusal was an instrument fault, not a rail fault, §1 P9;
+      `worst=` 508 ms > 300 ms — §1 P22's other half; steps
       4-5 unreachable behind step 2). No capture has shown `rblind>0` yet:
       the field's zero-side honesty is witnessed, its nonzero side is host
       fixtures only so far.
@@ -3627,43 +3629,63 @@ and what stays owed; this section is the leg: how to run it and what it printed.
       `--selftest`'s fixture count dropped); the battery's own `--selftest`/battery run stays
       valid, it just cannot be interleaved with edits to the file it holds.
 
-## 2026-12-05 — both divider pairs metered with a DMM, and what that makes the impossible readings
+## 2026-12-05 — both divider pairs metered with a DMM, one old rail number voided, and the rail is on the supply not the pack
 
 The owner metered **both** divider resistor pairs on the bench with a multimeter — the
 coil-rail divider on GPIO39 and the pack-sense divider — and reports them OK. That
 retires the standing caveat at `include/config/defaults.h` (`VRAIL_DIVIDER_RATIO
 … legs not metered yet`), and it retires it in a specific direction: a divider that
 is not lying means an impossible reading is a **node** event or a **supply** event,
-not a scale error. What the check covers is two resistors. It does not cover the
-ADC's own gain, the 142 mV idle floor on the rail pin, or the node itself, and no
-ohm values were recorded — the pair was called good against its markings, which is
-well inside the ±15 % band these judgements use.
+not a scale error — **for readings taken with the divider fitted as it is now.** What
+the check covers is two resistors. It does not cover the ADC's own gain, the 142 mV
+idle floor on the rail pin, or the node itself, and no ohm values were recorded — the
+pair was called good against its markings, which is well inside the ±15 % band these
+judgements use.
 
-**Side effect the meter did not ask for: the rail HIGH-side judgement is now
-metal-witnessed.** Re-reading today's three pre-dive captures
-(`logs/airpoint_predive_20261204_rblind.log`, `..._stack6144.log`,
-`..._stkslot.log`): 38 HB beats carry `railstate=2` with `rmax=3155`, and 28 carry
-`railstate=0`. `VRAIL_OVERVOLT_MAX_MV` derives to **1255 mV at the pin**
-(13.8 V ÷ 11:1, from the same rated 12 V as the band), so 3155 clears it by 2.5× and
-`railstate=2` is `Rail::kOverVolt` — the shipping image saw the over-volt state and
-published it, on metal, not only in `test_sim` S8. At a metered 11:1 that peak is
-**≈34.7 V at the boost output node**. Two readings of that number are still open and
-they are not the same fault: a boost module set ~35 V with no load on it, or a
-ringing/open-load event — the coil's connected state during those 2026-12-04 runs is
-not written anywhere in the captures. Distinguishing them needs the meter on the node
-(idle, then during `TEST CELLS`), which is the leg §1 P9 already owes for the
-no-load output figure.
+**Void, by the owner, same day: `rmax=3155` is not a reading.** The 2026-12-04
+pre-dive captures (`logs/airpoint_predive_20261204_rblind.log`,
+`..._stack6144.log`, `..._stkslot.log`: **38 beats each** with `railstate=2` and `rmax=3155`, against 28,
+28 and 56 beats with `railstate=0`) were taken while the divider was **not installed
+correctly**, so
+the number is an instrument fault, not a node voltage. It is explicitly **not**
+evidence of ~34.7 V at the coil, and it must not become a constant, a margin, or a
+design constraint. The arithmetic that made it look like a supply was unsound for a
+second, independent reason: **3155 mV is at the top of this pin's usable range** — the
+11 dB attenuation tops out near 3.1 V (`defaults.h`, the same block that chose 11:1 so
+a 12 V rail sits mid-range) — so the pad was **pinned**, the same signature as §1 P1's
+`vbat=34.71`. A clamped input cannot be multiplied by 11. Re-checking where the repo
+had already leaned on it: §1 P22's metal
+paragraph and BENCH's `rblind=` leg both named `rmax=3155` as the reason that leg's
+pre-dive stopped at step 2's rail-rating refusal — both now say what it actually was, a
+mis-installed divider. Consequence for §1 P9: the rail **HIGH-side judgement is not
+metal-witnessed**. It stays graded where it is graded — `test_sim` S8 and the grader
+mutations — and its metal witness still has to come from a real over-volt or a
+starved-node condition on a correctly fitted divider.
 
-**Fail-closed on an absent pack, seen live.** The bench is currently fed from the
-rail side with the pack unplugged, and a read-only capture
-(`logs/railwire_20261205_console.log`, plus a 30 s console read) shows `vbat=21.14`
-steady, `batlow=1`, `al=0x0010` — bit 4 `BIT_BATTERY`. The upper gate is
+The code fact behind that refusal is sound and unchanged: `VRAIL_OVERVOLT_MAX_MV`
+derives to **1255 mV at the pin** (13.8 V ÷ 11:1, from the same rated 12 V as the
+band), so any window peak above 1255 publishes `railstate=2` (`Rail::kOverVolt`). What
+was wrong is the input, not the judgement.
+
+**The supply arrangement on this bench right now, written down because the docs
+assumed otherwise:** the rail is fed **from the bench supply, not from the pack**
+(owner, 2026-12-05) — the pack is unplugged. So rail readings in this state say
+nothing about the pack, and §1 P9's chain (`pack → boost → coil`) is not the circuit
+currently metered: any P9 leg that asks what the pack does under a pulse needs the
+pack back in circuit.
+
+**Fail-closed on an absent pack, seen live.** With the pack unplugged, a read-only
+capture (`logs/railwire_20261205_console.log`, plus a 30 s console read) shows
+`vbat=21.14` steady, `batlow=1`, `al=0x0010` — bit 4 `BIT_BATTERY`. The upper gate is
 `VBAT_IMPLAUSIBLE_V` = `VBAT_CELLS × VBAT_CELL_IMPLAUSIBLE_V` = **4.60 V** at the
-shipped `VBAT_CELLS=1` (defaults.h:120), so 21.14 V is refused as a reading rather
-than believed as a
-well-charged pack: the exact `vbat=34.7` shape from §1 P1, caught. Earlier captures
+shipped `VBAT_CELLS=1` (defaults.h:120), so 21.14 V is refused as a reading rather than
+believed as a well-charged pack: the exact `vbat=34.7` shape from §1 P1, caught. Earlier
+captures
 the same bench produced (`logs/accept_20261204_230348_console.log`, pack fitted) read
 `vbat=4.04–4.06` with `batlow=0`, so nothing in the sense path drifted — the pack left.
+Why the pack-sense pin sits at ~1.9 V with the pack off is not established here; it is
+the sense node's condition, not a divider value, and it is what the ceiling exists to
+refuse.
 
 **Bench consequence, recorded so a red run is not misread:** with the pack unplugged
 the pre-dive BATTERY step cannot PASS, so no dive-creating C2 leg (surface record,
@@ -3671,10 +3693,15 @@ dive file, `--predive` PASS side) can be green on this physical state. Re-run th
 with the pack back on. The rail side is not the thing failing: one `TEST CELLS` on
 today's image ends with `railstate=0 … rfires=3 rmiss=0 rmax=895 rblind=0` on the beat
 (a companion beat shows `rfires=1 rmax=908`), so every commanded window reached the
-800 mV line while the pack judgement was refusing.
+800 mV line while the pack judgement was refusing. Read that peak for what this state
+is: the rail is on the bench supply, so it says **the supply reached the node**, not
+that the boost does it off the pack — the boost-under-load question stays open with the
+pack out of circuit.
 
-**Still not proven here:** whether ~34.7 V is what the coil actually sees, what the
-boost puts out with no load, the starved-boost fault side of §1 P9
+**Still not proven here:** what the rail node actually sits at, idle and under a
+pulse, with the divider fitted as it is now; that the boost produces the rail off the
+pack at all (the pack is out of circuit in this state); the starved-boost fault side of
+§1 P9
 (`railstate=1 rmiss>0` while `vbat` stays healthy), and the ADC gain/floor question
 a resistor meter cannot answer.
 

@@ -939,16 +939,22 @@ coil, so an open lead or shorted coil still passes. If the low-pack run trips at
 
 **Divider legs metered — 2026-12-05, owner, multimeter.** The owed item above that asks
 for "the per-leg resistor meter" is answered: **both** divider pairs, the coil rail's
-and the pack's, metered OK on the bench. Two consequences, recorded in full in BENCH.md's
-2026-12-05 section: the `legs not metered yet` caveat at `include/config/defaults.h` is
-retired, and so is the escape hatch it was guarding — a divider that cannot be blamed
-makes `railstate=2` with `rmax=3155` (38 beats across `logs/airpoint_predive_20261204_rblind.log`,
-`..._stack6144.log`, `..._stkslot.log`) a **node** reading of ≈34.7 V, which metal-witnesses
-the over-volt judgement (`VRAIL_OVERVOLT_MAX_MV` = 1255 mV at the pin) on the shipping
-image rather than only in `test_sim` S8. P9's remaining debt is unchanged in kind — the
-starved-boost fault side, the metered node under a pulse, the boost's no-load output, the
-300 ms pack-terminal sag — plus one question this metering created: is ~34.7 V what the
-coil is actually fed, or was the coil absent while the boost ran unloaded?
+and the pack's, metered OK as fitted, and the `legs not metered yet` caveat at
+`include/config/defaults.h` is retired with it. What that does **not** buy is written in
+full in BENCH.md's 2026-12-05 section, because the first use of it was wrong: the
+2026-12-04 captures (`railstate=2` with `rmax=3155`, 38 beats in **each** of
+`logs/airpoint_predive_20261204_rblind.log`, `..._stack6144.log`, `..._stkslot.log`)
+were taken with the divider **not installed correctly**, so by the owner's ruling that
+number is void — it is an instrument fault, not ~34.7 V at the coil (3155 mV sits at
+the **top of the pin's 11 dB range**, i.e. the pad was pinned — §1 P1's `vbat=34.71`
+signature again, so multiplying it by 11 was never valid), and it must not
+reach a constant, a margin, or a constraint. So the rail HIGH-side judgement is **not**
+metal-witnessed: it stays graded by `test_sim` S8 and the grader mutations, and its metal
+witness needs a real over-volt or starved-node condition on a correctly fitted divider.
+The judgement's own threshold is unaffected (`VRAIL_OVERVOLT_MAX_MV` = 1255 mV at the
+pin, derived from the rated 12 V). P9's remaining debt is unchanged in kind: the
+starved-boost fault side, the metered node under a pulse, the boost's no-load output,
+the 300 ms pack-terminal sag.
 
 
 ### P10 — a bus error line the bench cannot attribute, and an observation that does not exist — **closed, 2026-12-02: the healthy-24 h count came back zero**
@@ -2407,7 +2413,9 @@ rmiss=0 rblind=0`), the console's own fire line closes `3 delivered, 3 windows w
 0 never sampled` — so this run needed no blind credit, and `rblind=0` beside a healthy
 witness is the no-false-positive side of the field being proven. The leg still FAILs
 overall for its known unrelated reasons (the pre-dive stops at step 2's rail-rating
-refusal — `rmax=3155` mV, the un-metered divider, §1 P9; and `worst=` max 508 ms > the
+refusal — `rmax=3155` mV, a reading the owner **voided** on 2026-12-05 because the
+divider was not installed correctly in those runs, so an instrument fault and not a
+rail fault, §1 P9; and `worst=` max 508 ms > the
 300 ms pulse, this item's own other half).
 
 **Still open:** the lost-window shape itself — a beat where `pulses > rfires+rblind` is
@@ -4245,6 +4253,7 @@ who has to catch the next one.
 | "the 64 KiB coredump partition has seen exactly one crash since it was flashed — this one", and "a dump read from that partition is decodable against the ELF already on disk" (§1 P17's step 1, written 2026-12-02) | the read itself: the partition **outlives reflashes** (`pio upload` never writes `0x3f0000`), and the intact dump inside it names build `8ac1bbe42a35f2ee` in `ESP_CORE_DUMP_INFO` while the flashed app's own descriptor at `0x10020` names `07c296f1b8a2f13a` — a different build wrote it, and the Nov-30 crash's own write never started. Decoding that dump against the staged ELF would have produced a confidently wrong backtrace; espcoredump's app-SHA refusal is what caught the inference | §1 P17 |
 | "the [control-task stack] floor is reached before the bench sends anything … so it is a **boot path**" (§1 P21 as filed 2026-12-04, read off `stk=`'s once-per-5-s samples) | the probe build says the opposite on two legs: an idle boot floors at **1520 B** with every drop inside the first 0.4 s and no drop afterwards, while the deep crossings land **0.4–0.5 s after console answers** — 592 B tagged `aircal:gate` beside a CAL AIR gate refusal, 384 B tagged `predive:record+console`. And in the very capture the claim was filed from (`logs/airpoint_predive_20261204_run2.log`), the bench's CAL AIR-in-gate command went out at **t+6.0 s**, before the first shout at t+15.5 s — the "first command at t+46 s" was phase C; the phase-B send was in the same log the claim cited. The 5 s sampling window let a t+6 s event masquerade as boot | §1 P21 (attributed 2026-12-04) |
 | "the control task's free-stack floor stays at or above the 512 B shout line" — the wording `bench_airpoint_predive.py` and the P21 finding used for HB's `stk=` row | `stk=` is `stackwatch::worstFree()`: the **minimum over all six task slots** (`src/main.cpp:576`), not the control task's own number. It read correctly for every capture on file because control *was* the tightest task — the probe proved it by matching the two floors to the byte — but it stopped being the same quantity the moment control's stack went to 6144 B: HB's floor then belongs to another task (2164 B) while control sits at 2440 B. A row labelled by the task it *happened* to be grading would have reddened the fix as a regression, and `bench_bootstack`'s equality join did exactly that until the semantics were read out of the firmware | §1 P21; rows relabelled "the tightest task", join re-specified one-directional (both directions mutation-checked) |
+| "at a metered 11:1, the 38 `railstate=2 rmax=3155` beats in `logs/airpoint_predive_20261204_*.log` are ≈34.7 V at the coil node, which makes the rail HIGH-side judgement metal-witnessed" (written 2026-12-05 into BENCH.md's dated section and §1 P9, from a log re-read, not from the bench) | the owner's bench knowledge voids the number: those runs had the divider **not installed correctly**, so 3155 is an instrument fault, not a node voltage — the pad was **pinned at the 11 dB top**, so the ×11 step was invalid regardless — and no reading, margin or constant may be built on it. The judgement is back to where its witness actually is — `test_sim` S8 and the grader mutations — and the metal side still needs a real over-volt or starved-node leg on a correctly fitted divider | §1 P9's 2026-12-05 update; BENCH.md's 2026-12-05 section, which now says the divider metering covers readings taken **as fitted now** and nothing before it |
 
 
 ---

@@ -1034,18 +1034,51 @@ def grade_boot(lines, expect_web, expect_depth=False):
     return checks
 
 
-def fetch_surface_csv(base, timeout=12.0):
+def fetch_surface_csv(base, timeout=12.0, rejoin_profile="ESP-CCR-3828", wlan="wlan0"):
     """GET /surface.csv. urllib only: the bench tools must not need anything the
     pipx PlatformIO python does not already have.
 
     This is the log's ONLY export path — there are no handset commands for it — so
     it is also the only way the gate can see a surface record after the moment it
-    happened."""
+    happened.
+
+    A dead association reads exactly like a dead web server, and §1 P14/P16 proved
+    THIS PC drops the AP by itself (the 2026-12-05 run lost it mid-battery: every
+    surface.csv fetch timed out at 12 s while a manual GET after a rejoin answered
+    in 0.3 s). So one bench-side rejoin runs before the failure is graded, with
+    web_storm.rejoin's rule — the exit condition is a server that ANSWERS, not an
+    nmcli exit code — and the transcript says so. A board that still refuses to
+    answer after the rejoin keeps its FAIL."""
     import urllib.request
 
-    req = urllib.request.Request(base.rstrip("/") + "/surface.csv")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, r.headers.get("Content-Type", ""), r.read().decode("utf-8", "replace")
+    def once():
+        req = urllib.request.Request(base.rstrip("/") + "/surface.csv")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.headers.get("Content-Type", ""), r.read().decode("utf-8", "replace")
+
+    try:
+        return once()
+    except OSError as first_err:
+        if not rejoin_profile:
+            raise
+        print(f"    (web fetch failed — {type(first_err).__name__}: {first_err}; "
+              f"re-arming this PC's association with {rejoin_profile!r} before "
+              "grading: §1 P14/P16 measured this bench dropping the AP itself)")
+        import subprocess
+        for argv in (("device", "disconnect", wlan), ("connection", "up", rejoin_profile)):
+            try:
+                subprocess.run(("nmcli",) + argv, capture_output=True, timeout=15)
+            except Exception:                              # noqa: BLE001 - bench plumbing
+                pass
+        end = time.monotonic() + 30.0
+        while time.monotonic() < end:
+            try:
+                out = once()
+                print(f"    (rejoined {rejoin_profile}: the server answered)")
+                return out
+            except OSError:
+                time.sleep(2.0)
+        raise first_err
 
 
 def parse_surface_csv(text):
@@ -6608,6 +6641,217 @@ def selftest_wifi_legs():
     return checks
 
 
+def selftest_warmup_gate():
+    """The matchers of the `--warmup-gate` leg, graded on scripted transcripts.
+
+    The leg itself needs ports; its THREE halves — the console refusal
+    sentence after THIS reset, `CALAIR,3`, and the first terminal
+    `E,<t>,7,<code>` = 3 — are what a regression can silently flip. The honest
+    transcript is the shape the 2026-12-05 metal run answered (that run passed
+    the leg at +10.0 s); each lie removes one half, replaces it with a
+    different verdict, or leans on a refusal from BEFORE the leg's reset — an
+    older boot's sentence cannot answer for this one.
+    """
+    reset = 100.0
+    honest_watch = [(100.3, "=== ESP-CCR controller M1 boot ==="),
+                    (102.0, "cal o2: nothing"),
+                    (110.4, "cal air: REFUSED - cells still warming up (20 s left)")]
+    honest_cal, honest_e = "CALAIR,3,0,0,0,0,0,0,20", "E,110,7,3"
+
+    def grade(watch, calair, e_row, stamp=reset):
+        refused = any(WARMUP_REFUSED_SENTENCE in l for t, l in watch if t >= stamp)
+        m = WARMUP_ANSWER_RE.match(calair) if calair else None
+        c = int(m.group(1)) if m else None
+        m = WARMUP_E_ROW_RE.match(e_row) if e_row else None
+        e = int(m.group(1)) if m and int(m.group(1)) in (2, 3, 4, 5, 6) else None
+        return refused and c == 3 and e == 3
+
+    cases = [
+        ("an honest refusal: sentence, CALAIR,3, and E,7,3 all agree",
+         (honest_watch, honest_cal, honest_e), True),
+        ("the sentence exists but only BEFORE the leg's reset (an older boot)",
+         (honest_watch[:2] + [(95.0, "cal air: REFUSED - cells still warming up (28 s left)")],
+          honest_cal, honest_e), False),
+        ("a differently-worded refusal is not the sentence the firmware prints",
+         (honest_watch[:2] + [(110.4, "cal air: REFUSED - cells cold")],
+          honest_cal, honest_e), False),
+        ("no sentence at all after the reset: only the wire claims a refusal",
+         (honest_watch[:2], honest_cal, honest_e), False),
+        ("CALAIR reports sampling started (state 1) — the gate opened: NOT a refusal",
+         (honest_watch, "CALAIR,1,0,2,0,0,0,0,0", honest_e), False),
+        ("CALAIR reports the air floor (code 6): a refusal, but not THIS one",
+         (honest_watch, "CALAIR,6,0,0,0,0,0,0,0", "E,110,7,6"), False),
+        ("first terminal E row is the air floor, not warm-up",
+         (honest_watch, honest_cal, "E,110,7,6"), False),
+        ("the E row never arrived: two claims out of three is not three",
+         (honest_watch, honest_cal, None), False),
+        ("the E row names a different category: not the CAL AIR verdict",
+         (honest_watch, honest_cal, "E,110,6,3"), False),
+    ]
+    checks = []
+    for name, (w, c, e), want in cases:
+        got = grade(w, c, e)
+        checks.append((name, got == want, f"graded {got}, expected {want}"))
+    return checks
+
+
+WARMUP_GATE_S = 30.0          # PREDIVE_WARMUP_MS in include/config/defaults.h
+WARMUP_BOOT_TIMEOUT = 20.0    # same window the boot phase gives a cold reset
+WARMUP_ANSWER_RE = re.compile(r"^CALAIR,(\d+),")
+WARMUP_E_ROW_RE = re.compile(r"^E,\d+,7,(\d+)$")
+
+
+def run_warmup_gate(console, port, baud, settle=1.5, ask_at=10.0, grace=5.0,
+                    watch_stamps=(), reset_stamp=0.0):
+    """The warm-up refusal side, inside the 30 s gate — the leg the battery cannot reach.
+
+    The command phase asks `CAL AIR` 35-40 s after its own cold boot, so on this
+    bench it can only ever SKIP this half: the gate has already closed. The leg
+    therefore resets the controller itself — the same IO0-low/EN-pulse the boot
+    phase and `run_dive_persist` use — reads the banner to start the clock, asks
+    at `ask_at` seconds after it, and grades BOTH sides of one refusal:
+
+      console  the terminal verdict sentence names the warm-up refusal, and
+      wire     the board's own CALAIR answer reports state 3, and
+      wire     the FIRST terminal `E,<t>,7,<code>` after the ask is code 3
+
+    `ask_at < WARMUP_GATE_S` alone is arithmetic about the harness's own clock;
+    it is reported in the detail, not graded. A board that never answers is NOT
+    WITNESSED — a refused ask the harness cannot hear is not evidence of a gate.
+    """
+    checks = []
+    if not port:
+        return [("CAL AIR inside the 30 s warm-up gate (CALAIR,3 + E,<t>,7,3 + console)",
+                 None, "no --handset: the refusal's two wire halves are the whole check")]
+    # Cold boot through EN, the same run-mode reset run_dive_persist uses.
+    # DTR stays low on purpose: pulsing it drives IO0 and latches the ROM
+    # into download mode, which looks like a dead board. And this leg must
+    # NOT readline() the console itself — the run's watcher thread owns that
+    # fd, and a second reader on it gets "device reports readiness to read
+    # but returned no data", which is exactly how this leg died in the
+    # 19:36 battery run. The banner is read from the watcher's stamped copy.
+    console.setDTR(False)
+    console.setRTS(True)
+    time.sleep(0.12)
+    console.setRTS(False)
+    boot_mark, deadline = None, time.monotonic() + WARMUP_BOOT_TIMEOUT
+    while time.monotonic() < deadline:
+        for _t, l in watch_stamps:
+            if _t >= reset_stamp and l.startswith("=== ESP-CCR controller M1 boot ==="):
+                boot_mark = time.monotonic()
+                break
+        if boot_mark is not None:
+            break
+        time.sleep(0.25)
+    if boot_mark is None:
+        return [("CAL AIR inside the 30 s warm-up gate (CALAIR,3 + E,<t>,7,3 + console)",
+                 None, f"no boot banner within {WARMUP_BOOT_TIMEOUT:.0f} s of the EN pulse: "
+                       "cannot time a cold gate")]
+
+    import serial  # pipx platformio venv has it
+    ser = serial.Serial(port, baud, timeout=1.0)
+    try:
+        time.sleep(settle)          # the bridge's sub/announce exchange
+        ser.reset_input_buffer()
+        waited = time.monotonic() - boot_mark
+        if waited >= ask_at:
+            return [("CAL AIR inside the 30 s warm-up gate (CALAIR,3 + E,<t>,7,3 + console)",
+                     None, f"the console sat {waited:.1f} s before the ask could be sent: "
+                           "outside the gate, and a refusal outside the gate is a different test")]
+        time.sleep(ask_at - waited)
+        asked_at = time.monotonic() - boot_mark
+        # The matrix's own `CAL AIR` row asks on the handset port and this leg
+        # does the same. The console echo of the refusal sentence lands in the
+        # run's *_watch.log; the handset answer is carried in the graded
+        # detail below (the run's handset transcript is already flushed by the
+        # time this leg runs, so nothing here mirrors into it).
+        ser.write(b"CAL AIR\r\n")
+        ser.flush()
+
+        calair, e_first, e_at = None, None, None
+        con_seen = []
+        # The shared CALAIR_TERMINAL set omits code 3 because the matrix leg
+        # retries after a warm-up refusal; for THIS ask the refusal is the
+        # terminal verdict — the whole question is the code-3 row.
+        warmup_terminal = (2, 3, 4, 5, 6)
+
+        def note_con(line):
+            # The console is held by the run's watcher thread; a refusal sentence
+            # that thread has already printed (or prints during this window) lives
+            # in `watch`, so grade against that, not a second readline the watcher
+            # would race for the byte.
+            if WARMUP_REFUSED_SENTENCE in line:
+                con_seen.append(line)
+
+        end = time.monotonic() + grace
+        while time.monotonic() < end:
+            line = ser.readline().decode(errors="replace").strip()
+            if not line:
+                break
+            m = WARMUP_ANSWER_RE.match(line)
+            if m and calair is None:
+                calair = int(m.group(1))
+            m = WARMUP_E_ROW_RE.match(line)
+            if m and int(m.group(1)) in warmup_terminal and e_first is None:
+                e_first, e_at = int(m.group(1)), time.monotonic() - boot_mark
+            if e_first is not None and time.monotonic() - end > 0.5:
+                break
+        end = time.monotonic() + 0.5   # one row can lag the answer by ~0.1 s
+        while time.monotonic() < end and e_first is None:
+            line = ser.readline().decode(errors="replace").strip()
+            if not line:
+                break
+            m = WARMUP_E_ROW_RE.match(line)
+            if m and int(m.group(1)) in warmup_terminal:
+                e_first, e_at = int(m.group(1)), time.monotonic() - boot_mark
+        if calair is None:
+            # `CALAIR,` is an ON-REQUEST row (protocol §11): the refusal pushes
+            # the `E,` event but never a CALAIR line, so the state half has to
+            # be asked for. The 19:5x run lost exactly this: console + E row
+            # joined, CALAIR state=None.
+            ser.write(b"GET CALAIR\r\n")
+            ser.flush()
+            end = time.monotonic() + 3.0
+            while time.monotonic() < end:
+                line = ser.readline().decode(errors="replace").strip()
+                m = WARMUP_ANSWER_RE.match(line)
+                if m:
+                    calair = int(m.group(1))
+                    break
+        # The leg's EN pulse cleared the wall clock the protocol phase set
+        # (there is no battery-backed RTC), and dive-persist runs after this
+        # leg and grades its closed dive's epoch stamp — the 20:2x run lost
+        # exactly that: "newest dive (seq 183) epoch 0". Restore the bench
+        # clock on this same port, the same line the matrix uses.
+        ser.write(f"TIME SET {int(time.time())}\r\n".encode())
+        ser.flush()
+        restored, end = False, time.monotonic() + 3.0
+        while time.monotonic() < end:
+            if ser.readline().decode(errors="replace").strip().startswith("OK TIME"):
+                restored = True
+                break
+    finally:
+        ser.close()
+
+    # The console side of the same breath: the watcher thread owns the console,
+    # so the sentence the refusal printed is in `watch` — graded here, seconds
+    # after the ask, and against the boot reset mark so an OLD refusal from an
+    # earlier boot in the same stream cannot answer for this one.
+    for _t, l in watch_stamps:
+        if _t >= reset_stamp:
+            note_con(l)
+    refused = bool(con_seen)
+
+    checks.append((f"CAL AIR asked at +{asked_at:.1f} s (gate {WARMUP_GATE_S:.0f} s) "
+                   "is refused for warm-up",
+                   refused and calair == 3 and e_first == 3,
+                   f"console refusal line seen={refused}, CALAIR state={calair}, "
+                   f"first terminal E,7 row={e_first} at +{e_at if e_at is not None else 0:.1f} s "
+                   f"(asked at +{asked_at:.1f} s, gate {WARMUP_GATE_S:.0f} s); "
+                   f"bench clock restored after the leg's reset={restored}"))
+    return checks
+
+
 def run_dive_persist(console, port, baud, watch, settle=1.5, boot_n=None):
     """Does a closed dive survive a reset?
     record, never the dive". Nothing on the bench had ever tested that promise,
@@ -6882,6 +7126,18 @@ def main() -> int:
                          "the verdict rows and a summary that agrees with its own "
                          "rows. Adds ~35 s and a deliberate reboot, so it is "
                          "opt-in.")
+    ap.add_argument("--warmup-gate", action="store_true",
+                    help="the warm-up refusal side of CAL AIR, which the command "
+                         "phase can never see: it asks 35-40 s after its own cold "
+                         "boot, past the 30 s gate. This leg resets the "
+                         "controller itself, asks `CAL AIR` --warmup-ask seconds "
+                         "after the boot banner (default 10 s, inside the gate), "
+                         "and requires the console's terminal line AND the first "
+                         "wire `E,<t>,7,<code>` in the window to both name the "
+                         "warm-up refusal. Adds ~25 s and a deliberate reboot.")
+    ap.add_argument("--warmup-ask", type=float, default=10.0, metavar="SECONDS",
+                    help="when to ask `CAL AIR`, seconds after the boot banner, "
+                         "under --warmup-gate. Must stay well inside the 30 s gate.")
     ap.add_argument("--vbat-meter", action="store_true",
                     help="meter the battery sense path (docs/REVIEW.md 1 P1, "
                          "BENCH.md C3-c): read HB beats for --vbat-window seconds "
@@ -6932,6 +7188,7 @@ def main() -> int:
                                   *selftest_control_margin(),
                                   *selftest_heap(),
                                   *selftest_cal_air(),
+                                  *selftest_warmup_gate(),
                                   *selftest_predive_line(),
                                   *selftest_vbat_meter(),
                                   *selftest_soak_contract(), *selftest_stream(),
@@ -7290,6 +7547,23 @@ def main() -> int:
     else:
         print("\n(handset checks skipped: pass --handset PORT)")
     cal_mark = len(watch)
+
+    if args.handset and not args.replay and args.warmup_gate:
+        # Before the command phase, on purpose: this leg resets the controller to
+        # get a cold 30 s gate, so the phase that follows runs on the post-refusal
+        # boot, past the gate, where its own `CAL AIR` pass side belongs.
+        print("\n--- CAL AIR inside the warm-up gate: the refusal side ---")
+        warm_reset_stamp = time.time() - T_ORIGIN   # console lines from here on are
+        for name, ok, detail in run_warmup_gate(  # this leg's boot, not an earlier one
+                ser, args.handset, args.baud, args.handset_settle, args.warmup_ask,
+                watch_stamps=watch_stamps, reset_stamp=warm_reset_stamp):
+            print(f"  [{'PASS' if ok is True else 'FAIL' if ok is False else 'SKIP'}] {name}"
+                  + ("" if ok is True else f": {detail}"))
+            if ok is None:
+                skipped += 1
+                print(f"    NOT WITNESSED: {detail}")
+            else:
+                failures += 0 if ok else 1
 
     if args.handset and not args.replay and args.dive_persist:
         # Last, on purpose: the reset below puts a second boot banner in the

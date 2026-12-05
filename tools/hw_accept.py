@@ -91,6 +91,60 @@ SURFACE_RECORD = re.compile(r"^surface: record (?P<seq>\d+) id (?P<id>\d+)"
                             r"(?: value (?P<value>\d+))?(?: .*)?$")
 SURFACE_FAIL = re.compile(r"^surface: record NOT written")
 
+# The surface ring's capacity, read from the firmware's own header instead of typed
+# here: a capacity typed into a grader is a number that can go stale, and this one
+# did. The persistence check asked for `boot count + records written this run`, which
+# on a full ring is arithmetically impossible — 2026-12-04 and 2026-12-05 both failed
+# it (`want at least 260`) while the newest records were demonstrably still there
+# (`surface: 256 records, seq 115..370` covering seq 367..370).
+DIVELOG_H = Path(__file__).resolve().parent.parent / "src/log/divelog.h"
+
+
+def surface_capacity():
+    """SURFACE_MAX_RECORDS from src/log/divelog.h, or None if it cannot be read."""
+    try:
+        txt = DIVELOG_H.read_text()
+    except OSError:
+        return None
+    m = re.search(r"SURFACE_MAX_RECORDS\s*=\s*(\d+)", txt)
+    return int(m.group(1)) if m else None
+
+
+def grade_surface_persistence(boot_n, wrote, new_boot_line):
+    """Did the surface log come back with what this run wrote?
+
+    `boot_n`: the record count the FIRST boot reported. `wrote`: the seqs this run
+    watched the machine write. `new_boot_line`: the `surface: N records, seq a..b`
+    line of the boot AFTER the reset.
+
+    The two claims that survive a ring are the ones graded here: the NEWEST seq this
+    run wrote is still in the log (compaction never renumbers, and the newest records
+    are the ones a diver cares about), and the count is not below what a log of that
+    age must hold — capped at the firmware's own capacity, because a ring that is full
+    reports its capacity and no more, no matter what was appended to it.
+    """
+    cap = surface_capacity()
+    m = SURFACE_LINE.search(new_boot_line) if new_boot_line else None
+    if not wrote:
+        return [("every surface record written before the reset survived it", True,
+                 "nothing was written this run: an empty log is not a lost one"), ]
+    if cap is None:
+        return [("every surface record written before the reset survived it", False,
+                 f"cannot read SURFACE_MAX_RECORDS from {DIVELOG_H}: the ring capacity "
+                 f"is the number this check needs, and without it the check is a guess")]
+    if m is None or not m.group("n"):
+        return [("every surface record written before the reset survived it", False,
+                 f"the boot after the reset does not report its surface log: {new_boot_line!r}")]
+    n_after, hi_after = int(m.group("n")), int(m.group("hi"))
+    want_n = min((boot_n or 0) + len(wrote), cap)
+    detail = (f"boot after reset: {new_boot_line!r}; the first boot said {boot_n} records "
+              f"and this run wrote {len(wrote)} (seq {min(wrote)}..{max(wrote)}); want "
+              f">= {want_n} records (the firmware's ring holds {cap}) and top seq "
+              f">= {max(wrote)}")
+    return [("every surface record written before the reset survived it",
+             n_after >= want_n and hi_after >= max(wrote), detail)]
+
+
 # The depth announce, both forms, captured off the bench link on 2026-11-24:
 #   depth: LPS28DFW @0x5D ready, 1016.7 hPa
 #   depth: ** LPS28DFW @0x5D identified, no sane pressure within 3 s (reads 0.0
@@ -1015,6 +1069,33 @@ def parse_surface_csv(text):
 SURF_COL = {"seq": 1, "epoch": 2, "iso": 3, "id": 4, "name": 5, "value": 6,
             "raw0": 7, "raw1": 8, "raw2": 9, "spread": 10, "samples": 11,
             "flags": 12}
+
+
+def grade_verdict_row(rows, want_seq, verdict):
+    """The one surface row THIS run wrote, graded on its name and value.
+
+    Joined on the seq the console printed. The surface log is a ring capped at
+    SURFACE_MAX_RECORDS (src/log/divelog.h) and it spans boots, so asking "does some
+    `pre_dive_pass` row exist" is a question about history, not about this run — that
+    is exactly how 2026-12-04 and 2026-12-05 both reddened a board that had filed the
+    right record: an older boot's PASS row answered for a run that had just written a
+    FAIL. Missing row is a failure, not a skip: the console said it wrote it.
+    """
+    name, value = verdict
+    mine = next((r for r in rows
+                 if want_seq is not None and r[SURF_COL["seq"]] == want_seq), None)
+    if mine is None:
+        return [("surface log: the row this run wrote is in the export", False,
+                 f"no CSV row with seq {want_seq!r} — the console named that record and "
+                 f"the export does not answer for it"),
+                ("surface log: the verdict is filed under the right id", False,
+                 "no row to grade: the seq the console printed is not in the export")]
+    return [("surface log: the row this run wrote is in the export", True,
+             f"seq {want_seq} is in the export"),
+            ("surface log: the verdict is filed under the right id",
+             mine[SURF_COL["name"]] == name and int(mine[SURF_COL["value"]]) == value,
+             f"seq {want_seq}: name {mine[SURF_COL['name']]!r} value "
+             f"{mine[SURF_COL['value']]!r}, want {name!r} value {value}")]
 
 
 def grade_surface_csv(text, want_rows, boot_hi, console_lines):
@@ -2646,6 +2727,87 @@ def selftest():
     return checks
 
 
+def selftest_surface_ring():
+    """The two ring-aware surface graders, proven on planted faults both ways.
+
+    Both of these reddened healthy boards on 2026-12-04 and again 2026-12-05, for
+    the same underlying reason: the surface log is a RING capped at
+    SURFACE_MAX_RECORDS (src/log/divelog.h) and it spans boots, so "does some row of
+    this name exist" and "is the count at least boot count + what we wrote" are
+    questions about history, not about this run. The honest cases below are today's
+    metal shapes — a full ring (`surface: 256 records, seq 115..370`) with an older
+    boot's `pre_dive_pass` row still in it — and each fault is the failure mode the
+    grader is supposed to keep catching after the arithmetic was fixed.
+    """
+    out = []
+    cap = surface_capacity()
+    out.append(("the ring's capacity is readable from the firmware header",
+                cap is not None and cap > 0,
+                f"surface_capacity() read {cap!r} from {DIVELOG_H}"))
+    if cap is None:
+        return out
+
+    # --- grade_verdict_row: join on the seq, not on "some row of this name" ------
+    def _rows(*lines):
+        return parse_surface_csv("SURFACE,1,2,3,4\n" + "\n".join(lines))[1]
+
+    older_pass = ("R,300,1795518150,2026-11-24T11:02:30Z,13,pre_dive_pass,0,"
+                  "0,0,0,0,0,0")
+    mine = ("R,371,1795518200,2026-12-05T14:22:20Z,16,pre_dive_fail,5,"
+            "0,0,0,0,0,0")
+    res = grade_verdict_row(_rows(older_pass, mine), "371", ("pre_dive_fail", 5))
+    out.append(("a FAIL row is graded as its own seq even with an older boot's PASS "
+                "row in the same ring (2026-12-04's false failure)",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
+    # The other direction of the same trap: an OLDER row that matches the wanted
+    # name AND value exactly. Joining on the seq is what stops a previous boot's
+    # identical-looking verdict answering for a run that saw a different step.
+    res = grade_verdict_row(_rows(mine.replace(",371,", ",300,"),
+                                  mine.replace("pre_dive_fail,5", "pre_dive_fail,4")),
+                            "371", ("pre_dive_fail", 5))
+    out.append(("an older boot's row with the same name AND value does not answer for "
+                "this run's step number",
+                any(not ok for _, ok, _ in res), [d for _, ok, d in res if ok]))
+    res = grade_verdict_row(_rows(older_pass), "371", ("pre_dive_fail", 5))
+    out.append(("the record the console says it wrote, absent from the export, still "
+                "fails both checks", sum(1 for _, ok, _ in res if not ok) == 2,
+                [d for _, ok, d in res if ok]))
+    res = grade_verdict_row(_rows(older_pass, mine.replace(",16,pre_dive_fail,5,",
+                                                          ",13,pre_dive_pass,0,")),
+                            "371", ("pre_dive_fail", 5))
+    out.append(("this run's FAIL filed under the PASS id is refused",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_verdict_row(_rows(older_pass, mine.replace("pre_dive_fail,5",
+                                                           "pre_dive_fail,0")),
+                            "371", ("pre_dive_fail", 5))
+    out.append(("a right-named row with the step number lost (value 0) is refused",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_verdict_row(_rows(older_pass, mine), None, ("pre_dive_fail", 5))
+    out.append(("no seq to join on is a failure, not a pass on the older row",
+                sum(1 for _, ok, _ in res if not ok) == 2, [d for _, ok, d in res if ok]))
+
+    # --- grade_surface_persistence: a full ring cannot reach boot_n + wrote ------
+    honest = f"surface: {cap} records, seq 115..370"
+    res = grade_surface_persistence(cap, [367, 368, 369, 370], honest)
+    out.append(("a full ring that still carries the newest seq passes — the arithmetic "
+                "that demanded 260 of a 256-record ring no longer condemns it",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
+    res = grade_surface_persistence(cap, [367, 371], f"surface: {cap} records, seq 115..370")
+    out.append(("a newest record that did not survive is refused",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_surface_persistence(cap, [367, 368, 369, 370],
+                                    f"surface: {cap - 3} records, seq 118..370")
+    out.append(("a count that fell without the seq range showing it is refused",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_surface_persistence(cap, [367], "surface: log open failed")
+    out.append(("a boot that cannot report its surface log is refused, not skipped",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_surface_persistence(cap, [], "surface: no records yet")
+    out.append(("a run that wrote nothing is not graded as a lost record",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
+    return out
+
+
 def grade_stream(stream, console_lines=()):
     """The facts the controller volunteers, graded over everything it sent.
 
@@ -2717,6 +2879,45 @@ def grade_stream(stream, console_lines=()):
 WARMUP_REFUSED_SENTENCE = "cal air: REFUSED - cells still warming up"
 WARMUP_SAMPLING_SENTENCE = "cal air: sampling"
 
+# How a sampling run ENDED, as the console says it and as the wire numbers it. The
+# English comes straight from cal::AirCal's `why` (src/control/calibration.cpp:109,
+# 117, 180, 220) and the number from the published code domain
+# (src/comms/telemetry_bridge.h:85-91; docs/HANDSET_PROTOCOL.md §4's id-7 row:
+# 2 OK, 3 warm-up, 4 diving, 5 unsettled, 6 no cells, 7 air floor). Same fact, two
+# transports, so a run's console sentence names the code its `E,<t>,7,<code>` row
+# has to carry. Demanding code 2 whatever happened condemned a healthy board twice
+# (2026-12-04, 2026-12-05): the matrix's own CAL AIR was pre-empted when its dive
+# opened, the console said `cal air: FAILED (diving: CAL AIR is a pre-dive act)`,
+# the wire answered correctly with `E,<t>,7,4` — and the check called that verdict
+# missing.
+CALAIR_ENDING_CODE = {
+    "diving: CAL AIR is a pre-dive act": 4,
+    "timeout: no cell window stayed inside its stability band": 5,
+    "no cells present": 6,
+    "bad cells: a fitted cell is under the air floor": 7,
+}
+
+CALAIR_OK_SENTENCE = "cal air: OK"
+CALAIR_FAIL_RE = re.compile(r"cal air: FAILED \(([^)]*)\)")
+
+
+def calair_console_ending(console_lines):
+    """How the console says the sampling run ended: (code, description) or (None, None).
+
+    The FIRST ending in console order, because a long acceptance run samples the air
+    more than once (the matrix's own `CAL AIR`, then the `--cal-air` leg) and the pair
+    has to be the first run's start and its own ending, not the matrix's start against
+    a later leg's OK.
+    """
+    for l in console_lines:
+        if l.startswith(CALAIR_OK_SENTENCE):
+            return 2, "cal air: OK"
+        m = CALAIR_FAIL_RE.search(l)
+        if m:
+            return CALAIR_ENDING_CODE.get(m.group(1)), f"cal air: FAILED ({m.group(1)})"
+    return None, None
+
+
 
 def grade_warmup_side(console_lines, pairs, stream):
     """The air calibration's warm-up half, graded against the side THIS boot could show.
@@ -2732,8 +2933,10 @@ def grade_warmup_side(console_lines, pairs, stream):
     So the board's own console sentence chooses the side, and EACH side is graded
     strictly: the refusal side needs the wire's code 3 with non-zero seconds left and
     its `E,<t>,7,3` row and no CALAIR_OK; the sampling side needs the wire's code 1 and
-    the `E,<t>,7,2` verdict that run earned. If neither sentence is on the console, the
-    calibration produced no act the bench can see and the whole half fails. The one
+    the `E,<t>,7,<code>` verdict for the ending the console names — code 2 only when the
+    run finished OK, 4/5/6/7 when it was pre-empted or failed for a named reason. If
+    neither sentence is on the console, the calibration produced no act the bench can see
+    and the whole half fails. The one
     thing this cannot do is witness the refusal side on a post-gate boot: that comes
     back as an explicit SKIP, not a pass — the refusal side is owed by a leg that asks
     inside the gate (see the --cal-air phase and BENCH.md).
@@ -2775,9 +2978,23 @@ def grade_warmup_side(console_lines, pairs, stream):
                     len(fields) == 9 and fields[1] == "1",
                     f"`GET CALAIR` answered {reply!r}; the console shows a sampling run, "
                     f"so the wire has to be mid-window, not reporting the old state"))
-        out.append(("check", "that sampling run ended with a streamed verdict (E,<t>,7,2)",
-                    ev2 is not None,
-                    ev2 or "the console shows sampling started and no verdict row arrived"))
+        ok_code, ok_said = calair_console_ending(console_lines)
+        rows = [l for l in stream if re.match(r"^E,\d+,7,\d+$", l)]
+        got = int(rows[0].split(",")[3]) if rows else None
+        out.append(("check",
+                    "that sampling run streamed the verdict its own console ending names "
+                    f"(E,<t>,7,{ok_code if ok_code is not None else '<code>'})",
+                    ok_code is not None and got == ok_code,
+                    (f"the console never said how that sampling run ended — no "
+                     f"{CALAIR_OK_SENTENCE!r} and no `cal air: FAILED (...)` line, so the "
+                     f"bench has no verdict to compare against"
+                     if ok_code is None else
+                     (f"console says {ok_said!r}, which is code {ok_code}, and no "
+                      f"`E,<t>,7,<code>` row arrived at all"
+                      if not rows else
+                      (f"the first verdict row on the wire is {rows[0]!r} (code {got}); the "
+                       f"console's ending is {ok_said!r}, code {ok_code}"
+                       if got != ok_code else rows[0])))))
         out.append(("skip",
                     "NOT WITNESSED this run: the warm-up refusal side (CALAIR,3 + E,<t>,7,3)",
                     True,
@@ -2858,7 +3075,14 @@ def selftest_stream():
     # unreachable half has to be named) and must NOT exist on an in-gate run (where the
     # refusal half is reachable and so is not excusable).
     console_open = ["control: SP=0.40 warmup=30s",
-                    WARMUP_SAMPLING_SENTENCE + " (1 Hz x 12, trend-band-limited)"]
+                    WARMUP_SAMPLING_SENTENCE + " (1 Hz x 12, trend-band-limited)",
+                    "cal air: OK  raw cell0=1547 cell1=1560 cell2=1561  worst spread 19"]
+    # Today's metal shape (2026-12-05, logs/accept_20261205_141719_watch.log): the
+    # matrix's own CAL AIR starts sampling and the matrix's own DIVE START pre-empts
+    # it. The console says so and the wire answers with code 4 — the old check wanted
+    # code 2 there and called a healthy board broken, twice.
+    console_preempt = [WARMUP_SAMPLING_SENTENCE + " (1 Hz x 12, trend-band-limited)",
+                       "cal air: FAILED (diving: CAL AIR is a pre-dive act)"]
     console_shut = [WARMUP_REFUSED_SENTENCE + " (24 s left)"]
     pairs_open = [("CAL AIR", ["OK CAL AIR"]),
                   ("GET CALAIR", ["CALAIR,1,0,4,0,0,0,0,0"])]
@@ -2872,6 +3096,24 @@ def selftest_stream():
     out.append(("a post-gate boot grades the sampling side and NAMES the refusal half as "
                 "not witnessed",
                 not _bad(res) and sum(1 for k, *_ in res if k == "skip") == 1, _bad(res)))
+    # The verdict-code join, both directions: the console's ending sentence and the
+    # wire's E,<t>,7,<code> row are the same fact on two transports, so each has to
+    # answer for the other. The first case is the metal capture of 2026-12-05.
+    res = grade_warmup_side(console_preempt, pairs_open, ["E,41,7,4"])
+    out.append(("a sampling run the dive pre-empted passes with the code its own "
+                "ending names (4), not a demanded OK", not _bad(res), _bad(res)))
+    res = grade_warmup_side(console_preempt, pairs_open, ["E,41,7,2"])
+    out.append(("CALAIR_OK streamed for a run the console says was pre-empted is refused",
+                any(not ok for k, n, ok, d in res), ""))
+    res = grade_warmup_side(console_open, pairs_open, ["E,44,7,4"])
+    out.append(("an abort code streamed beside a console that says OK is refused",
+                any(not ok for k, n, ok, d in res), ""))
+    res = grade_warmup_side(console_open, pairs_open, ["E,44,7,5"])
+    out.append(("a settling-failure code beside an OK console is refused",
+                any(not ok for k, n, ok, d in res), ""))
+    res = grade_warmup_side(console_open, pairs_open, [])
+    out.append(("an OK the console claims but the wire never streams is refused",
+                any(not ok for k, n, ok, d in res), ""))
     res = grade_warmup_side(console_shut, pairs_shut, ["E,12,7,3"])
     out.append(("an in-gate boot grades the refusal half strictly and skips nothing",
                 not _bad(res) and not any(k == "skip" for k, *_ in res), _bad(res)))
@@ -5892,16 +6134,9 @@ def run_predive(port, baud, watch, settle=1.5, log=None, web_host=None, boot_hi=
                         text, [(verdict[0], want)], boot_hi, watch):
                     checks.append((f"surface log: {name}", ok_, detail))
                 _, rows = parse_surface_csv(text)
-                both = {r[SURF_COL["name"]] for r in rows}
-                # A FAIL record must not be filed as a pass, and the other way
-                # round: this is the check that a `value` means what the protocol
-                # says it means, not just that some row exists.
-                checks.append(("surface log: the verdict is filed under the right id",
-                               verdict[0] in both and
-                               ((verdict[0] == "pre_dive_pass") ==
-                                any(r[SURF_COL["name"]] == "pre_dive_pass" and
-                                    int(r[SURF_COL["value"]]) == 0 for r in rows)),
-                               f"verdict {verdict}, names: {sorted(both)}"))
+                for name_, ok_, detail in grade_verdict_row(
+                        rows, rec.group("seq") if rec else None, verdict):
+                    checks.append((name_, ok_, detail))
     finally:
         ser.close()
     return checks
@@ -6564,16 +6799,7 @@ def run_dive_persist(console, port, baud, watch, settle=1.5, boot_n=None):
                           "log reads exactly like an empty one"))
     wrote = [int(m.group("seq")) for l in watch[:mark]
              if (m := SURFACE_RECORD.match(l))]
-    if wrote:
-        m2 = SURFACE_LINE.search(sl2) if sl2 else None
-        want_n = (boot_n or 0) + len(wrote)
-        detail = (f"boot after reset: {sl2!r}; the first boot said {boot_n} records and "
-                  f"this run wrote {len(wrote)} (seq {min(wrote)}..{max(wrote)}), "
-                  f"want at least {want_n}")
-        checks.append(("every surface record written before the reset survived it",
-                       bool(m2 and m2.group("n")) and int(m2.group("n")) >= want_n
-                       and bool(m2.group("hi")) and int(m2.group("hi")) >= max(wrote),
-                       detail))
+    checks.extend(grade_surface_persistence(boot_n, wrote, sl2))
     return checks
 
 
@@ -6709,6 +6935,7 @@ def main() -> int:
                                   *selftest_predive_line(),
                                   *selftest_vbat_meter(),
                                   *selftest_soak_contract(), *selftest_stream(),
+                                  *selftest_surface_ring(),
                                   *selftest_stall_budget(),
                                   *selftest_matrix_window(),
                                   *selftest_port_hygiene(),

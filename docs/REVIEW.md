@@ -2688,7 +2688,11 @@ only hearing about it; HB fields are append-only, so this is additive, and
 
 **Immediate consequence for the bench.** This boot's board has `4` latched, so its pre-dive
 fails at step 2 whatever the rig does — reboot before any dive-creating leg (the C2 battery's
-legs that create a dive).
+legs that create a dive). **The reboot half is now witnessed:** after a power-down the same board's
+pre-dive fails at **step 5** (injection/rise — this bench has no gas), not step 2, and its beats
+carry `railstate=0` (`logs/accept_20261205_144901_console.log`, whose boot also prints
+`surface: 256 records, seq 115..370` — see §1 P25). So the lockout is per-boot exactly as claimed,
+and clearing it is free.
 
 **Adjacent, found while citing the divider (2026-12-05, comment fixes only).** Two docs still
 described this pin as un-fitted (`README.md`'s GPIO39 row said `VRAIL_SENSE = 0` and HB
@@ -2712,6 +2716,94 @@ is one sighting in one run, and the idle leg did not reproduce it; and whether `
 today's retirement followed eight misses from a disturbed supply and five clean windows, which is
 exactly the shape the retire rule is written for, so it behaved; whether it behaves for a
 genuinely dead boost that comes back is untested.
+
+### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open)
+
+**What happened, and it is reproducible.** The C2 acceptance battery run three times today
+(`logs/accept_20261205_141004_watch.log`, `…_141719_watch.log`, `…_144901_watch.log`) and once
+on 2026-12-04 (`logs/accept_20261204_230348_watch.log`) prints the same four lines at the dive
+edge — here the 14:49 run verbatim:
+
+> `[  41.41s] surface: record DEFERRED - store busy (pending retried; a lost record shows as surfskip= on HB)`
+> `[  41.41s] cal air: FAILED (diving: CAL AIR is a pre-dive act)`
+> `[  41.44s] surface: record DEFERRED - store busy (pending retried; …)`
+> `[  42.37s] [ 41761][E][vfs_api.cpp:105] open(): /littlefs/surface.tmp does not exist, no permits for creation`
+> `[  42.79s] surface: record 371 id 17 (delayed write)`
+
+The next heartbeat carries `surfskip=1` where the boot beats carried `surfskip=0`, and that is the
+**only** row today's full battery fails: **204 graded rows pass, 1 fails, 1 half not witnessed,
+exit 1**. Four runs, four sightings, same shape.
+
+**The mechanism is named in the source, not inferred.** `surfaceLogAppendBounded`
+(`src/comms/session_wiring.cpp:535`) keeps **one** pending record and opens with:
+
+```cpp
+if (g_surfPendingDue) g_surfLost++;  // a record displaced is a record lost
+…
+g_surfPending = r;                    // :540 — the new record overwrites the parked one
+```
+
+So two verdict records arriving while the store is busy do not queue: the second **displaces the
+first**, and the displaced one is the *older* record. Which two records, and which one went, is
+readable from the print order — `src/main.cpp:1471` calls `surfaceCalAir(…)` (which prints its own
+`surface: record N id 7 value <code>` line, `main.cpp:830`) **before** the `cal air: FAILED (…)`
+sentence at `main.cpp:1510`, so the first `DEFERRED` is that air-calibration record; the second
+`DEFERRED` at +30 ms is the dive-seed continuity record from `main.cpp:934`; and the record that
+finally landed printed **`id 17`** — the continuity one. The loser is the calibration record,
+`id 7 value 4` (`CALAIR_DIVING`, `src/comms/telemetry_bridge.h:88`), and `main.cpp:803` records
+the code, not a boolean, precisely so the log can say *why* a calibration did not happen.
+
+**The export corroborates it independently.** `GET /surface.csv` answers
+`SURFACE,1,256,119,374` — a full 256-record ring covering every write of all three of today's runs
+— and its id-7 rows carry values 2 (66 rows), 3 (74), 5 (4) and 8 (4). **There is no value-4 row
+anywhere in the log**, although four runs printed a diving-aborted calibration, and
+`src/main.cpp:794-795` states that record "does land mid-dive". An entire verdict class is absent
+from a log that spans the runs that should have produced it.
+
+**Why it matters more than one missing row.** The ordering decides who dies, and nothing controls
+the ordering. Today the *less* important of the two records was the one lost; reverse the arrival
+order and the loser is the continuity row, which this repo's own comment describes as
+"the only trace that a diver was owed a ceiling and was handed zero" (`src/main.cpp:931-933`). The
+window is not rare either: it is the dive edge, the one moment when a pre-dive act, a dive seed and
+a pre-dive verdict are all writing at once.
+
+**Why the store was busy is partly named and partly not.** With the ring full at 256 records,
+`SurfaceStore::append` compacts on **every** append: `compactSurface(held, kMaxRecords)` returns
+`drop > 0`, and `compact()` (`src/log/surface_store.cpp:62-99`) copies 255 × 24 B records out to
+`/surface.tmp`, `remove`s and `rename`s, all under the caller's log lock — and `append()` first
+calls `count()` (`surface_store.cpp:39-44`), which opens the file and CRC-checks every record. The
+`/littlefs/surface.tmp` VFS complaint is that path's fingerprint: 1–3 lines per battery run today,
+2 per boot in the 2026-12-04 cycleprobe legs, always on a full-ring board. Meanwhile the bounded
+wait it is racing is **one tick**: `logLockTry(2u)` at `src/comms/session_wiring.cpp:542`, and
+`pdMS_TO_TICKS(2)` rounds up to a single 10 ms tick by that function's own stated rule.
+
+**Diagnosability gap.** The `DEFERRED` sentence says a record was parked, never *which*; `surfskip=`
+is a bare count with no id and no value. Today the identification came from the print order plus the
+export's missing value class — a reconstruction, not a published fact. Nothing on the beat or in the
+boot banner publishes the ring's fill, its `seq` range (that is boot-banner only), or its compaction
+count, although `SurfaceStore::compactions()` exists and is already read by the export's abort check
+(`src/comms/session_wiring.cpp:758`, `src/comms/web_server.cpp:430`).
+
+**What would close it — all of these are owner decisions, none taken here.** (a) a deeper pending
+queue (2–3 × 24 B instead of one) so a dive-edge burst cannot displace a record; (b) batch the
+compaction (`drop` 8 at a time) so a full ring rewrites once per 8 appends rather than per append —
+same family as §1 P22's un-ratified "LittleFS commits moved off ControlTask" half; (c) publish the
+ring's state (fill, `seq` range, compactions) so a capture can witness the condition instead of
+inferencing it. The battery's `surfskip= == 0` row is the witness here, not the problem, and it
+stays red until the owner rules on the policy: making it tolerate 1 would turn a lost verdict record
+into a pass, which is the kind of quiet no-op this repo's rules exist to prevent.
+
+**Still not proven.** Which writer held `g_logMtx` for the ~900 ms the calibration record waited
+(41.41 → 42.79 is the retry landing, not a lock-hold measurement — no instrument publishes lock
+hold time); whether the full-ring compaction is what the tick loses to, or the dive file's own
+opening writes; whether a **real** descent that aborts a live calibration hits the same collision
+(all four sightings are the battery's own `DIVE START` pre-empting its own `CAL AIR`); how many
+records pile up at the edge of a dive that also fails its pre-dive (each of today's runs landed
+**four** records — `17 continuity_restored`, `7 cal_air`, `16 pre_dive_fail`, `17
+continuity_restored`, seq 371-374 — and displaced a fifth, so the pile is at least five attempts
+inside ~90 s and exactly two of them collided); and whether
+`compactions_` counts what the VFS complaint implies, since no `surface: compaction failed` line
+appears in any capture.
 
 ## 2. The finding index
 
@@ -2771,6 +2863,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04, and the period stretch now attributed to named calls the same day; the lost-window shape stays unobserved** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`). **The stretch half, same evening:** `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` time P21's region tags per control iteration (`span` == HB's `worst=`, `attr` inside named brackets, `unattr` = not running), graded by `tools/bench_cycleprobe.py`; the probe first went **blind** (24-byte name width truncated `cycle:fuse-check+sensorcopy`, 1983 violation lines, zero attribution) and then printed a **false** line (`attr=508ms` over four `=0ms` names, the printer reading a table `step()` had cleared) — both fixed with host tests, 6 mutants reddened (`logs/cycleprobe_fixes_mutation_20261204.log`, exit 0). Metal `logs/cycleprobe_20261204_run5.log`, grade **exit 0**: 524 ms = `predive:record+console=508ms` + `predive:announce=11ms`, 522 ms = `aircal:sample+flash=521ms`, `unattr=0ms` on both, probe max span == HB max `worst=` — the stretch is ControlTask's own LittleFS commits, and the console `printf` every earlier leg suspected is the 11 ms term | §1 P22 |
 | **P23** (2026-12-04) | the bench's `CELL DRIFT` (handset FLAGS bit 2) was lighting on a board whose cells agree to 0.003 bar calibrated: the collapse gate measured each ppO2 step over the **100 ms control cycle** while one ADS channel converts every ~200-450 ms, so a −0.021 bar step (150 counts, a third of the drift band) read as 0.21 bar/s against a 0.15 line and **one sample** took the cell's seat | **closed 2026-12-04: fixed on the owner's option A and metal-witnessed; the "a real collapse still excludes" half is host-witnessed only (§1 P23 owed list)** | rates are now measured on **each cell's own sample boundary** (`Ads1115Bus::lastSampleMs` → `SensorData::cellSampleMs` → `loop.cpp`'s `freshMask` → `voting::update(..., freshMask)`), and a collapse must be **confirmed by 2 consecutive falling fresh samples** (`dropoutSamples = 2`, ~0.4 s); "all cells fell" (hypoxia, an alarm not an exclusion) is judged across `hypoxiaWindowMs = 1200` because round-robin edges never share a cycle. Host **1110/1110**, 8-mutant battery exit 0 byte-identical (`logs/voting_sampling_mutation_20261204.log`) — including the original mis-scale, which the battery's **first version missed** (it matched a case name in a passing run; graders now read only `[FAILED]` lines). Metal: `tools/celldrift_probe.py` (quiet → tighten `CELL_DRIFT_BAR` → restore, one exit code) refuses the pre-fix capture at exit 1 (16/41 `T,` rows with bit 2, 10 exclusions) and passes the new image at exit 0 — 300 s of quiet window, **0 exclusions, 0 bit-2 rows**, spread 0.013/0.014 bar, and exactly one exclusion per run inside the deliberately tightened leg, each answered by a rejoin (`logs/celldrift_postfix_20261204_run{2,3}.log`); 15 fixtures + 11 mutants exit 0 (`logs/celldrift_probe_mutation_20261204.log`), the probe's own first run having reddened on two of its own attribution bugs | §1 P23 |
 | **P24** (2026-12-05) | `Rail::kStuckHigh` latched on metal for the first time (console `the node has sat above 800 mV with NOTHING commanded for 2 samples`, beat `railstate=1 → 4`), and **nothing clears it**: `stuck_` is write-once (`src/sensors/rail.h:124`) and `predive.cpp:148` fails the solenoid step on any non-zero `railState`, so two ≥800 mV undriven samples lock pre-dive for the rest of the boot — while the two readings that tripped it are unpublished (`vrail=` removed 2026-12-03), so no capture can witness the verdict it announces | **open**: the standing-rail explanation is **witnessed against** (fresh boot, 355 s, nothing commanded: `railstate=0` for ~355 undriven sweeps, `logs/railidle_20261205_console.log`), leaving a 1 Hz sweep sampling a node that has not decayed after a wide (800 ms) fire as the live suspect | filed; the separating leg is run and reddened one hypothesis; what remains is the one-fire decay leg at 300 and 800 ms, a PLAN.md verdict decision on post-drive grace / retiring `stuck_`, and one appended HB field so the idle side is publishable | §1 P24 |
+| **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 4 of 4 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open**: reproduced 4/4 (three runs today, one on 2026-12-04); the collision and the counter are witnessed, the lock-holder and the hold time are **not**; the ring is full (256/256), and a full ring makes every append a `count()` scan plus a 255-record rewrite through `/surface.tmp` (`surface_store.cpp:62-99`) inside the log lock that `logLockTry(2u)` waits one tick for | filed; the acceptance row `surfskip= == 0` is the witness and stays red — the remedies (deeper pending queue, batched compaction, publishing fill/seq-range/compactions) are owner decisions, not patches | §1 P25 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 
@@ -4369,6 +4462,8 @@ who has to catch the next one.
 | "the [control-task stack] floor is reached before the bench sends anything … so it is a **boot path**" (§1 P21 as filed 2026-12-04, read off `stk=`'s once-per-5-s samples) | the probe build says the opposite on two legs: an idle boot floors at **1520 B** with every drop inside the first 0.4 s and no drop afterwards, while the deep crossings land **0.4–0.5 s after console answers** — 592 B tagged `aircal:gate` beside a CAL AIR gate refusal, 384 B tagged `predive:record+console`. And in the very capture the claim was filed from (`logs/airpoint_predive_20261204_run2.log`), the bench's CAL AIR-in-gate command went out at **t+6.0 s**, before the first shout at t+15.5 s — the "first command at t+46 s" was phase C; the phase-B send was in the same log the claim cited. The 5 s sampling window let a t+6 s event masquerade as boot | §1 P21 (attributed 2026-12-04) |
 | "the control task's free-stack floor stays at or above the 512 B shout line" — the wording `bench_airpoint_predive.py` and the P21 finding used for HB's `stk=` row | `stk=` is `stackwatch::worstFree()`: the **minimum over all six task slots** (`src/main.cpp:576`), not the control task's own number. It read correctly for every capture on file because control *was* the tightest task — the probe proved it by matching the two floors to the byte — but it stopped being the same quantity the moment control's stack went to 6144 B: HB's floor then belongs to another task (2164 B) while control sits at 2440 B. A row labelled by the task it *happened* to be grading would have reddened the fix as a regression, and `bench_bootstack`'s equality join did exactly that until the semantics were read out of the firmware | §1 P21; rows relabelled "the tightest task", join re-specified one-directional (both directions mutation-checked) |
 | "at a metered 11:1, the 38 `railstate=2 rmax=3155` beats in `logs/airpoint_predive_20261204_*.log` are ≈34.7 V at the coil node, which makes the rail HIGH-side judgement metal-witnessed" (written 2026-12-05 into BENCH.md's dated section and §1 P9, from a log re-read, not from the bench) | the owner's bench knowledge voids the number: those runs had the divider **not installed correctly**, so 3155 is an instrument fault, not a node voltage — the pad was **pinned at the 11 dB top**, so the ×11 step was invalid regardless — and no reading, margin or constant may be built on it. The judgement is back to where its witness actually is — the host test `test_overvolt_window_is_a_divider_fault` — and the metal side still needs a real over-volt or starved-node leg on a correctly fitted divider | §1 P9's 2026-12-05 update; BENCH.md's 2026-12-05 section, which now says the divider metering covers readings taken **as fitted now** and nothing before it |
+| "every surface record written before the reset survived it: … want at least 260", "surface log: the verdict is filed under the right id: verdict `('pre_dive_fail', 5)`, names: [… `pre_dive_pass`]", and "that sampling run ended with a streamed verdict (`E,<t>,7,2`)" — three of the six red rows the C2 battery printed on 2026-12-04, re-printed on 2026-12-05 as if they described the board | all three are grader arithmetic that cannot describe a healthy board. (1) the surface log is a **ring capped at 256** (`SURFACE_MAX_RECORDS`, `src/log/divelog.h:411`): asking for `boot count + records written` asks for 260 of a 256-record log that was already full, while the number that matters — the newest `seq` still present — was satisfied (`seq 115..370` covering the run's 367..370). (2) the verdict join scanned **the whole export** for "some row named `pre_dive_pass` with value 0", and the ring spans boots, so an older boot's PASS row answered for a run that had just written a FAIL; the join is on the `seq` the console printed. (3) the CAL AIR check demanded code 2 (OK) whatever the console said: the matrix's own `DIVE START` pre-empts its own `CAL AIR`, the console says `cal air: FAILED (diving: CAL AIR is a pre-dive act)` and the wire answers correctly with `E,<t>,7,4` — and the check called the right answer a missing verdict. Fixed in `tools/hw_accept.py` (capacity now read from `divelog.h` rather than typed, `grade_verdict_row`, `calair_console_ending` + `CALAIR_ENDING_CODE` read from the firmware's own `why` strings and code domain), each side graded: **5 planted grader faults reddened `--selftest` (exit 1, `applied=1 landed=1` each), every restore byte-identical with the clean run back at exit 0, 352 selftest cases** | BENCH.md's 2026-12-05 C2 section; §1 P25 is the row that still legitimately reddens the battery |
+| "the 258 `does not exist, no permits for creation` lines are the core complaining the web layer asked for `/littlefs/app.js`/`style.css`, which this build does not carry — noise with a name" (§1 P10's classifier write-up, 2026-12-04) | re-counted from the bytes today, the number in those nine captures is exactly right: 136 `app.js` + 122 `style.css` = **258**. But the classifier's needle (`FS_MISSING_RE`, `tools/soak_logger.py:142`) is **path-agnostic**, so one bucket covers three different events across `logs/`: 226 `app.js` + 207 `style.css` (page files, benign), ~20 each for `/littlefs/diveN.bin` (the web listing asking for dive files that do not exist), and **23 `/littlefs/surface.tmp`** — which is not the web at all but `SurfaceStore::compact()`'s staging file (`surface_store.h:89`), i.e. a store-side event, and the fingerprint that identified §1 P25's full-ring compactions | §1 P10's write-up is unchanged where it is true; the bucket's meaning is narrowed here, and a soak's `nofile=` count must be read as "the VFS could not open a file", not as page noise |
 
 
 ---

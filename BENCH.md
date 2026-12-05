@@ -118,7 +118,28 @@ tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
                                   # earlier failed FIVE checks in --cal-air on good
                                   # firmware: the leg took a stale warm-up refusal for
                                   # the verdict — see "Calibration honesty" below.)
-tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window/memory/air-calibration graders, no board: 227 cases (re-counted 2026-11-29 after §1 P15; batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read. The 2026-11-29 additions are the four
+tools/.../python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
+                                  --cal-air --predive --dive-persist   # exit 1: 204 PASS, 1 FAIL,
+                                  # 1 NOT WITNESSED — 2026-12-05, today's image, no
+                                  # --expect-depth (no squeeze operator at this bench). The one red
+                                  # row is board-side, not a grader: `surfskip= == 0` fails at max
+                                  # 1 because the surface log's single pending slot is displaced at
+                                  # the dive edge and the record lost is the aborted air-calibration
+                                  # verdict — §1 P25, 4 of 4 dive-creating runs. The rest of this
+                                  # line's history: three of the six red rows in the 2026-12-04 run
+                                  # were grader arithmetic — a 256-record ring asked for 260 records,
+                                  # a verdict joined on "some row of this name anywhere", and a CAL
+                                  # AIR check demanding code 2 while the board correctly answered
+                                  # code 4 (the battery's own DIVE START pre-empts its own CAL AIR).
+                                  # All three fixed and mutation-checked on both sides; the ledger is
+                                  # in the dated 2026-12-05 section. Reboot first if a §1 P24
+                                  # `railstate=4` is latched: predive refuses on any non-zero
+                                  # railState, whatever the rig does.
+tools/.../python tools/hw_accept.py --selftest   # the log/depth/depth-source/ruler/value-cap/dive-file/radio/control-margin/soak-join/stall-budget/NVS-migration/reply-window/memory/air-calibration graders, no board: 352 cases, exit 0 (re-counted 2026-12-05 — the count had drifted from the 227
+                                  # taken on 2026-11-29 after §1 P15, exactly the drift this line
+                                  # exists to warn about; the additions are the ring-aware surface
+                                  # graders and the CAL AIR console↔wire pairing, both landed today).
+                                  # Batch E's `vrail=`/`railstate=` legs and the soak_logger regex join, the stall-budget join that reads `TASK_STALL_CONTROL_MS` out of `defaults.h`, the NVS refusal-vs-live-value leg, and the reply-window rule — a multi-line answer is drained by `family:` and the next command's line is pushed back, not re-read, now bounded twice (deadline + 10-line skip budget) because the first live S3-bridge run proved a bench never offers the silence gap that was the drain's only exit — plus the replay guard, which exits instead of opening a port when `--replay` names a file it cannot read. The 2026-11-29 additions are the four
                                  # memory fields — a beat with no tail, `heapbig > heap`, a floor
                                  # that RISES, a refusal reported clean, a block one byte under the
                                  # ruler and one exactly on it, the handset's `GET HEAP` floor
@@ -3855,6 +3876,80 @@ needs the one-fire decay leg: fire once at 300 ms and once at the 800 ms seed, w
 **Still not proven here:** whether the latch of 2026-12-05 can be reproduced deliberately at
 the widest legal pulse, and whether a *correct* verdict (a drive stage that really holds the
 node up after the gate drops) can be told apart from a sampling artifact without a meter.
+
+### The C2 acceptance battery, run on today's image: 204 rows pass, 1 fails, and that 1 is the board's
+
+Ports named first (`tools/port_id.py --listen 4` → `/dev/ttyUSB0` console, `/dev/ttyACM1` handset
+link live), no soak logger running, board rebooted so §1 P24's latched `railstate=4` was gone
+(`al=0x0000 railstate=0` at the first beat). Prep the C2 block warns about: the HTTP legs need this
+PC on the board's AP, and **the SSID carries the MAC tail** — read it from the run's own boot line
+(`web: AP "ESP-CCR-3828" on 192.168.4.1`), then
+`nmcli device wifi connect "ESP-CCR-3828" password "diveonly"`; joined, `GET /` answered 200 in
+0.48 s and `/surface.csv` 200. `--expect-depth` was **not** passed: there is no squeeze operator on
+this bench, so the dive ran at 0.0 m.
+
+```
+…/python tools/hw_accept.py --expect-web --handset /dev/ttyACM1        # exit 1: 2 fail, 1 skip
+…/python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 \
+        --cal-air --predive --dive-persist                             # exit 1: 204 PASS, 1 FAIL,
+                                                                       # 1 not witnessed
+```
+
+Captures: `logs/accept_20261205_141004_*` (the short pass) and `logs/accept_20261205_144901_*`
+(the full dive-creating battery). The battery drives the console's EN line itself, so it resets the
+board without an operator power-cycle; `grade_boot` requires the banner, so a run that never reset
+fails loudly rather than grading a stale boot.
+
+**The one row that stays red is a board-side finding, not a grader artifact** — `surfskip= lost
+surface records == 0 (max 1)`, written up as **§1 P25**. Reproduced 4 of 4 dive-creating runs (this
+one, the two earlier runs today, and 2026-12-04's): two `surface: record DEFERRED` lines 30 ms apart
+at the dive edge, then `surfskip=1` at the next beat. In every one of those runs the record that
+never arrives is the aborted air-calibration verdict (`id 7 value 4`), and `/surface.csv` on this
+board — `SURFACE,1,256,119,374`, a full ring — contains **no value-4 row at all**.
+
+**Three of the six red rows of 2026-12-04 were graders grading a ring as if it were an append-only
+log, or a verdict as if it could only be "OK".** Fixed in `tools/hw_accept.py`, and each fix is
+graded in both directions — the full ledger is in §5's corrections table:
+
+| the red row | what the grader was doing | now |
+|---|---|---|
+| `want at least 260` surface records after the reset | `boot count + wrote` on a ring capped at **256** (`SURFACE_MAX_RECORDS`, `src/log/divelog.h:416`) — arithmetically unreachable once the log is full, while the newest `seq` was demonstrably present | capacity read from the header (`surface_capacity()`), graded as "newest `seq` still in the log" + "count not below what a log of that age must hold, capped at the firmware's own capacity" |
+| `surface log: the verdict is filed under the right id` | scanned **the whole export** for a `pre_dive_pass` row with value 0; the ring spans boots, so an older boot's PASS row answered for a run that had written a FAIL | `grade_verdict_row` joins on the `seq` the console printed; a missing row is a failure, not a skip |
+| `that sampling run ended with a streamed verdict (E,<t>,7,2)` | demanded code 2 whatever the console said; the matrix's own `DIVE START` pre-empts its own `CAL AIR`, so the board's correct `E,<t>,7,4` was called a missing verdict | `calair_console_ending()` reads the console's own ending sentence, `CALAIR_ENDING_CODE` maps it to the published code domain (`src/comms/telemetry_bridge.h:85-91`, `src/control/calibration.cpp:109-221`), and **the first wire verdict must match it** — an OK beside an aborted run now reddens |
+
+Witness for the three fixes, same rule as every other grader here: **five planted grader faults**
+(each one the old behaviour re-installed) run through `--selftest` — `applied=1 landed=1` for each,
+`--selftest` exit **1** every time with the named case red, restore **byte-identical** each time,
+and the clean `--selftest` back at exit **0** with **352 cases** (`/tmp/opencode/mut_graders_20261205.py`,
+output in this session's transcript; the mutation script is deliberately not kept in `tools/`).
+
+**The 2026-12-04 dive-file failures did not reproduce — and today's dive is thinner evidence, not a
+clearing.** `every verdict the wire streamed is in the file` and `the verdict rows are in the order
+they happened` both PASS today: file `['E,0,6,0','E,0,6,1','E,0,6,2']` vs wire the same three rows,
+in order, `logskip=0`. But today's dive streamed **only** those three rows — the per-cell vote-rejoin
+trio at t=0 — because the dive ran at 0.0 m with `rec=0` and no alarms. The 2026-12-04 shape was an
+event-rich dive (`E,116,1,2`, `E,116,5,2`, `E,116,6,1`). So the join is proven on a quiet dive and
+still unproven on one that raises alarms, excludes a cell and injects: that leg belongs to the gas
+rig, same as the INJECT PASS side of the pre-dive.
+
+**One instrument note the battery surfaced.** The `/littlefs/surface.tmp` VFS complaint
+(`open(): /littlefs/surface.tmp does not exist, no permits for creation`) appears 1–3 times per
+battery run and twice per boot in the 2026-12-04 cycleprobe legs. It is `SurfaceStore::compact()`'s
+staging file (`surface_store.h:89`), and it only appears on a **full-ring** board, where every append
+rewrites the log. `soak_logger`'s `fs_missing_lines` bucket matches that shape on purpose
+(`FS_MISSING_RE`, `tools/soak_logger.py:142`), but its 2026-12-04 write-up names only `app.js` and
+`style.css` — re-counted today, that count is exactly right for those nine captures (136 + 122 =
+258), while across `logs/` the same bucket also holds ~20 lines each for `/littlefs/diveN.bin` (the
+web listing dive files that do not exist) and 23 for `surface.tmp`. So `nofile=` in a soak is "the
+VFS could not open a file", not one kind of event. §1 P25 is where that fingerprint pays.
+
+**Still not witnessed by C2 on this rig:** the warm-up refusal side (`CALAIR,3` + `E,<t>,7,3` — the
+battery reaches `CAL AIR` 35–40 s after its own cold boot, past the 30 s gate, so the refusal is
+unreachable when that row runs; it comes back as an explicit SKIP, never a pass, and is owed by a leg
+that asks **inside** the gate); the pre-dive PASS side (this boot ends at `pre_dive_fail value 5`,
+the injection/rise step, because the bench has no gas — the ring holds exactly one `pre_dive_pass`
+row out of 256, from an older boot); `CAL O2` enrichment beyond the arm refusal; mid-dive cell-proof
+and `CELLPROOF_DEPTH=10`; and §1 P18's re-anchor.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

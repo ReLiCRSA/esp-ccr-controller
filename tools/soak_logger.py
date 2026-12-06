@@ -241,6 +241,13 @@ def new_stats() -> dict:
         "stk_slot_lines": 0,
         "stk_pre_slot_lines": 0,
         "stk_floor_by_slot": {},
+        # The floor across ALL slots, plus who held it, in one pair of keys so a
+        # grader can bound the number without reading a dict: `stk=` is the minimum
+        # over the six task slots, so the bare number is useless without the name
+        # (§1 P21). None / "" means this capture never showed a beat that named its
+        # holder — absence, which soak_replay refuses to score as healthy.
+        "stk_floor_min": None,
+        "stk_floor_slot": "",
         # Memory (docs/REVIEW.md §1 P12). heap_floor is the board's own floor for
         # the whole boot; heap_min_free/heap_min_block are the SOAK's minima over
         # the beats it saw, and heap_min_block is the one that decides whether a
@@ -365,6 +372,8 @@ def apply_hb(m, stats) -> dict:
         stats["stk_slot_lines"] += 1
         prev = stats["stk_floor_by_slot"].get(name)
         stats["stk_floor_by_slot"][name] = free if prev is None else min(prev, free)
+        if stats["stk_floor_min"] is None or free < stats["stk_floor_min"]:
+            stats["stk_floor_min"], stats["stk_floor_slot"] = free, name
     elif stkm:
         stats["stk_pre_slot_lines"] += 1
     # The cycle tail, same era discipline as the stk pair above.
@@ -617,6 +626,8 @@ def selftest() -> int:
                              f"{st3['hb_cycle_lines']}/{st3['hb_cycle_pre_lines']}")
             if st3["max_surfskip"] != 0:
                 fails.append("era line invented a loss counter")
+            if st3["stk_floor_min"] is not None or st3["stk_floor_slot"]:
+                fails.append("a beat that never named a holder invented a stack floor")
 
     # The gate DECISION, graded as a decision: dropping a record is not clean,
     # and a pre-tail capture (no counters at all) still is, because absence is
@@ -707,6 +718,24 @@ def selftest() -> int:
         fails.append(f"per-task minimum drifted: {stats['stk_floor_by_slot']}")
     if stats["stk_floor_by_slot"].get("control") != 1408:
         fails.append(f"tasks merged into one bucket: {stats['stk_floor_by_slot']}")
+    # The cross-slot floor pair (2026-12-06): `stk=` is the minimum over ALL six
+    # slots, so bounding "how tight did ANY task ever get" needs the number and the
+    # name together — a bare minimum says nothing about which task is tight (§1 P21).
+    # A smaller beat under a different holder has to move BOTH halves.
+    stats["hb_lines"] += 1
+    fixtures += 1
+    m = HB_RE.match(hb_fire.format(r="0", f="7", mi="2", mx="912",
+                                   blind=" rblind=0").replace("stk=1408", "stk=588")
+                    + " stkslot=hud")
+    if not m:
+        fails.append("cross-slot floor beat did not match HB_RE")
+    else:
+        apply_hb(m, stats)
+        if stats["stk_floor_min"] != 588 or stats["stk_floor_slot"] != "hud":
+            fails.append(f"cross-slot floor wrong: {stats['stk_floor_min']} "
+                         f"({stats['stk_floor_slot']}) wanted 588 (hud)")
+        if stats["stk_floor_by_slot"].get("hud") != 588:
+            fails.append(f"hud floor not bucketed by task: {stats['stk_floor_by_slot']}")
     # the pre-slot era: the SAME line without the field parses (append-only) and
     # counts as pre-slot, never silently naming a task. Counted as a DELTA on
     # the counter: every earlier fixture line here carries stk= without
@@ -1254,7 +1283,10 @@ def main() -> int:
           f"{stats['max_surfskip']}/{stats['max_contskip']} "
           f"worstmax={stats['max_worst_ms']}ms "
           f"cycle(lines/no-tail)={stats['hb_cycle_lines']}/"
-          f"{stats['hb_cycle_pre_lines']} -> {sum_path}")
+          f"{stats['hb_cycle_pre_lines']} "
+          f"stkfloor={stats['stk_floor_min'] if stats['stk_floor_min'] is not None else 'none'}"
+          f"{'' if stats['stk_floor_min'] is None else ' B (' + stats['stk_floor_slot'] + ')'} "
+          f"bySlot={stats['stk_floor_by_slot']} -> {sum_path}")
     print(f"[soak] {stats['heap_note']}")
     print(f"[soak] {stats['capture_note']}")
     if "i2c_note" in stats:

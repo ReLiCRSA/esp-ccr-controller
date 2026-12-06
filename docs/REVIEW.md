@@ -1176,7 +1176,7 @@ naming them is what stops a soak summary from reading "296 error lines" as a fau
 hiding the one error line that would matter. In capture f alone: 156 lines, **70 non-`HB`**
 (a fresh count, prefix-stripped — the paragraph above said 63 and that figure was not
 re-measured, so treat 70 as the counted number), of which 29 are E-level: 2 radio, 27
-missing-file, 0 other. Graded: `soak_logger.py --selftest` **45 fixtures, exit 0** (was 30, then 41)
+missing-file, 0 other. Graded: `soak_logger.py --selftest` **46 fixtures, exit 0** (was 30, then 41)
 — the three real error shapes must count, the ordinary radio sentences from the same capture
 (`wifi: radio down`, `web: radio off`, `WIFI,1,0,600,1`) and a warning-level `W (…) wifi:`
 line must **not**, the missing-file line must land in its own counter, a non-radio error
@@ -2978,7 +2978,7 @@ an image that had not appended the tail is absence, never a zero-loss claim — 
 `soak_is_clean()`'s gate, extracted out of `main()` so the *decision* has fixtures (the `flag_failures`
 lesson, applied twice). Three mutations reddened, `applied=` printed, restores byte-identical: counters
 not folded; the era branch removed so a tail-less beat counts as clean; the gate narrowed to `logskip`
-only, which reddens naming the lost surface verdict. Suite **45 fixtures exit 0**. Pass side on real
+only, which reddens naming the lost surface verdict. Suite **46 fixtures exit 0**. Pass side on real
 captures: today's log replays exit 0 with all three maxima 0 over **11 571** cycle-bearing beats, and
 the era capture `logs/soak_20261130_204214.log` still replays exit 0 with the shape its docstring
 names. The fold also caught the mechanism without the loss mid-soak: at 12:34–12:39 two 3-pulse
@@ -4677,7 +4677,7 @@ who has to catch the next one.
 
 
 | "`pio test -e native -e native_o2` → **1284 PASSED** (and **1266 at `994025d`**)", quoted in this document's P25 entry and in BENCH.md's gate table | never metered at any commit: the totals are the arithmetic of deltas (`1266 + 7 + 1 + 2 = 1276`, written as 1284). Re-measured 2026-12-06 in throwaway worktrees: **564** native-only at `7869755`, **555** at `994025d`; today **native 568, `native_o2` 568** (**1136** total, exit 0). The individual cases were always real — only the total was invented | this section's P4 entry, BENCH.md's gate table, and `tools/docs_audit.py --native`, which now re-measures the gate on every run and reddens a stale total
-| `logskip=`/`surfskip=`/`contskip=` are "CUMULATIVE lost-record counters since boot" (`soak_logger.py`'s own comment, and the three fields the review names as the loss signal) — implying the soak watched them | true of the wire and of `hw_accept`, false of the 24 h grader: `soak_logger` never folded the tail, so the soak summary printed no loss figure and the replay had no such key — the one loss class that needs no client to trigger it was invisible to the long-run witness. Now folded (maxima + an era split) and joined the exit-code gate; **45 fixtures exit 0**, three mutations reddened, real-capture passes both eras | this section's P25 entry; BENCH.md's soak section
+| `logskip=`/`surfskip=`/`contskip=` are "CUMULATIVE lost-record counters since boot" (`soak_logger.py`'s own comment, and the three fields the review names as the loss signal) — implying the soak watched them | true of the wire and of `hw_accept`, false of the 24 h grader: `soak_logger` never folded the tail, so the soak summary printed no loss figure and the replay had no such key — the one loss class that needs no client to trigger it was invisible to the long-run witness. Now folded (maxima + an era split) and joined the exit-code gate; **46 fixtures exit 0**, three mutations reddened, real-capture passes both eras | this section's P25 entry; BENCH.md's soak section
 
 ---
 

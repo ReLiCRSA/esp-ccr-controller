@@ -73,8 +73,9 @@ python3 tools/<tool>.py --selftest    # for every tool that has one: hw_accept, 
                                       # bench_cairclear, bench_cycleprobe, celldrift_probe,
                                       # docs_audit
 python3 tools/soak_replay.py <log> --want k=v ...   # soak_replay has no --selftest:
-                                      # its witness is grading a REAL capture's counters
-                                      # with --want (BENCH.md, 2026-12-06)
+                                      # its witness is grading a REAL capture's counters with
+                                      # --want (exact), --want-min, --want-max (bounds)
+                                      # (BENCH.md, 2026-12-06)
 python3 tools/docs_audit.py --native  # the docs' own claims on an exit code: every logs/
                                       # citation resolves, every undated --selftest and
                                       # host-gate count is re-measured today (a date only

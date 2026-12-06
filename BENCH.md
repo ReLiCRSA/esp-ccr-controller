@@ -4130,7 +4130,7 @@ Host witnesses, all re-run on this change (exit codes, not prose):
 | `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
 | `pio test -e native -f test_seqlockmodel` | exit 0, **4** cases — new suite, §1 P4's fence counterfactual (see the P4 section below) |
 | `pio run -e esp32` / `pio run -e esp32_cycleprobe` | both **exit 0** — build only, **no upload**: the 24 h soak (`logs/soak_20261205_210353.log`, started 21:03) owns `/dev/ttyUSB0` |
-| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 369 cases** — re-measured 2026-12-06 late night (the 366 of an hour earlier + 3 persistence fixtures pinning D2's batch contract) |
+| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 372 cases** — re-measured 2026-12-06 late night (366 + 3 batch-floor persistence fixtures + 3 multi-batch fixtures pinning the `k` schedule where one batch cannot reach) |
 | `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 24 fixtures** (15 at `994025d`, 18 after the cross-task rule) |
 | `tools/bench_cycleprobe.py logs/cycleprobe_20261204_run5.log` | **exit 0, 10 checks, 0 failures** — the pre-split witness still grades green after the grader grew the cross-task rule (9 checks before it) |
 | `cat logs/accept_20261205_205246_console.log logs/accept_20261205_205246_watch.log \| tools/bench_cycleprobe.py` | **exit 0, 10 checks, 0 failures**, and the summary now publishes `foreign tags refused = 0 over 0 iteration(s)` for a pre-split capture |
@@ -4730,8 +4730,9 @@ claimed **~1010 cases**, both undated, both stale. Both now carry today's measur
       batch arithmetic removed → exit 1 (`applied=batch-arith-removed`); a whole
       extra batch of slack → exit 1 (`applied=extra-batch-loosening`); top-seq
       strictness removed → exit 1 (`applied=top-seq-strictness-removed`); every
-      restore `cmp` byte-identical. `hw_accept --selftest`: **369 fixtures,
-      exit 0**. The 2026-12-04-era fixture `cap−3 after four appends` was a
+      restore `cmp` byte-identical. `hw_accept --selftest`: **372 fixtures,
+      exit 0** (369 at the moment this bullet was written; the three multi-batch
+      fixtures below landed within the hour). The 2026-12-04-era fixture `cap−3 after four appends` was a
       pre-D2 refusal shape and is now legal under the batch (`cap−4` is the
       floor); it moved to `cap−5` to keep its teeth.
 
@@ -4747,6 +4748,29 @@ claimed **~1010 cases**, both undated, both stale. Both now carry today's measur
       spans at 22:33 — 3 ms over the 20 ms split bound, first sighting since the
       split shipped. Not chased on a 23 ms tail with one sample; if the soak or
       the next battery shows a class, it opens §1.
+
+- [x] **While the soak runs — three host-side debts paid, none touching a port:**
+      *P26's not-proven half got a witnessed scan*: both corrected predicates over
+      the whole `logs/` history — **806 files, 67 with fire tails, 19 154
+      fire-tailed beats — zero** `rfires+rblind>pulses`, **zero** `rmiss>rfires`
+      (`logs/p26_history_scan_20261206.txt`, exit 0). The disagreement shape remains
+      host-fixture-only, and that claim now has an exit code behind it.
+      *Drift insurance on the batch floor*: `hw_accept --selftest` grew three
+      multi-batch fixtures (16 appends over a full ring = exactly two batches, floor
+      `cap`, `cap` passes; `cap−1` reddens; two free slots + ten appends = one
+      batch) — mutants in both directions reddened (`applied=batch-count-loosened`,
+      `applied=hard-cap-restored`), restores `cmp` byte-identical, now **372
+      fixtures exit 0**. *The soak close reads legible*: `soak_replay` now prints
+      `max_railumax / hb_railu_(pre_)lines / max_surfpend / max_surfill /
+      max_surfcomp / hb_surf_(pre_)lines` — live combo capture prints `max_railumax
+      142`, `hb_surf_lines 283`, pre-lines 0 (exit 0); the era capture
+      `logs/soak_20261130_204214.log` still replays its named shape, exit 0.
+      Tomorrow's close command, dry-run exit 0 against the live capture already:
+      `~/.platformio/penv/bin/python tools/soak_replay.py
+      logs/soak_20261206_225332.log --want-max max_surfskip=0 --want-max
+      max_logskip=0 --want-max max_contskip=0 --want-min stk_floor_min=2048
+      --want-max max_railumax=799` (the railumax bound: the idle node staying under
+      the pull-in line, cross-checked against `railstate` by two independent fields).
 
 - [x] **The new firmware's soak is RUNNING**: started 22:53:32
       (`logs/soak_20261206_225332.log`, 24 h, closes ~Dec-07 22:53), first beats

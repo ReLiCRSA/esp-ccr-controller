@@ -2767,6 +2767,12 @@ but the readings themselves are nowhere in the capture: `vrail=` was removed fro
 the ADC floor and "reads as a fault to anyone who has not metered the floor"). So no log in
 existence can show what the two tripping samples actually read. The counters `rfires=/rmiss=/
 rmax=/rblind=` are all fire-window fields; nothing publishes the undriven side.
+**No longer true as of 2026-12-06 (D4(iii) landed):** HB now appends
+`railumax=` — the peak node mV on the **undriven** path since boot — and the
+combo's first beats witness it live (`railumax=142`, the idle floor, honest).
+The next stuck verdict can be read against its own evidence: a latch implies
+`railumax >= 800` on the same boot, visible on the beat. The 2026-12-05 latch
+itself still has no witness — the field postdates it.
 
 **What would close it.** (a) ~~A separating metal leg on a fresh boot~~ — **done the same day**
 (`logs/railidle_20261205_console.log`): 355 s with nothing commanded, `railstate=0` the whole
@@ -2783,10 +2789,12 @@ does not explain the one latch the rig did produce at t=142.35 s — see *Still 
 row), whether `stuck_` should be able to retire the way `miss_` does after N clean idle sweeps —
 independent of (b), because even a *correct* stuck verdict currently locks every pre-dive for the
 rest of the boot with no path back. That is a safety-skeleton judgement, not a patch, so it is
-not being made here. (d) If the idle side is to stay judged, publish one field for it (the last
-undriven reading, or the current `stuckRun_`) so a capture can witness a stuck verdict instead of
-only hearing about it; HB fields are append-only, so this is additive, and
-`docs/HANDSET_PROTOCOL.md` is the contract to update.
+not being made here. (d) ~~If the idle side is to stay judged, publish one field for it (the last
+undriven reading, or the current `stuckRun_`)~~ — **landed 2026-12-06 as
+`railumax=` (D4(iii): peak node mV on the undriven path, after D3's surf fields;
+`hb_contract` reads it among 16 regexes).** It publishes the peak rather than the
+last reading, which is what answers the latch question — the next stuck verdict
+is nameable from the beat's own number.
 
 **Immediate consequence for the bench.** This boot's board has `4` latched, so its pre-dive
 fails at step 2 whatever the rig does — reboot before any dive-creating leg (the C2 battery's

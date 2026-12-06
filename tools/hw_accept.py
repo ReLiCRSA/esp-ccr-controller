@@ -2888,6 +2888,25 @@ def selftest_surface_ring():
     out.append(("a boot with free slots evicts nothing: five appends on a ten-room "
                 "ring must all be there",
                 all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
+    # The closed-form batch count k, pinned where one batch cannot reach:
+    # 16 appends over a full ring fire TWO batches (k = 1+(16-0-1)//8 = 2), so
+    # the honest landing is exactly cap; one short of that is a lost record,
+    # not scheduling. A grader that only ever saw single batches could drift
+    # here unnoticed — the 22:36 metal proved k=1, metal at k>=2 never has.
+    res = grade_surface_persistence(cap, list(range(500, 516)),
+                                    f"surface: {cap} records, seq 196..515")
+    out.append(("two batches, sixteen appends: the exact batch floor is cap, "
+                "and cap passes",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
+    res = grade_surface_persistence(cap, list(range(500, 516)),
+                                    f"surface: {cap - 1} records, seq 196..515")
+    out.append(("one record under the two-batch floor is refused",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_surface_persistence(cap - 2, list(range(500, 510)),
+                                    f"surface: {cap} records, seq 198..509")
+    out.append(("two free slots at boot plus ten appends: one batch, floor cap, "
+                "cap passes",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
     res = grade_surface_persistence(cap, [367], "surface: log open failed")
     out.append(("a boot that cannot report its surface log is refused, not skipped",
                 any(not ok for _, ok, _ in res), ""))

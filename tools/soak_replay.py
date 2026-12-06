@@ -128,7 +128,13 @@ def main() -> int:
     keys = ("boots", "safe_boots", "fatal", "panic_lines", "hb_lines",
             "i2c_fault_lines", "core_i2c_lines", "lossy_lines", "gap_events",
             "max_logskip", "max_surfskip", "max_contskip", "max_worst_ms",
-            "hb_cycle_lines", "hb_cycle_pre_lines")
+            "hb_cycle_lines", "hb_cycle_pre_lines",
+            # The combo fields (2026-12-06 D2/D3/D4): maxima plus their era splits,
+            # so a capture from an image without the fields reads as absence, never
+            # as a zero-claim — same rule as the cycle tail above.
+            "max_railumax", "hb_railu_lines", "hb_railu_pre_lines",
+            "max_surfpend", "max_surfill", "max_surfcomp",
+            "hb_surf_lines", "hb_surf_pre_lines")
     for k in keys:
         print(f"  {k:16s} {stats[k]}")
     print(f"  i2c keys         {stats['i2c_faults']}")

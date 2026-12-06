@@ -75,6 +75,10 @@ python3 tools/<tool>.py --selftest    # for every tool that has one: hw_accept, 
 python3 tools/soak_replay.py <log> --want k=v ...   # soak_replay has no --selftest:
                                       # its witness is grading a REAL capture's counters
                                       # with --want (BENCH.md, 2026-12-06)
+python3 tools/docs_audit.py --native  # the docs' own claims on an exit code: every logs/
+                                      # citation resolves, every undated --selftest and
+                                      # host-gate count is re-measured today (a date only
+                                      # grandfathers if it is older than today)
 pio run -d handset/<name>             # handset/ sketches are their own projects, on purpose
 ```
 

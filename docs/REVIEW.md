@@ -382,8 +382,10 @@ nothing and the log says so — round 3 re-measured it in the right direction).
 
 Round D measured the detector. `esp_task_wdt_init(3, true)` at `src/main.cpp:1627` asks
 for 3000 ms and the measured expiry is **3011–3061 ms** (3061/3011 with SensorTask
-subscribed alone, 3059/3019 with all four — `logs/twdt_measure_1.log`,
-`twdt_measure_2.log`, `twdt_mask_1.log`). The SDK's own `CONFIG_ESP_TASK_WDT_TIMEOUT_S 5`
+subscribed alone, 3059/3019 with all four — `logs/twdt_measure_1.log` and
+`twdt_mask_1.log` hold those probe lines; the second attempt's
+`twdt_measure_2.log` logged zero bytes and was deleted under the owner's 2026-12-06
+D5 hygiene ruling, contributing nothing to the measurement). The SDK's own `CONFIG_ESP_TASK_WDT_TIMEOUT_S 5`
 decides nothing, because nothing in the linked image initialises the watchdog before that
 call, and `CONFIG_ESP_TASK_WDT_INIT` is a macro this SDK never reads. And it **subscribes
 no idle task at all** — the review's premise that a hogged core trips the watchdog through

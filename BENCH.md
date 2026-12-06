@@ -4347,8 +4347,9 @@ fire-witness block's "26 fixtures" is dated as metered that day rather than rewr
 list's `hw_accept` 361 survived untouched because its own "(re-counted 2026-12-05)" is a dated figure
 by the rule.) It also surfaced six EMPTY artifacts under `logs/` as a hygiene note (the
 `soak_*_capture.bin` sidecars are empty by design until a panic writes bytes;
-`soak_20261129_200808.log` / `twdt_measure_2.log` / `soak_start_20261205.out` are
-failed-or-superseded starts a human should decide on).
+`soak_20261129_200808.log` / `twdt_measure_2.log` / `soak_start_20261205.out` were
+failed-or-superseded starts — deleted 2026-12-06 under the owner's D5 ruling, after
+their doc citations were amended; the P3 numbers live on in `twdt_measure_1.log`).
 
 **Added the same day: `--native`.** The count class this first version could not see was the host
 gate's own case count — so the tool now measures `pio test -e native` and `-e native_o2`

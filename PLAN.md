@@ -27,6 +27,10 @@ and those documents have to follow it.
 | Mid-dive cell proof | At ~10 m push setpoint to 1.10; vote group must prove >1.0, else clamp all setpoints to ≤0.90 + alarm (diver-overridable, always logged) |
 | Alarms | Low 0.18, high 1.40, injection wall 1.45, hard cutoff 1.60, CNS alarm 80% — all configurable (alarm **below** the wall: §16) |
 | Setpoints | 4 configurable with depth crossover + hysteresis (defaults 0.40 / 0.70 / 1.00 / 1.30) |
+| Surface ring eviction | **Batched: 8 evicted per compaction** (`SURFACE_COMPACT_SLACK`, owner's D2 ruling 2026-12-06, on P25's 305–530 ms full-file rewrites at ring-full). Changes frequency, not burst size; crash safety unchanged (staging tmp + rename). The pre-D2 one-per-append policy is superseded. |
+| Stuck-rail pre-dive policy | A latched `kStuckHigh` from an earlier boot **alone does not refuse pre-dive** (owner's D4(i) ruling 2026-12-06): refusal stands while a witness is unclosed or codes 1/2/3 are live; `CELLPROOF OVERRIDE` stays the manual lift. Patch prepared; rides the post-split witness flash. |
+| Stuck-latch cause on the beat | `railumax=` (undriven-path peak mV) appended to HB so the next latch witnesses its own cause (owner's D4(iii) ruling 2026-12-06); HB fields stay append-only, graded by `tools/hb_contract.py`. |
+
 | Deco | Bühlmann ZHL-16C + gradient factors, GF low/high configurable; UART exposes NDL, total deco time, stop ladder (next stop depth+time) |
 | Handset | ASCII line protocol, defined from scratch, UART2 @ 115200 |
 | Battery | Full support: divider sense on ADC1, alarms, pre-dive check, per-snapshot logging. The coil rail is the second rail and has its own sense input; **compiled ON since 2026-12-03 (divider fitted, path metal-proven)** — see the rail-verdict row below for what is judged |

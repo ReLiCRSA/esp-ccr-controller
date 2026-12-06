@@ -4130,7 +4130,7 @@ Host witnesses, all re-run on this change (exit codes, not prose):
 | `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
 | `pio test -e native -f test_seqlockmodel` | exit 0, **4** cases — new suite, §1 P4's fence counterfactual (see the P4 section below) |
 | `pio run -e esp32` / `pio run -e esp32_cycleprobe` | both **exit 0** — build only, **no upload**: the 24 h soak (`logs/soak_20261205_210353.log`, started 21:03) owns `/dev/ttyUSB0` |
-| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 366 cases** — re-measured 2026-12-06 night after §1 P26 (the 2026-12-05 run recorded 364: 361 at HEAD + 2 planted counter/console shapes + 1 pass-side pairing; P26's identity fix added two more) |
+| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 369 cases** — re-measured 2026-12-06 late night (the 366 of an hour earlier + 3 persistence fixtures pinning D2's batch contract) |
 | `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 24 fixtures** (15 at `994025d`, 18 after the cross-task rule) |
 | `tools/bench_cycleprobe.py logs/cycleprobe_20261204_run5.log` | **exit 0, 10 checks, 0 failures** — the pre-split witness still grades green after the grader grew the cross-task rule (9 checks before it) |
 | `cat logs/accept_20261205_205246_console.log logs/accept_20261205_205246_watch.log \| tools/bench_cycleprobe.py` | **exit 0, 10 checks, 0 failures**, and the summary now publishes `foreign tags refused = 0 over 0 iteration(s)` for a pre-split capture |
@@ -4690,6 +4690,68 @@ claimed **~1010 cases**, both undated, both stale. Both now carry today's measur
       **Still owed from the owed-list:** the dive-creating battery re-run on
       the release image itself (tonight's battery legs ran on the cycleprobe
       build — that is the split's instrumented half, not the dive image).
+
+## 2026-12-06 late night — the second-flash combo meets metal, and D2's batching reddens the bench's own contract (then the contract is fixed, witnessed)
+
+- [x] **The combo lands whole** (`2e92077`): D3 ring-state publish, D2 drop-8
+      compaction batching, D4(iii) `railumax=`, D4(i) stuck-high pre-dive policy —
+      all four owner-ruled (PLAN.md). Host witnesses at the landing: native+native_o2
+      **1146 exit 0**, `hb_contract` 16 reader regexes over all 40 fields,
+      `soak_logger --selftest` 51, docs_audit exit 0. Doc counts bumped in the same
+      commit (46→51 ×2, 1136→1146, regexes 14→16).
+
+- [x] **D3 + D4(iii) fields are live and honest on metal** — every beat of both
+      batteries and of the new soak carries `surfpend=0 surfill=N surfcomp=C
+      railumax=142` after `stkslot=`; `hb_contract` keeps the order pinned.
+
+- [x] **D2's batching seen doing exactly what the ruling says — and that reddened
+      `hw_accept`'s persistence check, correctly in one direction and wrongly in
+      the other.** Battery at 22:33 (cycleprobe image): boot `surface: 256 records,
+      seq 180..435`, six appends (seq 436..441), boot after reset
+      **`254 records, seq 188..441`**. One compaction batch, not six: `surfcomp`
+      0→1, `surfill` 256→250..252, and the missing seqs are exactly the eight the
+      batch evicts minus the six slots the appends refilled. The check demanded
+      `>= 256` — a **pre-D2 hard-cap floor**. The firmware matched the ruling; the
+      grader encoded the old contract.
+
+- [x] **The persistence witness updated to the batch contract, exactly and
+      witnessed.** `hw_accept` now reads `SURFACE_COMPACT_SLACK` from
+      `divelog.h` — the same anti-staleness rule the capacity already followed —
+      and computes the batch schedule: with `w` appends and `below` free slots at
+      boot, `k = 1 + (w−below−1)//slack` rewrites evict `k·slack` records; the
+      count floor is `boot + w − k·slack` — **one more lost record reddens**, and
+      the top-seq claim stays strict (batching never renumbers, never eats the
+      newest). Retention cost now explicit: a full ring can sit at
+      capacity−slack+1 = **249** readable records between batches — the oldest
+      surface verdicts, bounded; the dive logs on `spiffs` are untouched by this
+      path. Selftest fixtures added both ways: tonight's exact shape (254 after,
+      top seq carried) PASSES; 252 after reddens; one-past-floor with no seq-range
+      story reddens; a boot with free slots must lose nothing. Mutations:
+      batch arithmetic removed → exit 1 (`applied=batch-arith-removed`); a whole
+      extra batch of slack → exit 1 (`applied=extra-batch-loosening`); top-seq
+      strictness removed → exit 1 (`applied=top-seq-strictness-removed`); every
+      restore `cmp` byte-identical. `hw_accept --selftest`: **369 fixtures,
+      exit 0**. The 2026-12-04-era fixture `cap−3 after four appends` was a
+      pre-D2 refusal shape and is now legal under the batch (`cap−4` is the
+      floor); it moved to `cap−5` to keep its teeth.
+
+- [x] **Release image reflashed with the combo and given the full dive-creating
+      battery clean** (22:49) — **exit 0, 0 failures**: the persistence check
+      green under the batch contract, pre-dive green with D4(i) aboard (healthy
+      boot behaves as before; the stuck-history-alone path was not exercised —
+      no latch occurred, P24's lone sighting stays un-reproduced), stack floor
+      **2320 B (sensor)** ≥ 2048 — D1 holds under the combo. This also clears the
+      owed "battery re-run on the release image" from the earlier list.
+
+- [x] **Sighting, named not chased:** `surf:post-tail = 23 ms` on one of 9 control
+      spans at 22:33 — 3 ms over the 20 ms split bound, first sighting since the
+      split shipped. Not chased on a 23 ms tail with one sample; if the soak or
+      the next battery shows a class, it opens §1.
+
+- [x] **The new firmware's soak is RUNNING**: started 22:53:32
+      (`logs/soak_20261206_225332.log`, 24 h, closes ~Dec-07 22:53), first beats
+      already carry the four new fields; `soak_logger`'s 51-fixture fold will
+      grade `max_railumax` / surf fills / `railstate` tallies at the close.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

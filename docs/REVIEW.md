@@ -2826,7 +2826,7 @@ rail counters (fire/overvolt/unseen/stuck/pre-fire) `0/0/0/0/0`, `boots=0
 panic=0 gaps=0`. The 2026-12-05 t+142.35 s latch remains the only one this rig
 has produced.
 
-### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open: holder measured, remedies (a) 3-slot queue + (b) commit off ControlTask **ruled 2026-12-06 and implemented host-side**; the metal witness and (c) ring-state publish are still open)
+### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open: holder measured; (a)+(b) ruled 2026-12-06 and **metal-witnessed the same night** — the split's battery rows read loss-green (thin: 24 beats), and D2's drop-8 batch was seen on metal exactly as ruled (one batch for six appends, fill 256→254; the retention cost, a floor of capacity−slack+1, is now encoded in the persistence witness); (c) **partially landed** as D3's `surfpend=/surfill=/surfcomp=` fields — the seq-range half stays unruled)
 
 **What happened, and it is reproducible.** The C2 acceptance battery run three times today
 (`logs/accept_20261205_141004_watch.log`, `…_141719_watch.log`, `…_144901_watch.log`) and once

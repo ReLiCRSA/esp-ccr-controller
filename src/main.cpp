@@ -2619,10 +2619,10 @@ void setup() {
 
     TaskHandle_t hSensor = nullptr, hHud = nullptr, hSup = nullptr, hControl = nullptr;
     xTaskCreatePinnedToCore(sensorTask,    "sensor",     4096, nullptr, 24, &hSensor, 0);
-    xTaskCreatePinnedToCore(hudTask,       "hud",        4096, nullptr, 10, &hHud, 1);
+    xTaskCreatePinnedToCore(hudTask,       "hud",   TASK_STACK_HUD_BYTES, nullptr, 10, &hHud, 1);
     xTaskCreatePinnedToCore(supervisorTask,"supervisor", 3072, nullptr, 25, &hSup, 0);
     BOOTSTACK_CREATOR("sensor", 4096, hSensor != nullptr);
-    BOOTSTACK_CREATOR("hud", 4096, hHud != nullptr);
+    BOOTSTACK_CREATOR("hud", TASK_STACK_HUD_BYTES, hHud != nullptr);
     BOOTSTACK_CREATOR("supervisor", 3072, hSup != nullptr);
     // The controller owns the valve, so it is created last and only when the
     // boot is clean: SAFE mode never starts it, and the pin stays pulled down.

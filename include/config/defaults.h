@@ -379,6 +379,17 @@
 // ~2.4 KB. Owner's call: the deep paths are ordinary once-per-command work,
 // not something to restructure the console model around; the margin moves.
 #define TASK_STACK_CONTROL_BYTES    6144
+// HUD task stack, bytes. RULED (owner's D1) and adopted 2026-12-06: the
+// surface-log commit now runs on hudTask (the storage split), and §1 P21
+// metered that path at ~3.7 KB when it ran on the 4096 B control task. hud
+// held the GLOBAL floor all day: 2076 B idle, falling to **588 B at
+// 12:35:46 under a dive-edge window** (2026-12-05 soak, stk= beside
+// stkslot=hud, held for 434 beats) — the commit path's depth on hud had
+// never been metered, and 4096 B proved too tight to leave it that way.
+// 6144 B costs 2048 B of DRAM against a 181 104 B heap floor (same soak,
+// ~1.1%). Closure witness: the post-flash capture must show hud's floor
+// ≥ 2048 B (owner's gate, 2026-12-06) — graded tonight, not claimed yet.
+#define TASK_STACK_HUD_BYTES        6144
 #define TASK_STALL_CONTROL_MS       1500
 // Software fuse on the output path: the solenoid pin may not stay HIGH longer
 // than this, whatever the control logic asked for. A pulse is 300 ms, so this

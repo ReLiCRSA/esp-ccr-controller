@@ -67,10 +67,13 @@ public:
         ACT_WIFI = 1 << 3,         // wifiEnabled() changed: bring radio up/down
         ACT_CAL_AIR = 1 << 4,      // run the air calibration on live samples
         // Bits 5..8 (CAL O2 ARM/CONFIRM/CANCEL, CAL DEPTH) were retired
-        // 2026-11-24, not renumbered: the commands they served are refused on
-        // the wire now (`ERR not implemented`), because nothing on the board
-        // consumed them — the O2Sequencer was never instantiated and the depth
-        // request flag was raised and never read. They are recorded here so the
+        // 2026-11-24, not renumbered: the commands they served were refused on
+        // the wire as of that date (the then-current `ERR not implemented`,
+        // since reworded — today CAL DEPTH falls through to the grammar's
+        // unknown-target refusal; HANDSET_PROTOCOL §3's refusal vocabulary is
+        // the authority and docs_audit's wire pass keeps it honest). CAL O2
+        // itself was re-wired 2026-11-30 with a consumer. What stays true is
+        // why the bits are recorded: nothing recycled a number. They are recorded here so the
         // next action bit added is 1 << 13, never a recycled number: a hook
         // that means something different from what the sender thought is exactly
         // the class of bug the protocol's append-only rule exists to prevent.

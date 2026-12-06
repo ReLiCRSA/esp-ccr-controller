@@ -329,7 +329,85 @@ def audit_counts(text_by_doc: dict, measured: dict) -> list:
     return rows
 
 
-def run_audit(root: Path, docs: list, python: str) -> int:
+def measure_native_gate(pio: str, root: Path) -> dict:
+    """`pio test -e native` and `-e native_o2`, each graded on exit code; returns
+    {env: case count} read from the summary line. ~55 s, host-only."""
+    per = {}
+    for env in ("native", "native_o2"):
+        try:
+            p = subprocess.run([pio, "test", "-e", env], capture_output=True,
+                               text=True, cwd=str(root), timeout=1200)
+        except FileNotFoundError:
+            print(f"[FAIL] {pio} not on PATH: --native cannot measure the host gate",
+                  file=sys.stderr)
+            return {}
+        if p.returncode != 0:
+            print(f"[FAIL] {pio} test -e {env} exit {p.returncode}: the gate is red, "
+                  f"its case-count claims cannot be graded", file=sys.stderr)
+            return {}
+        m = re.search(r"(\d+) test cases: \1 succeeded", p.stdout)
+        if not m:
+            print(f"[FAIL] no case-count summary from -e {env}", file=sys.stderr)
+            return {}
+        per[env] = int(m.group(1))
+    return per
+
+
+def audit_native_claims(text_by_doc: dict, per_env: dict) -> list:
+    """Rows for the OTHER drift class the 2026-12-06 audit found: the host gate's
+    case count, cited as `pio test -e native …` claims. Graded only with
+    --native, because measuring means running the gate. A cited count must equal
+    one env's measured total or their sum (the docs quote both styles); the same
+    provenance rules apply — an older date or commit pin beside the number, or a
+    dated section, makes it a dated figure; a date equal to TODAY does not."""
+    rows = []
+    totals = set(per_env.values()) | {sum(per_env.values())}
+    label = " + ".join(f"{e}={n}" for e, n in per_env.items())
+    for doc, text in text_by_doc.items():
+        meta = lines_meta(text)
+        for ln, line in enumerate(text.splitlines(), 1):
+            if "pio test -e native" not in line or "-f " in line:
+                continue     # per-suite claims name a suite this pass cannot measure
+            hits = list(re.finditer(r"\b(\d{2,5})\b\s*(?:cases|case\(s\)|PASSED)",
+                                    line, re.IGNORECASE))
+            if not hits:
+                continue
+            prov = [x.span() for x in PROV_DATE.finditer(line)]
+            prov += [x.span() for x in PROV_COMMIT.finditer(line)]
+
+            def in_prov(pos: int) -> bool:
+                return any(s <= pos < e for s, e in prov)
+
+            nums = [x for x in re.finditer(r"\d{2,}", line) if not in_prov(x.start())]
+            for hi, h in enumerate(hits):
+                num = int(h.group(1))
+                if meta[ln - 1]:
+                    rows.append((doc, ln, "pio test", num, "host gate",
+                                 "provenance", "inside a dated section / round record"))
+                    continue
+                lo = max(h.start() - 60, hits[hi - 1].end() if hi else 0,
+                         max([x.end() for x in nums if x.end() <= h.start()] or [0]))
+                right = [x.start() for x in nums if x.start() >= h.end()]
+                right += [hx.start() for hx in hits[hi + 1:]]
+                around = line[max(0, lo):min(len(line),
+                                            min([h.end() + 60] + right + [10 ** 9]))]
+                if any(older_than_today(m.group(1)) for m in PROV_DATE.finditer(around)) \
+                        or PROV_COMMIT.search(around):
+                    rows.append((doc, ln, "pio test", num, "host gate", "provenance",
+                                 "dated/commit-pinned figure, reported not graded"))
+                    continue
+                if num in totals:
+                    rows.append((doc, ln, "pio test", num, "host gate", "fresh-ok",
+                                 f"today: {label}, combined {sum(per_env.values())}"))
+                else:
+                    rows.append((doc, ln, "pio test", num, "host gate", "fresh-stale",
+                                 f"today: {label}, combined "
+                                 f"{sum(per_env.values())} — no match"))
+    return rows
+
+
+def run_audit(root: Path, docs: list, python: str, native: bool = False,
+              pio: str = "pio") -> int:
     text_by_doc = {}
     for d in docs:
         p = root / d
@@ -381,6 +459,28 @@ def run_audit(root: Path, docs: list, python: str) -> int:
           f"(reported), {cstat['unparsed']} unparsed, {cstat['no-measure']} unmeasured")
     for t in TOOLS:
         print(f"           {t:26s} exit {measured[t][0]:>2}  measured {measured[t][1]}")
+
+    if native:
+        per = measure_native_gate(pio, root)
+        if not per:
+            fails += 1
+        else:
+            nrows_all = audit_native_claims(text_by_doc, per)
+            nstat = {k: 0 for k in ("fresh-ok", "fresh-stale", "provenance")}
+            for doc, ln, tool, num, unit, status, detail in nrows_all:
+                nstat[status] += 1
+                if status == "fresh-stale":
+                    fails += 1
+                    print(f"[FAIL] stale host-gate count: {doc}:{ln}: cited {num} "
+                          f"{unit} — {detail}")
+            print(f"[docs_audit] host-gate counts cited: {nstat['fresh-ok']} match "
+                  f"today, {nstat['fresh-stale']} stale, {nstat['provenance']} "
+                  f"dated/pinned (reported)")
+            for e, n in per.items():
+                print(f"           pio test -e {e:21s} exit  0  measured {n}")
+    else:
+        print("[note] host-gate case counts NOT graded this run — pass --native "
+              "to measure `pio test -e native -e native_o2` and grade them")
     return 1 if fails else 0
 
 
@@ -531,6 +631,43 @@ def selftest() -> int:
         c = crows("`--selftest` 999 cases somewhere far from any tool name")
         expect("an unanchored mention is not graded as any tool's count", c == [], str(c))
 
+        def grows(text):
+            return [(int(r[3]), r[5]) for r in audit_native_claims(
+                {"BENCH.md": text}, {"native": 568, "native_o2": 568})]
+
+        c = grows("| `pio test -e native -e native_o2` | exit 0, 1136 cases PASSED |")
+        expect("a combined host-gate count that matches today's gate is fine",
+              c == [(1136, "fresh-ok")], str(c))
+
+        c = grows("`pio test -e native` exit 0, 568 cases")
+        expect("an env-scoped gate count is accepted too (the docs quote both "
+               "styles)", c == [(568, "fresh-ok")], str(c))
+
+        c = grows("| `pio test -e native -e native_o2` | **exit 0, 1284 cases "
+                  "PASSED** (1266 at `994025d`; +7 gate cases) |")
+        expect("the drift this audit actually found: an undated 1284 claim beside "
+               "a commit-pinned figure — the live number is graded, the pinned one "
+               "carries no unit word and is not reported",
+               c == [(1284, "fresh-stale")], str(c))
+
+        c = grows("`pio test -e native -e native_o2` 1284 cases (measured 2026-12-05)")
+        expect("an OLDER date beside a gate count makes it a dated figure",
+              c == [(1284, "provenance")], str(c))
+
+        c = grows("## 2026-12-05 — the split\n`pio test -e native -e native_o2` "
+                  "1284 cases")
+        expect("a gate count inside an older dated section is a dated figure",
+              c == [(1284, "provenance")], str(c))
+
+        c = grows(f"`pio test -e native -e native_o2` 1284 cases (re-measured {date.today().isoformat()})")
+        expect("a gate count dated TODAY is a live claim: it must match today's gate",
+              c == [(1284, "fresh-stale")], str(c))
+
+        c = grows("`pio test -e native -f test_cycleprobe` | exit 0, 16 cases |")
+        expect("per-suite claims are not graded by the whole-gate measurement "
+               "(a suite count belongs to its own run: absorbed into the gate "
+               "pass, this 16 would read stale)", c == [], str(c))
+
     print(f"--- selftest: {len(fails)} failure(s) ---")
     return 1 if fails else 0
 
@@ -542,10 +679,15 @@ def main() -> int:
                     help="interpreter used to run the tools' --selftest "
                          "(default: this one; the bench convention is "
                          "~/.platformio/penv/bin/python)")
+    ap.add_argument("--native", action="store_true",
+                    help="also measure `pio test -e native -e native_o2` (~55 s, "
+                         "host-only) and grade the host-gate case counts the docs "
+                         "cite; without it, those claims are not graded")
+    ap.add_argument("--pio", default="pio", help="PlatformIO executable")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
-    return run_audit(REPO, DOCS, a.python)
+    return run_audit(REPO, DOCS, a.python, a.native, a.pio)
 
 
 if __name__ == "__main__":

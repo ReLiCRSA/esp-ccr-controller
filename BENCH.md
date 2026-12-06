@@ -40,7 +40,8 @@ pio test -e native            # host gate, currently 500 cases (re-measured 2026
                                  # reads of the two Arduino-only call sites. The number
                                  # here had drifted to 448 once — a count copied forward
                                  # instead of re-run, the same failure §1 warns about)
-pio test -e native -e native_o2   # both levels: 988 cases. The -O2 env is the
+pio test -e native -e native_o2   # both levels: 1136 cases as re-measured 2026-12-06
+                                 # (native 568 + native_o2 568). The -O2 env is the
                                  # optimizer gate (platformio.ini's comment carries
                                  # what it has and has not been shown to catch)
 tools/port_id.py --listen 4   # name the ports before trusting any of the below:
@@ -4119,9 +4120,10 @@ Host witnesses, all re-run on this change (exit codes, not prose):
 
 | check | result |
 |---|---|
-| `pio test -e native -e native_o2` | **exit 0, 1284 cases PASSED** (1266 at `994025d`; +7 gate cases, +1 probe case, +2 rewritten source-shape tests) |
+| `pio test -e native -e native_o2` | **exit 0, 1136 cases PASSED** — re-measured 2026-12-06: **native 568, native_o2 568**, 4 of them the new `test_seqlockmodel`. The row's previous figure is a finding of its own, so it stays here dated: as written on 2026-12-05 it claimed **1284 cases PASSED** (1266 at `994025d`; +7 gate cases, +1 probe, +2 rewritten), and neither total reproduces — `pio test -e native` alone measures **564** at `7869755` and **555** at `994025d` in throwaway worktrees, so that chain of quoted totals was arithmetic, never metered |
 | `pio test -e native -f test_controlplane` | exit 0, **28** cases |
 | `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
+| `pio test -e native -f test_seqlockmodel` | exit 0, **4** cases — new suite, §1 P4's fence counterfactual (see the P4 section below) |
 | `pio run -e esp32` / `pio run -e esp32_cycleprobe` | both **exit 0** — build only, **no upload**: the 24 h soak (`logs/soak_20261205_210353.log`, started 21:03) owns `/dev/ttyUSB0` |
 | `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 364 cases** (361 at HEAD: +2 planted counter/console shapes, +1 pass-side pairing assertion) |
 | `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 24 fixtures** (15 at `994025d`, 18 after the cross-task rule) |
@@ -4270,6 +4272,50 @@ both today-dated fixtures. All restores `cmp` byte-identical, selftest 0 failure
 The 23-vs-24 plant caught a blindness the first version had: it let a section dated *today*
 grandfather its own counts — "date the old figure" protects OLD figures, so a date equal to today is
 now a live claim, and that fixture is in the suite. `--selftest`: **27 fixtures, 0 failures, exit 0**.
+
+## 2026-12-06 — the seqlock fence counterfactual gets a model harness, and the host
+## gate's quoted case count turns out never to have been metered (§1 P4 half closed)
+
+P4's open half was "a harness that fails without the fences". A thread-based x86 harness
+cannot be that witness — the 2026-11-27 measurement already says x86 does not perform the
+reordering at `-O0` or `-O2`. What was missing was the failure stated precisely and then
+decided arithmetically, so `test/test_seqlockmodel` models the machine the fences address:
+`publishView`'s op sequence (odd bump, plain payload copy, release fence, even bump) against
+one `viewSnapshot` attempt (seq, copy, seq), with the ordering primitive as a **switch**.
+Switch off = the buffered payload may drain at any later point (the operational meaning of an
+unordered plain store); switch on = the drain is pinned before the even bump. Then brute force
+over every interleaving:
+
+| claim | witness |
+|---|---|
+| the **unfenced** machine admits an accepted read (seq stable, even, non-zero) carrying the **mixed pair** — a valid-looking `View` from two generations | enumerated, `test_the_unfenced_buffered_machine_admits_a_torn_pairing` **exit 0** |
+| the **fenced** machine admits none — and still delivers a whole fresh pair | `test_the_fenced_machine_refuses_every_such_schedule` **exit 0**; the second half is an anti-vacuity assertion, not decoration (see below) |
+| the real code keeps the shape the model speaks about | two source-shape pins: the release fence between the payload copy and the even bump, the acquire fence between the copy and the seq recheck (`test_stackwatch`'s pattern) |
+
+**Suite: `pio test -e native -f test_seqlockmodel` exit 0, 4 cases**; green under
+`native_o2` too. Mutation-checked in all three directions, each restore `cmp`
+byte-identical: the release fence commented out of the real `src/deco/view.h` (the exact edit
+§1 P4 measured the case count is blind to) → the publish-side pin **FAILED**; the model's fence
+op made to flush nothing → **"the fenced model never published a whole fresh pair"**; the
+unfenced machine's drain disabled → **"a machine that never publishes proves nothing about
+tearing"**. That middle mutant is the build's real lesson: the first version's fenced-side claim
+passed **vacuously** — a payload that never becomes visible also has no torn reads — and only the
+anti-vacuity assertion closed the hole. `walk()` also had to take the model **by value**: the
+first version threaded it by reference, so a branch explored from the state a sibling branch had
+left behind, and the free-drain mutant escaped through that.
+
+Not settled, and the entry says so: whether xtensa on this board ever performs the reordering.
+No metal witness for that exists; the fences stay as a cheap correct default.
+
+**The case-count finding, found while measuring the new suite.** `pio test -e native`
+re-measured today in throwaway worktrees: **564 cases at `7869755`**, **555 cases at
+`994025d`**, **568 cases on this tree** — while the docs quoted **1284 cases PASSED (1266 at
+`994025d`)** for the same command. Neither historical total reproduces at any commit; the chain was
+`1266 + 7 + 1 + 2 = 1276`, written as 1284, and nobody re-ran it. `tools/docs_audit.py --native` now
+measures the gate (native **568**, native_o2 **568**, 1136 combined) and grades every undated
+host-gate claim in the docs against it — and on its first `--native` run it reddened two more real
+rot lines this section had not touched: `BENCH.md:43` claimed **988 cases** and `README.md:27`
+claimed **~1010 cases**, both undated, both stale. Both now carry today's measured figures.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

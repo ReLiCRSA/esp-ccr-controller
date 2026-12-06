@@ -550,6 +550,47 @@ Residual to state honestly: the disassembly count includes a compiler-prologue `
 shared with unrelated loads, so "one `memw` per fence" is measured by *difference*
 (fences out removes exactly one), which is the honest form of the claim.
 
+**2026-12-06, the second half arrived: `test/test_seqlockmodel` (4 cases, both native
+envs, exit 0).** A real interleaving harness cannot be built out of x86 threads — the
+2026-11-27 measurement is exactly that x86 does not perform the reordering — so this
+harness states the machine the fences speak about and searches it exhaustively. The
+model mirrors `publishView`/`viewSnapshot` op-for-op (odd bump, plain payload copy,
+release fence, even bump; reader: seq, copy, seq) with ONE declared difference: the
+ordering primitive is a switch. Switch off, the buffered payload drains at any later
+point — that is what an unordered plain store means operationally; switch on, the drain
+is pinned before the even bump. Brute force over every interleaving then decides the
+question arithmetically: the unfenced machine admits an **accepted** read (seq stable,
+even, non-zero) whose payload is the **mixed pair** — a valid-looking `View` whose
+fields belong to two generations; the fenced machine admits none, and both directions
+carry an anti-vacuity assertion (each switch position must also deliver a whole fresh
+pair, or the position proves nothing — witnessed, see below). Two source-shape pins
+join them, the `test_stackwatch` pattern: the release fence must sit between the payload
+copy and the even bump, the acquire fence between the copy and the seq recheck.
+
+Witnessed by mutation in all three failure directions, each restore `cmp`
+byte-identical: commenting the release fence out of the real `src/deco/view.h` — the
+same edit the 2026-11-27 pass showed the case count is blind to — reddens
+`test_publishView_keeps_a_release_fence_between_payload_and_even_bump`; making the
+model's fence op flush nothing reddens the fenced-side claim ("never published a whole
+fresh pair"); disabling the unfenced machine's drain reddens the unfenced-side claim
+("a machine that never publishes proves nothing about tearing"). That middle mutant is
+the one that mattered during the build: the first version's fenced-side claim passed
+vacuously — a payload that never becomes visible has no torn reads either — and only the
+anti-vacuity assertion closed it.
+
+**What this settles and what it does not.** Settled: a precise, executable statement of
+the failure the fences address, and the demonstration that the fence is exactly the
+primitive that removes it *in that machine shape*. Not settled: whether xtensa/the real
+compiler ever performs the reordering on this board — still no metal witness, and the
+fences stay as a cheap correct default. The §2 row moves to *half closed* on that wording.
+
+Side finding while measuring this suite: the host gate's case count in the docs had
+never been metered. `pio test -e native` measures **564** at `7869755` and **555** at
+`994025d` (both re-measured today in throwaway worktrees, one env at a time), while the
+P25 entry and BENCH quoted **1284 PASSED (1266 at `994025d`)** — that chain was addition,
+not measurement. Today's honest figures: **native 568, `native_o2` 568**, and both are
+what `tools/docs_audit.py --native` now grades on every run.
+
 
 ### P5 — the non-vacuous `pulses` witness
 
@@ -2896,7 +2937,12 @@ What the change is, in the order the two halves are actually felt:
   (HudTask's pass and `hookCloseDive`), which is what keeps the invariant `hw_accept` now grades —
   every counted loss has exactly one console line naming it — true by construction.
 * Host witnesses, all re-measured on this change (not quoted): `pio test -e native -e native_o2`
-**1284 PASSED, exit 0** — including seven new `test_controlplane` cases that drive the gate itself
+**1136 cases PASSED, exit 0** (re-measured 2026-12-06, one line on purpose: the tool that grades
+these claims is line-scoped; 568 native + 568 native_o2). The **1284 PASSED** this entry carried on
+2026-12-05 does not reproduce at any commit — 564 native-only at `7869755`, 555 at `994025d`, both
+re-measured in throwaway worktrees — the P25 queue's seven new cases and their neighbours are named
+below and were all real; only the total was arithmetic. Including seven new `test_controlplane`
+cases that drive the gate itself
 (post never reaches the writer; depth 3 with FIFO arrival order; a full queue loses the oldest and
 names it; `BUSY` keeps the record queued and uncounted; `FAILED` drops, counts and does not block
 the head; the store's stamp reaches the announce and the caller's budget reaches the seam; and the

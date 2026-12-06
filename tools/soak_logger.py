@@ -152,6 +152,102 @@ def apply_i2c_fault(m, stats) -> str:
     return key
 
 
+def new_stats() -> dict:
+    """The ONE counter vocabulary for a soak capture.
+
+    Three copies of this dict used to exist — the live run, `--selftest`'s
+    `base_stats`, and `soak_replay.py`'s `BASE` — and they drifted: a beat field
+    added in 2026-12-04 (`rblind=`, `stkslot=`, the §1 P10 error buckets) was in the
+    live dict and not in the replay copy, so replaying a current capture died with
+    `KeyError: max_rblind` (2026-12-06). One constructor means a counter cannot be
+    added in one place and crash in another.
+    """
+    return {
+        "boots": 0,
+        "safe_boots": 0,
+        "fatal": 0,
+        "hb_lines": 0,
+        "gap_events": 0,
+        "stale_lines": 0,
+        "batlow_lines": 0,
+        # Rail accounting (docs/REVIEW.md 1 P9), kept separate from batlow:
+        # a rail complaint with `vbat` healthy is the exact case this soak
+        # exists to accumulate history for, and folding it into batlow would
+        # put us back to one word for two faults. rail_unseen_lines counts
+        # HB lines whose image reports railstate=3 — an unfitted/unread build,
+        # and the soak record should say how long that was true rather than
+        # leaving a reader to diff firmware dates. Since the 2026-12-03 fire-
+        # witness re-spec, rail_fire_lines counts FIRE WITHOUT RAIL (was: band
+        # LOW) and rail_overvolt_lines counts above-rating (was: band HIGH);
+        # rail_stuck_lines is the new code 4, and rail_pre_fire_lines counts
+        # rail lines from an image without the fire tail.
+        "rail_fire_lines": 0,      # railstate=1 (fire without rail / era: band LOW)
+        "rail_overvolt_lines": 0,  # railstate=2 (divider fault / era: band HIGH)
+        "rail_unseen_lines": 0,    # railstate=3 (not sensed)
+        "rail_stuck_lines": 0,     # railstate=4 (drive level, nothing commanded)
+        "rail_pre_batch_e_lines": 0,  # HB line with no rail field at all
+        "rail_pre_fire_lines": 0,  # rail verdict there, fire tail not yet appended
+        "max_rmiss": 0,            # most windows that missed the pull-in line
+        "max_rmax": 0,             # highest judged window peak, pin mV
+        # docs/REVIEW.md §1 P22, appended 2026-12-04: `rblind=` — windows that
+        # closed with NO sample inside them, i.e. a drive this task never looked
+        # at because the control period outlived the pulse. Watched as a MAX for
+        # the same reason rmiss is: one un-witnessed drive in 24 h is a fact.
+        "max_rblind": 0,
+        "fire_pre_blind_lines": 0,  # fire tail there, rblind= not yet appended
+        # §1 P21 (2026-12-04): `stkslot=` — WHICH task holds the `stk=` floor.
+        # stk= is a minimum over all six tasks, so without the name a 24 h soak
+        # can say "something ran down to 1.4 KB" but not whether it is the task
+        # that holds the solenoid. `stk_floor_by_slot` keeps the lowest reading
+        # every named holder ever had; the era counter says how many beats came
+        # from an image that published the number without the name.
+        "stk_slot_lines": 0,
+        "stk_pre_slot_lines": 0,
+        "stk_floor_by_slot": {},
+        # Memory (docs/REVIEW.md §1 P12). heap_floor is the board's own floor for
+        # the whole boot; heap_min_free/heap_min_block are the SOAK's minima over
+        # the beats it saw, and heap_min_block is the one that decides whether a
+        # web export COULD have been served: both export routes malloc one
+        # contiguous block (heapwatch.h's kExportBlock), so a beat with a smaller
+        # biggest block is a beat where a diver's phone was going to be refused.
+        "heap_pre_p12_lines": 0,
+        "heap_pre_p15_lines": 0,   # heap tail present, no expab=: pre-§1 P15 beats
+        "heap_min_free": None,
+        "heap_floor": None,
+        "heap_min_block": None,
+        "heap_refusal_max": 0,     # max expref= seen in one boot (per-boot counter)
+        "heap_refusal_lines": 0,   # beats that carried a nonzero expref=
+        "heap_abort_max": 0,       # max expab= seen in one boot (same shape)
+        "heap_abort_lines": 0,     # beats that carried a nonzero expab=
+        "last_stats": None,
+        "max_i2cerr": 0,   # max per-epoch counters seen
+        "max_rec": 0,
+        # docs/REVIEW.md §1 P10: bus faults named by bus+chip+call (the
+        # transports' attributable sentence) and the core's unattributable
+        # line counted separately. Not part of the exit-code gate: boot-time
+        # identity probes fault by design, so counting is observation, not
+        # a verdict — the same stance as the heap counters.
+        "i2c_fault_lines": 0,
+        "i2c_faults": {},      # "bus/op/addr" -> count
+        "core_i2c_lines": 0,   # the core's own requestFrom error line
+        # §1 P10's instrument gap (2026-12-04): the radio stack's own error lines,
+        # and every other core/IDF error line, counted instead of assumed absent.
+        "radio_lines": 0,
+        "core_err_lines": 0,   # every E-level core/IDF line; split into the three below
+        "fs_missing_lines": 0,  # the core's "no such static file" complaint: named noise
+        "other_err_lines": 0,   # neither radio nor that noise: the one to look at
+        # The panic witness (2026-11-30 21:45): the IDF's own panic line, counted
+        # under its own name so a crash on a boot-less stretch of log cannot pass
+        # the clean gate by hiding a boot inside its own garbled output.
+        "panic_lines": 0,
+        # Capture honesty: how many console lines did NOT round-trip through
+        # UTF-8, and how many of them were kept byte-exact in the .bin sidecar.
+        # A soak record that says "0 lossy" is a claim; this is the evidence.
+        "lossy_lines": 0,
+        "sidecar_lines": 0,
+        "sidecar_path": None,
+    }
+
 def apply_hb(m, stats) -> dict:
     """Fold one HB_RE match into the soak stats. Split out of the read loop
     so the counting — the part a drift in the wire format breaks silently —
@@ -395,23 +491,7 @@ def selftest() -> int:
     case (a pre-batch-E line clears the rail keys from last_stats rather than
     carrying a stale reading forward from an image that no longer reports
     one), and the pre-existing counters undisturbed."""
-    base_stats = {
-        "boots": 0, "safe_boots": 0, "fatal": 0, "hb_lines": 0, "gap_events": 0,
-        "stale_lines": 0, "batlow_lines": 0,
-        "rail_fire_lines": 0, "rail_overvolt_lines": 0, "rail_unseen_lines": 0,
-        "rail_stuck_lines": 0,
-        "rail_pre_batch_e_lines": 0, "rail_pre_fire_lines": 0,
-        "max_rmiss": 0, "max_rmax": 0, "max_rblind": 0, "fire_pre_blind_lines": 0,
-        "stk_slot_lines": 0, "stk_pre_slot_lines": 0, "stk_floor_by_slot": {},
-        "heap_pre_p12_lines": 0, "heap_pre_p15_lines": 0, "heap_min_free": None,
-        "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
-        "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
-        "last_stats": None, "max_i2cerr": 0, "max_rec": 0,
-        "i2c_fault_lines": 0, "i2c_faults": {}, "core_i2c_lines": 0,
-        "radio_lines": 0, "core_err_lines": 0, "fs_missing_lines": 0,
-        "other_err_lines": 0,
-        "panic_lines": 0, "lossy_lines": 0, "sidecar_lines": 0,
-    }
+    base_stats = new_stats()
     hb = ("HB st=1 c0=2050 c1=2049 c2=2051 fresh=111 smp=120 i2cerr=3 "
           "rec=1 vbat=3.64 stale=0 batlow=0 vote=1.320 sp=1.30 al=0x0000 "
           "mode=0 pulses=4 sol=0 ctrl=1 stk=1408 u2stk=1536 worst=45 "
@@ -900,92 +980,8 @@ def main() -> int:
     raw_path = logdir / f"soak_{stamp}.log"
     sum_path = logdir / f"soak_{stamp}_summary.json"
 
-    stats = {
-        "started": datetime.now().isoformat(),
-        "boots": 0,
-        "safe_boots": 0,
-        "fatal": 0,
-        "hb_lines": 0,
-        "gap_events": 0,
-        "stale_lines": 0,
-        "batlow_lines": 0,
-        # Rail accounting (docs/REVIEW.md 1 P9), kept separate from batlow:
-        # a rail complaint with `vbat` healthy is the exact case this soak
-        # exists to accumulate history for, and folding it into batlow would
-        # put us back to one word for two faults. rail_unseen_lines counts
-        # HB lines whose image reports railstate=3 — an unfitted/unread build,
-        # and the soak record should say how long that was true rather than
-        # leaving a reader to diff firmware dates. Since the 2026-12-03 fire-
-        # witness re-spec, rail_fire_lines counts FIRE WITHOUT RAIL (was: band
-        # LOW) and rail_overvolt_lines counts above-rating (was: band HIGH);
-        # rail_stuck_lines is the new code 4, and rail_pre_fire_lines counts
-        # rail lines from an image without the fire tail.
-        "rail_fire_lines": 0,      # railstate=1 (fire without rail / era: band LOW)
-        "rail_overvolt_lines": 0,  # railstate=2 (divider fault / era: band HIGH)
-        "rail_unseen_lines": 0,    # railstate=3 (not sensed)
-        "rail_stuck_lines": 0,     # railstate=4 (drive level, nothing commanded)
-        "rail_pre_batch_e_lines": 0,  # HB line with no rail field at all
-        "rail_pre_fire_lines": 0,  # rail verdict there, fire tail not yet appended
-        "max_rmiss": 0,            # most windows that missed the pull-in line
-        "max_rmax": 0,             # highest judged window peak, pin mV
-        # docs/REVIEW.md §1 P22, appended 2026-12-04: `rblind=` — windows that
-        # closed with NO sample inside them, i.e. a drive this task never looked
-        # at because the control period outlived the pulse. Watched as a MAX for
-        # the same reason rmiss is: one un-witnessed drive in 24 h is a fact.
-        "max_rblind": 0,
-        "fire_pre_blind_lines": 0,  # fire tail there, rblind= not yet appended
-        # §1 P21 (2026-12-04): `stkslot=` — WHICH task holds the `stk=` floor.
-        # stk= is a minimum over all six tasks, so without the name a 24 h soak
-        # can say "something ran down to 1.4 KB" but not whether it is the task
-        # that holds the solenoid. `stk_floor_by_slot` keeps the lowest reading
-        # every named holder ever had; the era counter says how many beats came
-        # from an image that published the number without the name.
-        "stk_slot_lines": 0,
-        "stk_pre_slot_lines": 0,
-        "stk_floor_by_slot": {},
-        # Memory (docs/REVIEW.md §1 P12). heap_floor is the board's own floor for
-        # the whole boot; heap_min_free/heap_min_block are the SOAK's minima over
-        # the beats it saw, and heap_min_block is the one that decides whether a
-        # web export COULD have been served: both export routes malloc one
-        # contiguous block (heapwatch.h's kExportBlock), so a beat with a smaller
-        # biggest block is a beat where a diver's phone was going to be refused.
-        "heap_pre_p12_lines": 0,
-        "heap_pre_p15_lines": 0,   # heap tail present, no expab=: pre-§1 P15 beats
-        "heap_min_free": None,
-        "heap_floor": None,
-        "heap_min_block": None,
-        "heap_refusal_max": 0,     # max expref= seen in one boot (per-boot counter)
-        "heap_refusal_lines": 0,   # beats that carried a nonzero expref=
-        "heap_abort_max": 0,       # max expab= seen in one boot (same shape)
-        "heap_abort_lines": 0,     # beats that carried a nonzero expab=
-        "last_stats": None,
-        "max_i2cerr": 0,   # max per-epoch counters seen
-        "max_rec": 0,
-        # docs/REVIEW.md §1 P10: bus faults named by bus+chip+call (the
-        # transports' attributable sentence) and the core's unattributable
-        # line counted separately. Not part of the exit-code gate: boot-time
-        # identity probes fault by design, so counting is observation, not
-        # a verdict — the same stance as the heap counters.
-        "i2c_fault_lines": 0,
-        "i2c_faults": {},      # "bus/op/addr" -> count
-        "core_i2c_lines": 0,   # the core's own requestFrom error line
-        # §1 P10's instrument gap (2026-12-04): the radio stack's own error lines,
-        # and every other core/IDF error line, counted instead of assumed absent.
-        "radio_lines": 0,
-        "core_err_lines": 0,   # every E-level core/IDF line; split into the three below
-        "fs_missing_lines": 0,  # the core's "no such static file" complaint: named noise
-        "other_err_lines": 0,   # neither radio nor that noise: the one to look at
-        # The panic witness (2026-11-30 21:45): the IDF's own panic line, counted
-        # under its own name so a crash on a boot-less stretch of log cannot pass
-        # the clean gate by hiding a boot inside its own garbled output.
-        "panic_lines": 0,
-        # Capture honesty: how many console lines did NOT round-trip through
-        # UTF-8, and how many of them were kept byte-exact in the .bin sidecar.
-        # A soak record that says "0 lossy" is a claim; this is the evidence.
-        "lossy_lines": 0,
-        "sidecar_lines": 0,
-        "sidecar_path": None,
-    }
+    stats = new_stats()
+    stats["started"] = datetime.now().isoformat()
 
     sidecar_path = logdir / f"soak_{stamp}_capture.bin"
     ser = serial.Serial(args.port, args.baud, timeout=1.0)

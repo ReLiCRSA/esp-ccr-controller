@@ -20,35 +20,22 @@ Exit code: 0 if the counts match the shape given, 1 otherwise.
       --want i2c_fault_lines=4 --want core_i2c_lines=1 --want lossy_lines=0
 """
 import argparse
-import copy
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from soak_logger import HB_RE, apply_hb, capture_line, classify_line  # noqa: E402
+from soak_logger import (HB_RE, apply_hb, capture_line, classify_line,
+                        new_stats)  # noqa: E402
 
-BASE = {
-    "boots": 0, "safe_boots": 0, "fatal": 0, "hb_lines": 0, "gap_events": 0,
-    "stale_lines": 0, "batlow_lines": 0,
-    # Keys as of the 2026-12-03 fire-witness re-spec: rail_fire_lines was
-    # rail_low_lines and rail_overvolt_lines was rail_high_lines before that
-    # date, and the old captures replayed here carry the OLD meanings of
-    # railstate 1/2 — the docs record both eras (docs/REVIEW.md §1 P9).
-    "rail_fire_lines": 0, "rail_overvolt_lines": 0, "rail_unseen_lines": 0,
-    "rail_stuck_lines": 0,
-    "rail_pre_batch_e_lines": 0, "rail_pre_fire_lines": 0,
-    "max_rmiss": 0, "max_rmax": 0,
-    "heap_pre_p12_lines": 0, "heap_pre_p15_lines": 0, "heap_min_free": None,
-    "heap_floor": None, "heap_min_block": None, "heap_refusal_max": 0,
-    "heap_refusal_lines": 0, "heap_abort_max": 0, "heap_abort_lines": 0,
-    "last_stats": None, "max_i2cerr": 0, "max_rec": 0,
-    "i2c_fault_lines": 0, "i2c_faults": {}, "core_i2c_lines": 0,
-    "panic_lines": 0, "lossy_lines": 0, "sidecar_lines": 0,
-}
+# No hand-copied counter list here any more: soak_logger's `new_stats()` is the
+# single vocabulary. The copy drifted, and a replay of a 2026-12-06 capture died on
+# `KeyError: max_rblind` — a crash is still a non-zero exit, but it answers nothing,
+# which is the blindness failure mode this repo names.
+
 
 
 def replay(path: Path) -> dict:
-    stats = copy.deepcopy(BASE)
+    stats = new_stats()
     with path.open("rb") as f:
         for raw_line in f:
             # The stored line carries the tool's own "[HH:MM:SS] " prefix; strip

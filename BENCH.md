@@ -4162,10 +4162,53 @@ owned by metal: `CYCLEPROBE-FOREIGN` lines plus a control `worst=` out of three 
    of ms with no `surf:store-*` in any control attribution, `CYCLEPROBE-FOREIGN` lines present
    (the probe seeing the split work), `bench_cycleprobe.py` exit 0, and `surfskip= == 0` green for
    the first time;
-3. the **new risk row**, never metered: `logskip= == 0` while HudTask holds `g_logMtx` for the same
+3. the **new risk rows**, never metered: `logskip= == 0` while HudTask holds `g_logMtx` for the same
    300–530 ms that ControlTask's zero-wait dive-row retry (`diveLogRetryGrid`, `main.cpp:2041`)
-   tries to win — the split moves the wait, it does not remove the contention. Then reflash the
-   release image and re-run the battery clean.
+   tries to win — the split moves the wait, it does not remove the contention; and **`stk=` beside
+   `stkslot=hud`**, because the store's commit path now runs on a 4096 B task (§1 P21 metered this
+   path's shape at ~3.7 KB when it ran on the 4096 B ControlTask, which is what forced that task to
+   6144 B). Then reflash the release image and re-run the battery clean.
+
+**Instrument defect found by the live soak, and fixed.** `tools/soak_replay.py` kept a **hand-copied**
+list of the counters (`BASE`) separate from `soak_logger`'s own two copies, and the three had drifted:
+the 2026-12-04 beat fields (`rblind=`, `stkslot=`, the §1 P10 error buckets) were in the live dict and
+absent from the replay copy, so replaying today's capture died with `KeyError: 'max_rblind'` — non-zero
+exit, so it reddens, but it answers nothing, which is the blindness failure mode this repo names. The
+fix is one vocabulary: `soak_logger.new_stats()` is now the only constructor, and the live run,
+`--selftest`'s `base_stats` and `soak_replay` all call it. Witnessed in both directions on the **real
+captures**, not fixtures: key removed from `new_stats()` → replay exit 1 with `KeyError: max_rblind`;
+restored → replay **exit 0**. Pass side across eras: the live 2026-12-06 log and the pre-`rblind`
+`logs/soak_20261130_204214.log` both replay exit 0, and the old one still reports the exact shape its
+docstring names (`boots=1 safe_boots=2 panic_lines=1 i2c_fault_lines=4 core_i2c_lines=1 lossy_lines=0`).
+`soak_logger.py --selftest`: **41 fixtures, 0 failures, exit 0**.
+
+**Mid-soak reading (2026-12-06 09:40, 12 h 40 m of 24 h) — a reading, not the graded witness.**
+9106 HB beats, and every counter at rest: **`boots=0`, `safe_boots=0`, `fatal=0`, `panic_lines=0`,
+`gap_events=0`, `lossy_lines=0`**, `i2cerr=0` on every beat, `stale=0`, `batlow=0`, alarm word
+`0x0000` on all 9106 beats, and — the rows this change is about — **`logskip=`, `surfskip=`,
+`contskip=` zero on every beat**. `worst=` max **6 ms** (min 4): an idle board at `rec=0 pulses=0`,
+so this is the floor, not a ceiling — the 431–792 ms dive-edge spans this change targets cannot
+occur without a dive. `stk=` floor **2076 B** with **`stkslot=hud`** on every beat; `u2stk=` min
+4072 B; `vbat` 4.02–4.06 V. Heap: soak minima **181104 B** free and **110580 B** biggest contiguous
+block, i.e. **45 KB of headroom over `heapwatch.h`'s `kExportBlock = 64 KiB`** at every beat — no
+beat in 12 h 40 m was one where an export could not have been served (`expref=0`, `expab=0`).
+Zero `/littlefs/…does not exist` lines in the whole capture: the `surface.tmp` fingerprint of §1 P25
+is a **full-ring append** event, and an idle board with a non-full ring never compacts — which
+corroborates the mechanism from the quiet side.
+
+**The risk this reading puts a number on, for the metal leg to watch (owner-shaped, not patched
+here):** `hudTask` is created with **4096 B** (`src/main.cpp:2622`, a literal, not a define), and it
+now runs the commit whose path §1 P21 metered at **~3.7 KB** of stack — the same measurement that
+forced `TASK_STACK_CONTROL_BYTES` from 4096 to 6144 because at 4096 it "left a 384 B floor under
+stackwatch's 512 B shout line" (`PLAN.md`, control-task-stack row). Read the two numbers honestly,
+because they are not additive: P21's 3.7 KB was measured down **ControlTask's** call chain, and today's
+2076 B hud floor is an **idle** floor — no surface record and no continuity snapshot was committed in
+these 9106 beats (`rec=0`), and HudTask already carries the continuity store call for dives. So the
+new hud floor is **unmeasured**, which is exactly why it goes on the metal list rather than into a
+define: the fields that answer it are `stk=` and `stkslot=hud`, third thing to watch after control
+`worst=` and `logskip=`. If it comes back under 512 B, the fix is the same shape as the control-task
+row (raise the stack, one define — and `hud` deserves one, since it now owns store work), not a
+restructuring of the drain.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

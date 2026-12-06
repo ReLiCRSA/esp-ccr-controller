@@ -172,6 +172,30 @@ void test_a_full_table_reports_instead_of_misattributing() {
     TEST_ASSERT_EQUAL_INT(kMaxRegions, f.n);
 }
 
+// A tag that ran on a task other than the measured one is not this task's time.
+// The storage split of 2026-12-06 (§1 P22, owner ruling B: the LittleFS commit
+// left ControlTask) put the surface store's brackets on HudTask, so the probe
+// will meet foreign calls now by design — and the count has to reach the print,
+// because a probe that silently drops work is the failure mode this whole file
+// exists to catch.
+void test_foreign_work_is_counted_and_published_never_attributed() {
+    Trace t;
+    const uint64_t start = 9000000;
+    cycleprobe::mark(t, "cycle:loop", start);
+    t.foreign = 3;                       // what act() does for an off-task tag
+    const Report r = cycleprobe::step(t, start + 50000, start);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, r.foreign,
+                                     "the probe swallowed foreign tags without saying so");
+    TEST_ASSERT_TRUE_MESSAGE(r.print,
+                             "a probe that had to leave work unexplained printed nothing");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, t.r[0].iterUs,
+                                     "foreign work was charged into a region's total");
+    // Reported once, like every other violation: the next iteration starts clean.
+    const Report again = cycleprobe::step(t, start + 100000, start + 50000);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, again.foreign,
+                                     "the foreign count leaked into the next iteration");
+}
+
 // The probe is a bench build. It prints on the control task it measures, so an
 // env that compiled it by accident would change the thing §1 P22 is measuring
 // — and the shipping image must not carry an iteration counter it never reads.
@@ -403,6 +427,7 @@ int main() {
     RUN_TEST(test_the_worst_span_is_tracked_across_the_boot);
     RUN_TEST(test_impossible_bookkeeping_is_a_violation_not_a_zero);
     RUN_TEST(test_a_full_table_reports_instead_of_misattributing);
+    RUN_TEST(test_foreign_work_is_counted_and_published_never_attributed);
     RUN_TEST(test_the_shipping_env_does_not_compile_the_probe);
     RUN_TEST(test_the_two_probes_share_one_region_vocabulary);
     RUN_TEST(test_the_probe_names_its_own_print_cost);

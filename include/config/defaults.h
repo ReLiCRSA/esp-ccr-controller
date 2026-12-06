@@ -541,6 +541,17 @@ static_assert((INJ_MAX_DUTY_PCT * INJ_DUTY_WINDOW_MS / 100) >=
 // How long HudTask may wait for the log mutex to commit one record. Its stall
 // budget is 3000 ms (TASK_STALL_HUD_MS); a record is not worth anywhere near it.
 #define CONTINUITY_DRAIN_BUDGET_MS  20
+// The same bounded store wait for the surface verdict queue (log/surfgate.h,
+// owner ruling 2026-12-06: the commit moved off ControlTask and onto HudTask).
+// Sized against the measurement, not a feeling: §1 P25 metered one full-ring
+// append at 305-530 ms of compaction + 165-180 ms of record write, so this is the
+// wait to get IN behind another writer (an export, a dive row), and 100 ms is
+// enough to win the door on the first pass in the ordinary case while staying
+// under a fifth of HudTask's 3000 ms stall budget and well under the 5 s beat.
+// A verdict that misses the door is not lost: it stays queued (3 slots) and the
+// next pass takes it. Only a FULL queue at post time costs a record, and that
+// count is HB `surfskip=`.
+#define SURFACE_DRAIN_BUDGET_MS     100
 
 // --- Depth ---------------------------------------------------------------------
 // Depth source is decided at boot by identity, not by build: the dive-rated

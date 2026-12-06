@@ -50,6 +50,9 @@
 #include "sensors/battery.h"
 #include "log/rowfill.h"      // the one snapshot-row fill (grid row and event row)
 #include "log/rowgate.h"      // the ControlTask grid-row deferral policy (H2)
+#include "log/surfgate.h"     // the surface verdict queue: post on ControlTask,
+                              // commit on a lower-priority task (owner ruling,
+                              // 2026-12-06, §1 P25 + §1 P22's storage half)
 #include "log/surface_store.h"
 
 // The chain, the registry and the bridge belong to main.cpp; the session must
@@ -116,9 +119,7 @@ uint32_t g_diveStartMs = 0;
 // log gets the same shape inline (one pending record slot, zero-wait retries),
 // because it is three call sites and does not need its own class.
 logfmt::GridGate g_gridGate;
-logfmt::SurfaceRecord g_surfPending{};
-bool g_surfPendingDue = false;
-uint32_t g_surfLost = 0;
+logfmt::SurfaceGate g_surfGate;
 
 // ---- dive continuity: the record that carries tissues across a reset (H1) --
 // Three pieces, and the split is the point (contgate.h carries the reasoning):
@@ -201,9 +202,27 @@ void hookCloseDive(const logfmt::DiveMeta& meta, void*) {
         g_diveStore.append(g_gridGate.pendingRow());
         g_gridGate.claimPendingWritten();  // in the file: not a loss
     }
-    if (g_surfPendingDue) {
-        if (g_surfaceStore.append(g_surfPending)) g_surfPendingDue = false;
-        else g_surfLost++;
+    // The surface records this dive's edges posted. Drained HERE, on the command
+    // task, where the unbounded store wait is allowed (surfgate.h): a verdict
+    // that belongs to this dive must be in the file before the close writes its
+    // totals, and a record still in the queue here would otherwise wait for a
+    // HudTask pass that may never come before a reset. The pass cap is the queue
+    // depth: every slot gets exactly one attempt, so no shape of store refusal
+    // can spin this loop.
+    logfmt::SurfaceRecord landedSurf{};
+    for (int pass = 0; pass < logfmt::SURFACE_PENDING_SLOTS && surfaceQueuedRecords() > 0u;
+         ++pass) {
+        const SurfDrain d = surfaceLogDrain(logfmt::SurfaceGate::kWaitForever, landedSurf);
+        // Named here because the invariant the bench grades is "every counted loss
+        // has a console line naming it", and a loss at dive close is the one a
+        // reader cares most about: this is the moment the verdict row either makes
+        // it into the dive or does not. Not retried — the loop cap is the queue
+        // depth, one attempt per slot, and HB `surfskip=` already counts it.
+        if (d == SURF_DROPPED)
+            Serial.printf("surface: record LOST id %u value %u - refused at dive close "
+                          "(surfskip= on HB)\n",
+                          static_cast<unsigned>(landedSurf.id),
+                          static_cast<unsigned>(landedSurf.value));
     }
     // The two count columns are filled from the store, not from the chain: the
     // store wrote the rows, so it is the only thing that can say how many there
@@ -531,55 +550,66 @@ void diveLogRetryGrid() { g_gridGate.retry(); }
 
 uint32_t diveLogSkippedRows() { return g_gridGate.lostRows(); }
 
-// ---- control-task surface records: same shape (CAL AIR / pre-dive edges) ---
+// ---- surface records: the queue in front of the store (log/surfgate.h) -----
+//
+// ControlTask posts — a 24 B copy, no store call, no log mutex, no flash. HudTask
+// drains: that is where the log-mutex wait and the LittleFS commit live, on the
+// contgate.h pattern, for a number rather than a feeling: this append metered
+// 305-530 ms of compaction plus 165-180 ms of record write plus 63-96 ms of
+// count() on a full ring, four control iterations of 540-792 ms, `unattr=0 ms`
+// (`logs/accept_20261205_205246_*`, §1 P25 + §1 P22's storage half).
 
-SurfAppend surfaceLogAppendBounded(logfmt::SurfaceRecord& r) {
-    // Leg 1 of §1 P25's evidence chain (2026-12-05): a full-ring append is a
-    // `count()` scan plus a 255-record rewrite, inside the log lock, ON the
-    // control task — and the evening's runs paired each new `surfskip=1` with
-    // a three-digit control `worst=` (431/463/562 ms) without naming the owner
-    // of that span. These brackets name it on the probe image and vanish from
-    // the shipping one. The bracket named by `surf:append-tail` is NOT the
-    // append measured: it is the closing mark, everything after the seam until
-    // the next tag.
-    CYCLEPROBE_ACT("surf:append+lock");
-    if (g_surfPendingDue) g_surfLost++;  // a record displaced is a record lost
+logfmt::SurfaceGate::Result surfWriteAttempt(logfmt::SurfaceRecord& r,
+                                             uint32_t budgetMs) {
+    if (budgetMs == logfmt::SurfaceGate::kWaitForever) {
+        // Command task only (the dive closer). The H2 rule is that ControlTask
+        // may not take this lock unbounded, and test_controlplane checks the
+        // callers of this seam by name, not by hope.
+        xSemaphoreTake(g_logMtx, portMAX_DELAY);
+    } else if (!logLockTry(budgetMs)) {
+        return logfmt::SurfaceGate::BUSY;
+    }
+    const bool ok = g_surfaceStore.append(r);   // stamps r.seq — the join key
+    xSemaphoreGive(g_logMtx);
+    return ok ? logfmt::SurfaceGate::WRITTEN : logfmt::SurfaceGate::FAILED;
+}
+
+SurfAppend surfaceLogAppendBounded(logfmt::SurfaceRecord& r,
+                                   logfmt::SurfaceRecord* displaced) {
+    // What ControlTask spends here is the clock stamp and a struct copy under the
+    // gate's own mutex. `surf:post` brackets it on the probe image and vanishes
+    // from the shipping one: if that bracket ever reaches three digits, the split
+    // has been undone and the bench sees it as a control `worst=`.
+    CYCLEPROBE_ACT("surf:post");
     r.epoch = wallclock::epoch(g_clock, millis());
     r.flags = (g_clock.source == wallclock::CARRIED)
                   ? logfmt::SURF_FLAG_CLOCK_CARRIED : 0u;
-    g_surfPending = r;
-    g_surfPendingDue = true;
-    if (logLockTry(2u)) {
-        const bool ok = g_surfaceStore.append(g_surfPending);
-        xSemaphoreGive(g_logMtx);
-        if (ok) {
-            g_surfPendingDue = false;
-            // Reflect the stamped copy (seq assigned by the store) back to the
-            // caller: its console line `surface: record <seq>` is the join key
-            // the bench uses to prove the console and the file say the same
-            // thing. Printing the caller's pre-append record says `record 0`.
-            r = g_surfPending;
-            CYCLEPROBE_ACT("surf:append-tail");
-            return SURF_WRITTEN;
-        }
-    }
-    CYCLEPROBE_ACT("surf:append-tail");
-    return SURF_BUSY;  // pending stands; retried with a zero wait every cycle
+    logfmt::SurfaceRecord gone{};
+    const bool accepted = g_surfGate.post(r, displaced ? displaced : &gone);
+    CYCLEPROBE_ACT("surf:post-tail");
+    // `r.seq` is deliberately ZERO on return and no caller may print it: the
+    // store stamps the seq at write time, and the console line carrying it rides
+    // the drain. A gate that announced its own unstamped copy said `record 0` on
+    // metal 2026-11-26 and broke the console<->file join the battery grades.
+    r.seq = 0u;
+    return accepted ? SURF_QUEUED : SURF_LOST;
 }
 
-bool surfaceRetryPending(logfmt::SurfaceRecord& landed) {
-    if (!g_surfPendingDue || !logLockTry(0u)) return false;
-    const bool ok = g_surfaceStore.append(g_surfPending);
-    xSemaphoreGive(g_logMtx);
-    if (ok) {
-        g_surfPendingDue = false;
-        landed = g_surfPending;  // the announce follows from main.cpp, seq and all
-        return true;
+SurfDrain surfaceLogDrain(uint32_t budgetMs, logfmt::SurfaceRecord& landed) {
+    // One mapping, four answers, no folding: the gate already distinguishes
+    // "written" / "the store would not give me the door" / "nothing queued" /
+    // "the record is gone and counted", and the caller's console sentence is
+    // different for each of the first and the last.
+    switch (g_surfGate.drain(budgetMs, &landed)) {
+        case logfmt::SurfaceGate::WRITTEN: return SURF_DRAINED;
+        case logfmt::SurfaceGate::BUSY:    return SURF_BUSY;
+        case logfmt::SurfaceGate::EMPTY:   return SURF_EMPTY;
+        default:                           return SURF_DROPPED;   // FAILED
     }
-    return false;
 }
 
-uint32_t surfaceSkippedRecords() { return g_surfLost; }
+uint32_t surfaceSkippedRecords() { return g_surfGate.lost(); }
+uint32_t surfaceQueuedRecords() { return g_surfGate.pending(); }
 
 bool initSession(ctrl::Loop& loop, settings::Registry& reg, bridge::Telemetry& tel,
                  bridge::EventRing& events) {
@@ -595,6 +625,12 @@ bool initSession(ctrl::Loop& loop, settings::Registry& reg, bridge::Telemetry& t
     // that is the whole point of that file: nothing calls this seam from
     // ControlTask. ControlTask posts the snapshot; HudTask drains it.
     g_contGate.setWriter(contWriteAttempt);
+    // And the same shape again for the surface verdict records (surfgate.h),
+    // which is owner ruling B of 2026-12-06: the LittleFS commit that §1 P25
+    // measured at 305-530 ms left ControlTask. One difference from the two
+    // older gates — the writer also stamps `seq`, so the seam takes the record
+    // by reference and the drain hands the stamped copy to the announce.
+    g_surfGate.setWriter(surfWriteAttempt);
 
     Session::Lock lock;
     lock.acquire = lockAcquire;

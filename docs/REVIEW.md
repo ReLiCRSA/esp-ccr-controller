@@ -2510,6 +2510,34 @@ is a `PLAN.md` decision, and it is the same territory §1 P2's flash-contention 
 **Still not proven:** the lost-window shape — no capture has shown `rblind>0` — and whether
 moving those two writes off the control task brings `worst=` back under `INJ_PULSE_MS`.
 
+**2026-12-06, two things about this probe.** First, the design question it left open was ruled:
+the owner ruled (b) "the LittleFS commits move off ControlTask", and both of run5's named 500 ms
+classes are exactly that — `predive:record+console=508ms` and `aircal:sample+flash=521ms` reach
+the **surface** store, which now commits on HudTask (`src/log/surfgate.h`, §1 P25's entry). So the
+open question "does `worst=` come back under `INJ_PULSE_MS`" now has an implementation waiting for
+its metal leg rather than a proposal; the dive-file grid row's zero-wait retry
+(`diveLogRetryGrid`, `main.cpp:2041`) is a different, already-ratified design and was left alone.
+
+Second, the probe had to learn that **not every tag it sees belongs to the task it measures**. With
+the store's brackets running on HudTask, a single global `Trace` would charge a HudTask compaction to
+whichever control iteration happened to be open — the exact error class this probe exists to catch.
+`cycleprobe::begin()` now records the handle of the task it started on; `act()` ignores and **counts**
+tags from any other task; and an iteration with such tags prints
+`CYCLEPROBE-FOREIGN it=N: K tag(s) ran on a task other than the measured one…`, outside the print
+gate, because a probe that leaves work unexplained has to say so. The count is never folded into
+`attr`/`unattr`, and the banner now states the behavior so a capture knows its own vintage:
+`tools/bench_cycleprobe.py` grades a `surf:store-*` bracket inside a control attribution as a
+contradiction **only** for a banner that claims the filter, which keeps the pre-split captures this
+repo cites (`logs/cycleprobe_20261204_run5.log`, `logs/accept_20261205_205246_*`) grading green —
+re-run after the change: **10 checks, 0 failures, exit 0**. Host case count for
+`test/test_cycleprobe` is now **16** (re-run, not quoted), and the grader's selftest is **18
+fixtures**; mutation-checked by neutering the new rule in the grader → selftest **exit 1** naming
+"planted a post-split build charging a surface-store bracket to a control iteration", restore
+byte-identical → **exit 0**. What that filter does NOT witness on the host: `act()`'s task check is
+device-only code (`#ifdef CYCLEPROBE`), so its behavior is witnessed only by the
+`CYCLEPROBE-FOREIGN` lines in a future probe capture — there is no host stand-in for
+`xTaskGetCurrentTaskHandle()`.
+
 ### P23 — the `CELL DRIFT` this bench has been showing is a units error: the collapse gate divided by the control cycle, not by the sample interval (2026-12-04, closed on metal)
 
 **What the operator saw.** On STANDBY, depth 0.15 m, loop unmodified, no gas touched: the
@@ -2736,7 +2764,7 @@ today's retirement followed eight misses from a disturbed supply and five clean 
 exactly the shape the retire rule is written for, so it behaved; whether it behaves for a
 genuinely dead boost that comes back is untested.
 
-### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open)
+### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open: holder measured, remedies (a) 3-slot queue + (b) commit off ControlTask **ruled 2026-12-06 and implemented host-side**; the metal witness and (c) ring-state publish are still open)
 
 **What happened, and it is reproducible.** The C2 acceptance battery run three times today
 (`logs/accept_20261205_141004_watch.log`, `…_141719_watch.log`, `…_144901_watch.log`) and once
@@ -2825,6 +2853,74 @@ inferencing it. The battery's `surfskip= == 0` row is the witness here, not the 
 stays red until the owner rules on the policy: making it tolerate 1 would turn a lost verdict record
 into a pass, which is the kind of quiet no-op this repo's rules exist to prevent.
 
+**Ruled 2026-12-06: (a) and the storage half of (b) are taken, and landed host-side that day.**
+The owner's words were "a 2–3 slot surface queue" and "move the LittleFS commits off ControlTask" —
+that is (a) at depth 3 and the `contgate.h` architecture applied to the surface log. (b)'s batched
+compaction and (c)'s ring-state publish are **still not ruled**, so nothing was done for them here.
+
+What the change is, in the order the two halves are actually felt:
+
+* `src/log/surfgate.h` — `logfmt::SurfaceGate`, a pure gate the `native` env builds and drives:
+  `post()` (ControlTask: a 24 B copy, no store call, no log mutex, no flash), `drain(budgetMs,
+  &landed)` (a lower-priority task: bounded store wait, then the commit, called with **no gate
+  mutex held**), `WRITTEN / BUSY / FAILED / EMPTY` answers, and counters `lost / posted /
+  writtenThroughGate / drainAttempts / pending`. Queue depth is `SURFACE_PENDING_SLOTS = 3`
+  (`src/log/divelog.h`, 3 × 24 B = 72 B).
+* Policy, fixed in code because it is a safety ordering, not a tuning knob: drain is **FIFO** (the
+  file keeps arrival order, which `hw_accept` grades as "the verdict rows are in the order they
+  happened"); a full queue loses the **oldest** waiting record — the inherited rule, since the
+  one-slot gate it replaces already lost the older one, `divelog.h:413`'s ring evicts oldest-first,
+  and the newest verdict is the one a reader most recently asked for; `BUSY` requeues at the head
+  and does **not** count; `FAILED` (the store took the lock and still could not write) drops and
+  counts rather than retrying forever, per `contgate.h`'s precedent.
+* Who drains: **HudTask** each beat, budget `SURFACE_DRAIN_BUDGET_MS = 100` (`defaults.h`, sized
+  against this finding's own 305–530 ms compaction + 63–96 ms `count()` numbers and kept under a
+  fifth of `TASK_STALL_HUD_MS`), plus one bounded pass at dive close on the **command task**
+  (`hookCloseDive`, unbounded seam) so a verdict row cannot miss the dive it belongs to. The
+  ControlTask retry site is deleted; four verdict call sites (`surfaceCalAir`, `surfaceCalO2`,
+  `surfacePredive`, the continuity-loss record) now share one `surfaceQueueRecord()` that only posts.
+* The diagnosability gap closes with it: the announce `surface: record <seq> id <id> value <value>`
+  rides the **drain** (the `seq` exists only once the store stamps it — the 2026-11-26 failure was a
+  gate printing its own unstamped copy), and a loss is now said as
+  `surface: record LOST id <id> value <v> - queue full, the oldest waiting record is gone`, naming
+  the record that died instead of saying something was parked.
+* `tools/hw_accept.py` grades the **pairing**, not the sentence: a `surfskip=` increment with no
+  named `LOST` line in the capture reddens, and a named `LOST` line with the counter unmoved also
+  reddens. The old `surfskip= == 0` row is untouched and still the witness.
+
+* Drain answers are four, not two: `SurfDrain { SURF_DRAINED, SURF_BUSY, SURF_EMPTY,
+  SURF_DROPPED }` (`src/comms/session.h`). Folding BUSY/EMPTY into "lost" would push the caller back
+  to diffing `surfaceSkippedRecords()` before and after a drain — which is a race, because the dive
+  closer drains the same queue on the command task and its loss would be reported here against a
+  `landed` record that is not the one it lost. Both drain sites name what they dropped
+  (HudTask's pass and `hookCloseDive`), which is what keeps the invariant `hw_accept` now grades —
+  every counted loss has exactly one console line naming it — true by construction.
+* Host witnesses, all re-measured on this change (not quoted): `pio test -e native -e native_o2`
+**1284 PASSED, exit 0** — including seven new `test_controlplane` cases that drive the gate itself
+(post never reaches the writer; depth 3 with FIFO arrival order; a full queue loses the oldest and
+names it; `BUSY` keeps the record queued and uncounted; `FAILED` drops, counts and does not block
+the head; the store's stamp reaches the announce and the caller's budget reaches the seam; and the
+narrow race where the record being written cannot get back into a queue three newer posts filled —
+counted exactly once, order of the survivors intact). `tools/hw_accept.py --selftest` **364 cases,
+0 failures, exit 0**; `tools/bench_cycleprobe.py --selftest` **18 fixtures, 0 failures, exit 0**;
+`pio run -e esp32` and `pio run -e esp32_cycleprobe` both **exit 0** (build only — the 24 h soak of
+2026-12-05 21:03 still owns `/dev/ttyUSB0`, so nothing was flashed).
+
+Mutation-checked in both directions, each with `applied=` printed and the restore byte-identical:
+evicting the **newest** instead of the oldest reddens
+`test_a_full_queue_loses_the_oldest_and_names_it`; not requeueing after `BUSY` reddens
+`test_a_busy_store_keeps_the_record_queued_and_uncounted` and the requeue-race case; swallowing the
+caller's store budget reddens `test_the_stamp_reaches_the_announce_and_the_budget_reaches_the_store`;
+a HudTask drain stubbed out with `if (false && …)` survives every string check — which is why the
+source-shape test now bans dead-code markers in the three bodies it reads — so that mutant is caught
+by the ban, and on metal by `bench_cycleprobe.py`; neutering the grader's new cross-task rule
+reddens its own fixture; neutering the `surfskip=`/console pairing row reddens
+"control margin: a counted loss with NOTHING named beside it"; folding the drain's four answers
+back to two reddens `test_surface_announce_carries_the_written_seq` naming the answer that vanished
+("the drain folded away SURF_BUSY"); and a drain site that counts but never names — `(void)d;` where
+the `LOST` sentence was — reddens the same case ("the drain site does not name the record the gate
+dropped"). Restores: `cmp` byte-identical, native exit 0 each time.
+
 **Still not proven.** A direct lock-hold measurement — no instrument publishes how long
 `g_logMtx` itself is held; what the probe brackets measure is the control task's own call at the
 lock (305–530 ms of compaction per full-ring append, the writer that then holds it), not the
@@ -2837,6 +2933,19 @@ continuity_restored`, seq 371-374 — and displaced a fifth, so the pile is at l
 inside ~90 s and exactly two of them collided); and whether
 `compactions_` counts what the VFS complaint implies, since no `surface: compaction failed` line
 appears in any capture.
+
+**And, for the ruling itself, one metal leg plus one risk row nobody has metered.** Nothing above is
+witnessed on the board yet: the split compiles and the queue's policy is host-driven, but the metal
+witness is a dive-creating battery on `env:esp32_cycleprobe` showing (i) the three-digit control
+`worst=` fall to tens of ms with no `surf:store-*` bracket in any control attribution, (ii)
+`CYCLEPROBE-FOREIGN` lines publishing the store's brackets landing on another task, and (iii)
+`surfskip= == 0` going green for the first time. The risk the split **creates** is unmeasured and is
+named here rather than assumed away: HudTask can now hold `g_logMtx` for the same 305–530 ms while
+ControlTask's dive-grid append makes its bounded `logLockTry(2u)` attempt, so the counter that can
+start moving is `logskip=` (a lost dive-file row), and `hw_accept` has graded that row at 0 all
+along. The gate's `drainAttempts / posted` ratio — the number that says whether a 100 ms budget wins
+the store door on the first pass — is counted in the gate but not yet published on the beat, so
+that ratio has no capture behind it either.
 
 ## 2. The finding index
 
@@ -2896,7 +3005,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04, and the period stretch now attributed to named calls the same day; the lost-window shape stays unobserved** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`). **The stretch half, same evening:** `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` time P21's region tags per control iteration (`span` == HB's `worst=`, `attr` inside named brackets, `unattr` = not running), graded by `tools/bench_cycleprobe.py`; the probe first went **blind** (24-byte name width truncated `cycle:fuse-check+sensorcopy`, 1983 violation lines, zero attribution) and then printed a **false** line (`attr=508ms` over four `=0ms` names, the printer reading a table `step()` had cleared) — both fixed with host tests, 6 mutants reddened (`logs/cycleprobe_fixes_mutation_20261204.log`, exit 0). Metal `logs/cycleprobe_20261204_run5.log`, grade **exit 0**: 524 ms = `predive:record+console=508ms` + `predive:announce=11ms`, 522 ms = `aircal:sample+flash=521ms`, `unattr=0ms` on both, probe max span == HB max `worst=` — the stretch is ControlTask's own LittleFS commits, and the console `printf` every earlier leg suspected is the 11 ms term | §1 P22 |
 | **P23** (2026-12-04) | the bench's `CELL DRIFT` (handset FLAGS bit 2) was lighting on a board whose cells agree to 0.003 bar calibrated: the collapse gate measured each ppO2 step over the **100 ms control cycle** while one ADS channel converts every ~200-450 ms, so a −0.021 bar step (150 counts, a third of the drift band) read as 0.21 bar/s against a 0.15 line and **one sample** took the cell's seat | **closed 2026-12-04: fixed on the owner's option A and metal-witnessed; the "a real collapse still excludes" half is host-witnessed only (§1 P23 owed list)** | rates are now measured on **each cell's own sample boundary** (`Ads1115Bus::lastSampleMs` → `SensorData::cellSampleMs` → `loop.cpp`'s `freshMask` → `voting::update(..., freshMask)`), and a collapse must be **confirmed by 2 consecutive falling fresh samples** (`dropoutSamples = 2`, ~0.4 s); "all cells fell" (hypoxia, an alarm not an exclusion) is judged across `hypoxiaWindowMs = 1200` because round-robin edges never share a cycle. Host **1110/1110**, 8-mutant battery exit 0 byte-identical (`logs/voting_sampling_mutation_20261204.log`) — including the original mis-scale, which the battery's **first version missed** (it matched a case name in a passing run; graders now read only `[FAILED]` lines). Metal: `tools/celldrift_probe.py` (quiet → tighten `CELL_DRIFT_BAR` → restore, one exit code) refuses the pre-fix capture at exit 1 (16/41 `T,` rows with bit 2, 10 exclusions) and passes the new image at exit 0 — 300 s of quiet window, **0 exclusions, 0 bit-2 rows**, spread 0.013/0.014 bar, and exactly one exclusion per run inside the deliberately tightened leg, each answered by a rejoin (`logs/celldrift_postfix_20261204_run{2,3}.log`); 15 fixtures + 11 mutants exit 0 (`logs/celldrift_probe_mutation_20261204.log`), the probe's own first run having reddened on two of its own attribution bugs | §1 P23 |
 | **P24** (2026-12-05) | `Rail::kStuckHigh` latched on metal for the first time (console `the node has sat above 800 mV with NOTHING commanded for 2 samples`, beat `railstate=1 → 4`), and **nothing clears it**: `stuck_` is write-once (`src/sensors/rail.h:124`) and `predive.cpp:148` fails the solenoid step on any non-zero `railState`, so two ≥800 mV undriven samples lock pre-dive for the rest of the boot — while the two readings that tripped it are unpublished (`vrail=` removed 2026-12-03), so no capture can witness the verdict it announces | **open**: both named causes are now **witnessed against** — the standing-rail leg (fresh boot, nothing commanded: **`railstate=0` in all 72 beats over 358 s**, `logs/railidle_20261205_console.log` — the ~355 `noteUndriven()` samples is the documented 1 Hz cadence inferred from the window, not a line count in that capture), and the post-drive-decay leg at both widths (probe-image node meter at 5 Hz: floor by the first undriven look, zero ≥800 mV reads in 727+740 sweeps, `stuckRun_` never rose, `logs/p24_decay_probe_20261205_193107.log` / `..._202956.log`, wide-fire width witnessed by 700 ms in-window sample spans) — leaving the one latch itself unexplained: its two tripping readings were never published | filed; both separating legs run and reddened their hypotheses; what remains is the PLAN.md verdict decision on retiring `stuck_`, the append-only HB field that would let a future latch witness its own inputs, and the one unexplained sighting | §1 P24 |
-| **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | filed; the acceptance row `surfskip= == 0` is the witness and stays red — the remedies (deeper pending queue, batched compaction, publishing fill/seq-range/compactions) are owner decisions, not patches | §1 P25 |
+| **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open, ruled 2026-12-06**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | owner ruled (a) a 2–3 slot queue and (b) the LittleFS commit off ControlTask; **implemented host-side 2026-12-06**: `src/log/surfgate.h` (post on ControlTask, drain on HudTask, `SURFACE_PENDING_SLOTS=3`, oldest dies and is **named**, `BUSY` requeues uncounted, `FAILED` drops and counts), `SURFACE_DRAIN_BUDGET_MS=100`, the ControlTask retry deleted, the dive closer draining on the command task, and `hw_accept` grading the counter↔named-loss **pairing**. Witnessed so far: native+native_o2 **1284 exit 0**, `hw_accept --selftest` **364 exit 0**, `bench_cycleprobe --selftest` **18 exit 0**, both device builds exit 0, eight mutants reddened with byte-identical restores. **Not yet on metal** (the 24 h soak owns the console), and the split's own new risk — `logskip=` while HudTask holds the log lock — has never been metered. (c) publish ring fill/`seq`-range/compactions: still unruled. The `surfskip= == 0` row stays the witness | §1 P25 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

@@ -581,6 +581,40 @@ static void hudTask(void*) {
                                "record still stands, this one is gone (contskip= on HB)");
         }
 
+        // Surface verdict records (surfgate.h): the FLASH half of CAL AIR / CAL O2
+        // / pre-dive / continuity-loss, here rather than in ControlTask on purpose
+        // and with a number attached — one full-ring append of this log metered
+        // 305-530 ms of compaction plus 165-180 ms of record write on the task
+        // carrying the 1500 ms stall budget (§1 P25, 2026-12-05). HudTask's stall
+        // budget is twice that, and these records are a handful per power-up.
+        // One pass drains the queue (cap = its depth); the announce rides the
+        // WRITE because `seq` exists only once the store stamps it, and that line
+        // is the join key the battery proves console<->file agreement with.
+        for (int pass = 0; pass < logfmt::SURFACE_PENDING_SLOTS; ++pass) {
+            logfmt::SurfaceRecord landed{};
+            const comms::SurfDrain d =
+                comms::surfaceLogDrain(SURFACE_DRAIN_BUDGET_MS, landed);
+            if (d == comms::SURF_DRAINED) {
+                Serial.printf("surface: record %lu id %u value %u\n",
+                              (unsigned long)landed.seq,
+                              static_cast<unsigned>(landed.id),
+                              static_cast<unsigned>(landed.value));
+                continue;
+            }
+            // Only one of the other three answers is news, and the gate names it
+            // directly: SURF_DROPPED means a record is gone and already counted in
+            // HB `surfskip=`, and `landed` holds THAT record, so it can be named.
+            // (Naming it by diffing the counter instead would be a race: the dive
+            // closer drains this same queue on the command task, and its loss would
+            // be reported here against a `landed` that is not the record it lost.)
+            if (d == comms::SURF_DROPPED)
+                Serial.printf("surface: record LOST id %u value %u - the store would not take "
+                              "it back (surfskip= on HB)\n",
+                              static_cast<unsigned>(landed.id),
+                              static_cast<unsigned>(landed.value));
+            break;       // BUSY or EMPTY: nothing more to do this pass
+        }
+
         static uint32_t lastStatus = 0;
         if (now - lastStatus >= 5000) {
             lastStatus = now;
@@ -788,12 +822,34 @@ static void hudTask(void*) {
 // (`E,<t>,7,<code>`) but has no command to ask for the history — a stated cost,
 // recorded in docs/HANDSET_PROTOCOL.md §8, not an oversight.
 //
-// Two or three flash writes per power-up, never one per control cycle, so the
-// control loop's cost is the same class as the dive log's 30 s grid row (a missed
-// beat at worst, which the loop's own `skip a beat, never pile up` guard absorbs).
-// CAL AIR aborted by a dive (code 4) does land mid-dive; the dive's own grid rows
-// are already being written there, so this adds a record, not a new kind of risk.
+// Two or three flash writes per power-up, never one per control cycle — and
+// since 2026-12-06 not a flash write ON the control cycle at all: these callers
+// post a 24 B copy into the verdict queue and HudTask commits it (log/surfgate.h,
+// owner ruling on §1 P25's measurement — the inline commit ran 305-530 ms of
+// compaction + 165-180 ms of record write on a full ring, a quarter of this
+// task's stall budget). CAL AIR aborted by a dive (code 4) still lands mid-dive;
+// the dive's own grid rows are already being written there, so this adds a
+// record, not a new kind of risk.
 // ---------------------------------------------------------------------------
+
+// CONTROL-TASK CALLER, shared by all four verdict edges (CAL AIR, CAL O2,
+// pre-dive, continuity-lost): post, never write. Nothing is said here on success
+// — the console line for a record rides the DRAIN, because the seq it carries is
+// assigned by the store at write time (2026-11-26: a gate that announced its own
+// unstamped copy printed `surface: record 0` and broke the console<->file join the
+// battery grades). What IS said here is the one failure a post can see — the queue
+// was full — and it NAMES the record that died: §1 P25's diagnosability gap was
+// that the old "DEFERRED - store busy" sentence said a record was parked and never
+// which one was lost.
+static void surfaceQueueRecord(logfmt::SurfaceRecord& r) {
+    logfmt::SurfaceRecord gone{};
+    if (comms::surfaceLogAppendBounded(r, &gone) == comms::SURF_LOST)
+        Serial.printf("surface: record LOST id %u value %u - queue full, the oldest "
+                      "waiting record is gone (surfskip= on HB)\n",
+                      static_cast<unsigned>(gone.id),
+                      static_cast<unsigned>(gone.value));
+}
+
 static void surfaceCalAir(uint8_t code, const cal::AirCalOutput& a) {
     logfmt::SurfaceRecord r{};
     r.id = logfmt::EVT_CAL_AIR;
@@ -818,18 +874,12 @@ static void surfaceCalAir(uint8_t code, const cal::AirCalOutput& a) {
     // count down, so a reader months later cannot act on them. The record says a
     // calibration was refused for warm-up at this instant, which is the fact that
     // stays true. `GET CALAIR` still carries the countdown for whoever asks now.
-    // CONTROL-TASK CALLER (H2): bounded wait + one pending slot + a named
-    // lost-record counter (HB `surfskip=`). These verdict records land at
-    // most a handful per power-up, but "handful" is not "never": an append
-    // that waits portMAX_DELAY behind a surface.csv export is a control stall
-    // with a calibration verdict as its excuse.
-    const bool ok = comms::surfaceLogAppendBounded(r) == comms::SURF_WRITTEN;
-    if (!ok)
-        Serial.println("surface: record DEFERRED - store busy (pending retried; "
-                       "a lost record shows as surfskip= on HB)");
-    else
-        Serial.printf("surface: record %lu id 7 value %u\n",
-                      (unsigned long)r.seq, static_cast<unsigned>(code));
+    // CONTROL-TASK CALLER (H2 + owner ruling 2026-12-06): post, never write. A
+    // 24 B copy into the verdict queue; the store, the log mutex and the LittleFS
+    // commit live on HudTask (`surfgate.h`), because this append metered
+    // 305-530 ms of compaction + 165-180 ms of record write on a full ring — a
+    // quarter of this task's 1500 ms stall budget for one verdict (§1 P25).
+    surfaceQueueRecord(r);
 }
 
 static void surfaceCalO2(uint8_t code, const float raw[3]) {
@@ -845,15 +895,8 @@ static void surfaceCalO2(uint8_t code, const float raw[3]) {
         nums = logfmt::countsFromFloat(raw[i], ir[i]) && nums;
     if (nums)
         for (int i = 0; i < 3; i++) r.raw[i] = ir[i];
-    // Bounded wait, one pending slot, HB `surfskip=` — identical H2 discipline
-    // to surfaceCalAir above; this writer is the same task.
-    const bool ok = comms::surfaceLogAppendBounded(r) == comms::SURF_WRITTEN;
-    if (!ok)
-        Serial.println("surface: record DEFERRED - store busy (pending retried; "
-                       "a lost record shows as surfskip= on HB)");
-    else
-        Serial.printf("surface: record %lu id 8 value %u\n",
-                      (unsigned long)r.seq, static_cast<unsigned>(code));
+    surfaceQueueRecord(r);   // post only — see surfaceQueueRecord; the console line
+                             // for id 8 rides the drain, seq stamped by the store
 }
 
 static void surfacePredive(bool passed, uint16_t failedStep) {
@@ -866,14 +909,7 @@ static void surfacePredive(bool passed, uint16_t failedStep) {
     // the steps run in: the schedule is predive::kOrder, and reordering it must
     // never re-label a dive record that is already on flash.
     r.value = passed ? 0u : failedStep;
-    // CONTROL-TASK CALLER (H2): bounded, deferred, counted — see surfaceCalAir.
-    const bool ok = comms::surfaceLogAppendBounded(r) == comms::SURF_WRITTEN;
-    if (!ok)
-        Serial.println("surface: record DEFERRED - store busy (pending retried; "
-                       "a lost record shows as surfskip= on HB)");
-    else
-        Serial.printf("surface: record %lu id %u\n", (unsigned long)r.seq,
-                      static_cast<unsigned>(r.id));
+    surfaceQueueRecord(r);   // post only — CONTROL-TASK CALLER, see surfaceQueueRecord
 }
 
 // ---------------------------------------------------------------------------
@@ -927,17 +963,12 @@ static void continuityAnnounceStart() {
         v.value = why;
     }
     Serial.printf("continuity: %s\n", line);
-    // CONTROL-TASK CALLER (H2): the same bounded gate as CAL AIR and the pre-dive
-    // verdicts. A verdict record lost to a busy store is `surfskip=` on HB, not a
-    // silence — and unlike those, this one can be the only trace that a diver was
-    // owed a ceiling and was handed zero.
-    const bool ok = comms::surfaceLogAppendBounded(v) == comms::SURF_WRITTEN;
-    if (!ok)
-        Serial.println("surface: record DEFERRED - store busy (pending retried; "
-                       "a lost record shows as surfskip= on HB)");
-    else
-        Serial.printf("surface: record %lu id %u\n", (unsigned long)v.seq,
-                      static_cast<unsigned>(v.id));
+    // CONTROL-TASK CALLER: the same queue as the CAL AIR and pre-dive verdicts
+    // (post only; HB `surfskip=` counts anything the queue could not hold) — and
+    // unlike those, this one can be the only trace that a diver was owed a
+    // ceiling and was handed zero, which is why the dive closer drains the queue
+    // before it writes the dive's totals (session_wiring.cpp, hookCloseDive).
+    surfaceQueueRecord(v);
 }
 
 /// ControlTask: take the engine's numbers and POST them. That is the whole cost
@@ -2010,20 +2041,13 @@ static void controlTask(void*) {
             comms::diveLogRetryGrid();  // zero-wait retry of a deferred row
             BOOTSTACK_ACT("dive:log+rows");
             CYCLEPROBE_ACT("dive:log+rows");
-            // Same policy, surface records. A deferred verdict still gets its
-            // console line when it lands — `surface: record <seq>` is the join
-            // key the bench proves console↔file agreement on, and the seq only
-            // exists once the store stamps it, so the announce rides the write.
-            logfmt::SurfaceRecord landedSurf{};
-            // §1 P25 Leg 1: the zero-wait retry is where a DEFERRED verdict
-            // actually lands — and lands EXPENSIVE when the ring is full. On
-            // the probe image this bracket (closed by `cycle:tail`) holds the
-            // lock attempt plus the store's own tagged internals.
-            CYCLEPROBE_ACT("surf:retry+lock");
-            if (comms::surfaceRetryPending(landedSurf))
-                Serial.printf("surface: record %lu id %u (delayed write)\n",
-                              (unsigned long)landedSurf.seq,
-                              static_cast<unsigned>(landedSurf.id));
+            // Surface verdict records are NOT retried here any more: since the
+            // 2026-12-06 ruling (owner, on §1 P25's measurement) the store work
+            // they need does not exist on this task. ControlTask posts into
+            // `surfgate.h` and HudTask commits it. `surf:post` brackets the post
+            // itself inside session_wiring.cpp; it is the only surface bracket a
+            // probe image should ever show here, and if it reaches three digits
+            // the split has been undone.
             CYCLEPROBE_ACT("cycle:tail");
             if (now - lastSnapMs >= DIVE_SNAPSHOT_GRID_MS) {
                 lastSnapMs = now;

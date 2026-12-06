@@ -54,6 +54,13 @@ import sys
 CYCLE = re.compile(r"^CYCLEPROBE(\*?)\s+it=(\d+) span=(\d+)ms attr=(\d+)ms "
                    r"unattr=(\d+)ms top: ?(.*)$")
 VIOL = re.compile(r"^CYCLEPROBE-VIOLATION")
+FOREIGN = re.compile(r"^CYCLEPROBE-FOREIGN it=(\d+):\s+(\d+)\s+tag")
+# The brackets the surface store carries (surf:store-count/compaction/write/
+# return). Since the 2026-12-06 ruling they belong to the DRAIN task, not the
+# control task: seeing one in a control attribution on a capture that also
+# publishes foreign work means the commit crept back onto the task carrying the
+# 1500 ms stall budget.
+STORE_TAG = re.compile(r"surf:store-")
 TOP = re.compile(r"([A-Za-z0-9_:+.-]+)=(\d+)ms")
 HBW = re.compile(r"\bworst=(\d+)")
 
@@ -76,8 +83,10 @@ class Capture:
     def __init__(self):
         self.lines = []        # (iter, span, attr, unattr, newWorst, [(region, ms)])
         self.violations = []
+        self.foreign = []      # (iter, tags): tags the probe refused to attribute
         self.hb_worst = []     # every worst= seen on an HB beat
         self.banner = False
+        self.split = False     # banner says this build refuses other tasks' tags
         self.other = []
 
 
@@ -96,9 +105,18 @@ def parse(text):
             continue
         if "control-iteration time attribution" in ln:
             cap.banner = True
+            # The banner states what THIS build does with another task's tags.
+            # That claim is what makes the cross-task rule gradeable: a capture
+            # whose banner promises the filter must never attribute a foreign
+            # bracket, and a capture from before the filter (the 2026-12-05
+            # §1 P25 Leg 1 witness) must keep grading green.
+            cap.split = "another task are counted" in ln
             continue
         if VIOL.match(ln):
             cap.violations.append(ln)
+            continue
+        if m := FOREIGN.match(ln):
+            cap.foreign.append((int(m.group(1)), int(m.group(2))))
             continue
         if m := CYCLE.match(ln):
             tops = [(r, int(v)) for r, v in TOP.findall(m.group(6))]
@@ -124,6 +142,26 @@ def grade(cap, report_ms, tolerance_ms):
       f"{len(cap.lines)} attribution lines, {len(cap.violations)} violations")
     g("A no CYCLEPROBE-VIOLATION line: the probe never caught itself lying",
       not cap.violations, str(cap.violations[:3]))
+
+    # The cross-task rule. A banner that promises "tags from another task are
+    # counted, never attributed" comes from a build with the filter (cycleprobe.cpp
+    # `act()`), which is the build the 2026-12-06 storage ruling produced: the
+    # surface store's brackets run on HudTask now. On such a build a `surf:store-*`
+    # bracket in a CONTROL attribution is a contradiction — the same call cannot be
+    # both refused as foreign and charged to a control iteration — so seeing one
+    # means the commit is back on the task that owns the 1500 ms stall budget.
+    # A capture whose banner makes no such claim predates the filter, and the same
+    # attribution in it is the point of the measurement (§1 P25 Leg 1); reddening
+    # that witness would be a grader bug, not a finding.
+    foreign_total = sum(t for _it, t in cap.foreign)
+    charged = [(it, r, v) for it, _s, _a, _u, _w, tops in cap.lines
+               for r, v in tops if STORE_TAG.search(r)]
+    g("B no foreign bracket is charged to a control iteration "
+      "(the probe's filter is doing what its banner says)",
+      (not cap.split) or not charged,
+      f"split-build banner={cap.split}, foreign tags={foreign_total}, "
+      f"store brackets charged to control iterations={charged[:4]}"
+      + ("" if cap.split else "  <- banner makes no foreign claim: rule not applicable"))
 
     bad = []
     for it, span, attr, unattr, worst, tops in cap.lines:
@@ -207,6 +245,17 @@ def summarize(cap, out):
         tag = "  <- the probe's own print region" if r == PROBE_OWN else ""
         out.write(f"# region {r} = {v} ms{tag}\n")
     out.write(f"# unattributed total = {unattr_total} ms\n")
+    # The split, stated as a number rather than trusted: a capture from the
+    # post-ruling build should show the store's brackets being REFUSED here. A
+    # zero is not a failure (no surface write ran in the window) and is not an
+    # all-clear either, so it prints as itself.
+    ftot = sum(t for _it, t in cap.foreign)
+    note = ""
+    if cap.split and ftot == 0:
+        note = "  <- this build claims the filter but refused nothing: no surface " \
+               "write ran in this window"
+    out.write(f"# foreign tags refused by the probe = {ftot} "
+              f"over {len(cap.foreign)} iteration(s){note}\n")
     out.write(f"# spans: n={len(cap.lines)} max={max((l[1] for l in cap.lines), default=0)} ms "
               f"HB worst= max={max(cap.hb_worst, default=None)} ms\n")
 
@@ -262,6 +311,19 @@ ATTR_SCHED = ATTR_CODE.replace(
     "predive:record+console=140ms cycle:loop=25ms",
     "CYCLEPROBE* it=137 span=662ms attr=97ms unattr=565ms top: cycle:publish+log=70ms "
     "cycle:loop=27ms")
+
+# The post-split banner (cycleprobe.cpp `begin()`, 2026-12-06): this build states
+# that it refuses other tasks' tags, which is the claim the cross-task rule grades.
+SPLIT_BANNER = ("CYCLEPROBE: control-iteration time attribution (-DCYCLEPROBE; NOT a dive "
+                "image: this prints on the task it measures). span = iteration start to "
+                "start, the same quantity HB calls worst=; attr = inside named brackets; "
+                "unattr = not running. Tags from another task are counted, never attributed.")
+ATTR_SPLIT = ATTR_CODE.replace(
+    "CYCLEPROBE: control-iteration time attribution (-DCYCLEPROBE; NOT a dive image)",
+    SPLIT_BANNER)
+# and the split build refusing the store's brackets, which is what the drain does
+ATTR_SPLIT += "CYCLEPROBE-FOREIGN it=300: 4 tag(s) ran on a task other than the measured " \
+              "one; their time is not attributed here and is not this task's to explain\n"
 
 
 def _names(checks):
@@ -366,6 +428,25 @@ def selftest():
               "CYCLEPROBE* it=137 span=662ms attr=610ms unattr=52ms top: "
               "cycle:probe-print=590ms cycle:loop=20ms"),
           "C every span")
+
+    # The cross-task rule, graded in both directions. The fault it claims to catch
+    # is the surface store's LittleFS commit being back on the control task
+    # (owner ruling B, 2026-12-06); the pass side is the ruling working, and the
+    # older side is the 2026-12-05 §1 P25 Leg 1 capture, which charged those very
+    # brackets on purpose and must not be reddened by a grader change.
+    sp = _names(grade_text(ATTR_SPLIT))
+    expect("a post-split capture that REFUSES the store's brackets passes every check",
+           all(sp.values()), str([n for n in sp if not sp[n]]))
+    charged_line = ("CYCLEPROBE it=301 span=500ms attr=470ms unattr=30ms top: "
+                    "surf:store-compaction=470ms\n")
+    pre = _names(grade_text(ATTR_CODE + charged_line))
+    pre_key = next(k for k in pre if k.startswith("B no foreign bracket"))
+    expect("the same store bracket under the PRE-split banner is NOT a failure "
+           "(the Leg 1 witness shape stays green)",
+           pre[pre_key], str(pre))
+    plant("a post-split build charging a surface-store bracket to a control iteration",
+          ATTR_SPLIT + charged_line,
+          "B no foreign bracket is charged")
 
     print(f"--- selftest: {len(fails)} failure(s) ---")
     return 1 if fails else 0

@@ -40,6 +40,7 @@ namespace {
 Trace g;
 bool g_started = false;
 uint64_t g_iterStartUs = 0;   // this probe's own copy of the iteration start
+TaskHandle_t g_measured = nullptr;  // the task begin() ran on: the measured one
 
 }  // namespace
 
@@ -47,14 +48,33 @@ void begin() {
     g = Trace{};
     g_started = false;
     g_iterStartUs = 0;
+    // The measured task is whoever started the probe. Everything else that
+    // reaches act() is FOREIGN work and must not be attributed to a control
+    // iteration: the 2026-12-06 storage ruling moved the surface store's LittleFS
+    // commit to HudTask, and those `surf:store-*` brackets run there now. Without
+    // this filter a HudTask compaction would be charged to whichever control
+    // iteration happened to be open, which is precisely the lie this probe exists
+    // to prevent (§1 P22).
+    g_measured = xTaskGetCurrentTaskHandle();
+    // The banner states what this build does with another task's tags, so a
+    // capture knows its own vintage: tools/bench_cycleprobe.py grades the
+    // store-bracket rule only against a build that claims the filter, and the
+    // pre-split captures this repo cites (2026-12-05, §1 P25 Leg 1) stay green.
     Serial.println("CYCLEPROBE: control-iteration time attribution (-DCYCLEPROBE; "
                    "NOT a dive image: this prints on the task it measures). "
                    "span = iteration start to start, the same quantity HB calls "
-                   "worst=; attr = inside named brackets; unattr = not running.");
+                   "worst=; attr = inside named brackets; unattr = not running. "
+                   "Tags from another task are counted, never attributed.");
 }
 
 void act(const char* tag) {
     if (!g_started) return;
+    if (xTaskGetCurrentTaskHandle() != g_measured) {
+        // Counted, never attributed: a probe that ignores work has to say it did.
+        // `step()` publishes the count as `foreign=` on the iteration line.
+        g.foreign++;
+        return;
+    }
     mark(g, tag, static_cast<uint64_t>(esp_timer_get_time()));
 }
 
@@ -69,6 +89,19 @@ void iterationBoundary() {
     const uint64_t now = static_cast<uint64_t>(esp_timer_get_time());
     const Report rep = step(g, now, g_iterStartUs);
     g_iterStartUs = now;
+
+    if (rep.foreign) {
+        // Printed BEFORE the print gate, because it is not an attribution: it is
+        // the probe saying what it deliberately did NOT attribute. A tag that ran
+        // on another task is not this task's time, and the split of 2026-12-06
+        // (§1 P22, owner ruling B) put the surface store's brackets on HudTask —
+        // so this line is how a bench SEES the split working instead of trusting
+        // that it did.
+        Serial.printf("CYCLEPROBE-FOREIGN it=%lu: %lu tag(s) ran on a task other than the "
+                      "measured one; their time is not attributed here and is not this "
+                      "task's to explain\n",
+                      (unsigned long)rep.iter, (unsigned long)rep.foreign);
+    }
 
     // This build prints on the task it measures, so the print itself is time this
     // task spends inside a bracket. Opening a named bracket BEFORE printing keeps

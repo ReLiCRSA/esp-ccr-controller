@@ -36,6 +36,7 @@
 #include "deco/zhl16c.h"
 #include "log/rowfill.h"
 #include "log/rowgate.h"
+#include "log/surfgate.h"   // the verdict queue: post on ControlTask, commit elsewhere
 #include "util/pinfuse.h"
 
 namespace {
@@ -414,11 +415,22 @@ std::string readFile(const char* path) {
 // Extract a top-level function body: from the header line through the first
 // line that is exactly "}" (project formatting puts closing braces at col 0).
 std::string functionBody(const std::string& src, const std::string& header) {
+    // Brace-matched, not "to the next `}` on its own line": the older span ran
+    // from the header to the next line-initial brace, which for a one-line
+    // function like `void diveLogRetryGrid() { g_gridGate.retry(); }` reached
+    // hundreds of lines past it and reported whatever lived below. That is how
+    // the 2026-12-06 surface-split change turned this scan red for a reason that
+    // had nothing to do with what it claims to check.
     const size_t at = src.find(header);
     if (at == std::string::npos) return "";
-    const size_t end = src.find("\n}\n", at);
-    if (end == std::string::npos) return "";
-    return src.substr(at, end - at + 3);
+    const size_t open = src.find('{', at);
+    if (open == std::string::npos) return "";
+    int depth = 0;
+    for (size_t i = open; i < src.size(); ++i) {
+        if (src[i] == '{') ++depth;
+        else if (src[i] == '}' && --depth == 0) return src.substr(at, i - at + 1);
+    }
+    return "";
 }
 
 // Strip comments for the POSITIVE side of a scan: a call that survives only
@@ -488,7 +500,7 @@ void test_control_task_store_entry_points_are_bounded() {
     for (const char* fn : {"logfmt::GridGate::Result gridAppendAttempt(",
                            "void diveLogPostGrid(", "void diveLogRetryGrid(",
                            "SurfAppend surfaceLogAppendBounded(",
-                           "bool surfaceRetryPending(",
+                           "SurfDrain surfaceLogDrain(",
                            "bool logLockTry(",
                            // H1 — the dive-continuity path. continuityPublish is
                            // ControlTask's half of it (a copy into the gate, never
@@ -655,30 +667,310 @@ void setUp() {}
 void tearDown() {}
 
 void test_surface_announce_carries_the_written_seq() {
-    // Caught on metal 2026-11-26: the H2 surface gate appended ITS OWN pending
-    // copy, and the console line printed the caller's pre-append record —
-    // `surface: record 0` — breaking the console<->file join the bench grades
-    // verdict records on. The join key (seq) exists only after the store
-    // stamps it, so both write paths must carry the stamped copy back to
-    // whoever prints the line.
+    // Caught on metal 2026-11-26: the surface gate appended ITS OWN pending copy
+    // and the console line printed the caller's pre-append record — `surface:
+    // record 0` — breaking the console<->file join the bench grades verdict
+    // records on. The join key (seq) exists only after the store stamps it, so
+    // the stamped copy has to travel from the store, through the seam and the
+    // gate, to whoever prints the line. Rewritten 2026-12-06 for the queue: the
+    // announce no longer rides a control-task retry, it rides the DRAIN.
     const std::string w = readFile("src/comms/session_wiring.cpp");
-    const std::string append = stripComments(
-        functionBody(w, "SurfAppend surfaceLogAppendBounded("));
-    TEST_ASSERT_FALSE_MESSAGE(append.empty(), "surfaceLogAppendBounded not found");
-    TEST_ASSERT_TRUE_MESSAGE(append.find("r = g_surfPending") != std::string::npos,
-                             "the written surface record is no longer reflected back to the "
-                             "caller - the console announcement prints seq 0 again");
-    const std::string retry = stripComments(
-        functionBody(w, "bool surfaceRetryPending("));
-    TEST_ASSERT_FALSE_MESSAGE(retry.empty(), "surfaceRetryPending not found");
-    TEST_ASSERT_TRUE_MESSAGE(retry.find("landed = g_surfPending") != std::string::npos,
-                             "the deferred surface record's stamp is not carried back on retry");
+    const std::string seam = stripComments(
+        functionBody(w, "logfmt::SurfaceGate::Result surfWriteAttempt("));
+    TEST_ASSERT_FALSE_MESSAGE(seam.empty(), "surfWriteAttempt not found");
+    TEST_ASSERT_TRUE_MESSAGE(seam.find("g_surfaceStore.append(r)") != std::string::npos,
+                             "the store is no longer handed the seam's own record - a copy "
+                             "would be stamped and the stamp would stay in the copy");
+    const std::string drain = stripComments(
+        functionBody(w, "SurfDrain surfaceLogDrain("));
+    TEST_ASSERT_FALSE_MESSAGE(drain.empty(), "surfaceLogDrain not found");
+    TEST_ASSERT_TRUE_MESSAGE(drain.find("drain(budgetMs, &landed)") != std::string::npos,
+                             "the drain no longer hands the stamped record to its caller - "
+                             "the console announcement prints seq 0 again");
+    // Four answers, none folded. The 2026-12-05 finding's diagnosability half is
+    // that a loss must be COUNTED and NAMED; a drain that answered only
+    // "written / not written" would push the caller back to diffing the counter,
+    // which is a race the dive closer can win.
+    for (const char* answer : {"SURF_DRAINED", "SURF_BUSY", "SURF_EMPTY", "SURF_DROPPED"}) {
+        TEST_ASSERT_TRUE_MESSAGE(drain.find(answer) != std::string::npos,
+                                 (std::string("the drain folded away ") + answer +
+                                  " - the caller cannot tell a loss from a busy store").c_str());
+    }
+    const std::string main_src = readFile("src/main.cpp");
+    const std::string hud = stripComments(functionBody(main_src, "static void hudTask(void*) {"));
+    TEST_ASSERT_TRUE_MESSAGE(hud.find("surface: record") != std::string::npos &&
+                                 hud.find("landed.seq") != std::string::npos,
+                             "no `surface: record <seq>` announce at the drain - a verdict "
+                             "record has no console line, and the bench join for it can "
+                             "never succeed");
+    TEST_ASSERT_TRUE_MESSAGE(hud.find("SURF_DROPPED") != std::string::npos &&
+                                 hud.find("surface: record LOST") != std::string::npos,
+                             "the drain site does not name the record the gate dropped - "
+                             "a counted surfskip= with no id beside it is §1 P25's gap");
+    // Same invariant at the other drain: the dive closer, where the row either
+    // makes it into the dive or does not.
+    const std::string closer = stripComments(functionBody(w, "void hookCloseDive("));
+    TEST_ASSERT_TRUE_MESSAGE(closer.find("SURF_DROPPED") != std::string::npos &&
+                                 closer.find("surface: record LOST") != std::string::npos,
+                             "a surface record refused at dive close is counted but never named");
+}
+
+void test_the_surface_commit_is_off_the_control_task() {
+    // Owner ruling B, 2026-12-06, on §1 P25's measurement: one full-ring surface
+    // append ran 305-530 ms of compaction + 165-180 ms of record write inside the
+    // log lock, ON ControlTask, for a verdict record worth microseconds of CPU.
+    // This is the architectural half of the ruling as a build-time rule: the
+    // control task's half is a copy into the queue, and the only doors to the
+    // store are the drain (bounded, HudTask) and the dive closer (unbounded,
+    // command task).
+    const std::string w = stripComments(readFile("src/comms/session_wiring.cpp"));
+    const std::string post = functionBody(w, "SurfAppend surfaceLogAppendBounded(");
+    TEST_ASSERT_FALSE_MESSAGE(post.empty(), "surfaceLogAppendBounded not found");
+    for (const char* banned : {"g_surfaceStore", "g_logMtx", "logLockTry", "xSemaphoreTake",
+                               "portMAX_DELAY"}) {
+        TEST_ASSERT_TRUE_MESSAGE(post.find(banned) == std::string::npos,
+                                 (std::string("the surface POST reached ") + banned +
+                                  " — the commit is back on the task that posts it").c_str());
+    }
+    TEST_ASSERT_TRUE_MESSAGE(w.find("g_surfGate.setWriter(surfWriteAttempt)") != std::string::npos,
+                             "the surface gate's store seam is no longer wired - the queue "
+                             "would hold records nothing ever writes");
+    const std::string seam = functionBody(w, "logfmt::SurfaceGate::Result surfWriteAttempt(");
+    TEST_ASSERT_TRUE_MESSAGE(seam.find("kWaitForever") != std::string::npos &&
+                                 seam.find("portMAX_DELAY") != std::string::npos,
+                             "the unbounded branch of the seam is gone: the dive closer needs "
+                             "it, and its absence would silently drop rows at dive close");
+    // Who may ask for the unbounded door: the dive closer, and nothing else.
+    TEST_ASSERT_TRUE_MESSAGE(
+        functionBody(w, "void hookCloseDive(").find("kWaitForever") != std::string::npos,
+        "the dive closer no longer drains the surface queue with the unbounded wait - a "
+        "verdict row could miss the dive it belongs to");
     const std::string main_src = readFile("src/main.cpp");
     const std::string ctl = stripComments(functionBody(main_src, "static void controlTask(void*) {"));
-    TEST_ASSERT_TRUE_MESSAGE(ctl.find("delayed write") != std::string::npos,
-                             "no `surface: record <seq> (delayed write)` announce at the "
-                             "retry site - a late verdict record has no console line, and "
-                             "the bench join for that record can never succeed");
+    for (const char* banned : {"g_surfGate", "g_surfaceStore", "g_logMtx", "surfaceLogDrain"}) {
+        TEST_ASSERT_TRUE_MESSAGE(ctl.find(banned) == std::string::npos,
+                                 (std::string("ControlTask's body references ") + banned +
+                                  " — the LittleFS commit moved back onto the task carrying "
+                                  "the 1500 ms stall budget").c_str());
+    }
+    const std::string hud = stripComments(functionBody(main_src, "static void hudTask(void*) {"));
+    TEST_ASSERT_TRUE_MESSAGE(hud.find("comms::surfaceLogDrain(") != std::string::npos,
+                             "HudTask no longer drains the surface queue - records would sit "
+                             "queued until the dive closer, or never");
+    // The honest limit of a text scan: it cannot see a call that is STUBBED OUT.
+    // `if (false && surfaceLogDrain(...))` keeps every string above intact and
+    // moves the flash work back nowhere - mutation-checked 2026-12-06, which is
+    // why these dead-code markers are banned in the two bodies this rule reads.
+    // What the scan cannot reach at all is the BEHAVIOUR, and that has its own
+    // witness on metal: `CYCLEPROBE-FOREIGN` lines publishing the store's brackets
+    // on another task, and the control `worst=` dropping out of three digits
+    // (tools/bench_cycleprobe.py, §1 P22's grader).
+    for (const char* dead : {"if (false", "&& false", "#if 0"}) {
+        TEST_ASSERT_TRUE_MESSAGE(post.find(dead) == std::string::npos &&
+                                     seam.find(dead) == std::string::npos &&
+                                     hud.find(dead) == std::string::npos,
+                                 (std::string("a dead-code marker (") + dead +
+                                  ") appeared in the surface path: a stubbed-out call is "
+                                  "invisible to a source scan").c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// log/surfgate.h driven for real: the queue's policy, not its text.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Rig {
+    std::vector<uint16_t> writtenIds;
+    std::vector<uint32_t> budgets;
+    uint32_t stamp = 100;
+    logfmt::SurfaceGate::Result verdict = logfmt::SurfaceGate::WRITTEN;
+    int busyFor = 0;          // answer BUSY this many times, then `verdict`
+    logfmt::SurfaceGate gate;
+    Rig() {
+        gate.setWriter([this](logfmt::SurfaceRecord& r, uint32_t budgetMs) {
+            budgets.push_back(budgetMs);
+            if (busyFor > 0) { busyFor--; return logfmt::SurfaceGate::BUSY; }
+            if (verdict != logfmt::SurfaceGate::WRITTEN) return verdict;
+            r.seq = ++stamp;                    // the store stamps the join key
+            writtenIds.push_back(r.id);
+            return logfmt::SurfaceGate::WRITTEN;
+        });
+    }
+};
+
+logfmt::SurfaceRecord rec(uint16_t id, uint16_t value) {
+    logfmt::SurfaceRecord r{};
+    r.id = id;
+    r.value = value;
+    return r;
+}
+
+}  // namespace
+
+void test_the_post_never_touches_the_store() {
+    Rig rig;
+    for (uint16_t i = 0; i < 5; ++i) rig.gate.post(rec(7, i));
+    TEST_ASSERT_TRUE_MESSAGE(rig.writtenIds.empty(),
+                             "post() reached the writer: ControlTask is writing flash again");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(5u, rig.gate.posted(), "posts were not counted");
+}
+
+void test_the_queue_holds_three_and_drains_in_arrival_order() {
+    Rig rig;
+    rig.gate.post(rec(7, 1));
+    rig.gate.post(rec(8, 2));
+    rig.gate.post(rec(16, 3));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, rig.gate.pending(), "the queue is not holding 3");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, rig.gate.lost(),
+                                     "a queue with room lost a record");
+    logfmt::SurfaceRecord landed{};
+    for (int i = 0; i < 3; ++i)
+        TEST_ASSERT_EQUAL_INT_MESSAGE(
+            static_cast<int>(logfmt::SurfaceGate::WRITTEN),
+            static_cast<int>(rig.gate.drain(20u, &landed)), "a queued record failed to drain");
+    // Arrival order, because the battery grades `the verdict rows are in the
+    // order they happened`: a queue that reorders would fail that row invisibly.
+    const std::vector<uint16_t> want{7, 8, 16};
+    TEST_ASSERT_EQUAL_MESSAGE(3u, rig.writtenIds.size(), "not every queued record was written");
+    for (size_t i = 0; i < 3; ++i)
+        TEST_ASSERT_EQUAL_UINT16_MESSAGE(want[i], rig.writtenIds[i],
+                                         "the queue wrote out of arrival order");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, rig.gate.lost(), "a clean drain counted a loss");
+}
+
+void test_a_full_queue_loses_the_oldest_and_names_it() {
+    Rig rig;
+    rig.busyFor = 10;                       // nothing can drain: the store is busy
+    rig.gate.post(rec(7, 4));               // the aborted CAL AIR verdict of §1 P25
+    rig.gate.post(rec(16, 5));
+    rig.gate.post(rec(17, 900));
+    logfmt::SurfaceRecord gone{};
+    // The contract: post() reports false when it had to displace something, while
+    // still admitting the new record — the caller's job is to NAME the loss.
+    TEST_ASSERT_FALSE_MESSAGE(rig.gate.post(rec(13, 0), &gone),
+                              "a fourth post did not report the displacement it performed");
+    TEST_ASSERT_FALSE_MESSAGE(gone.id != 7 || gone.value != 4,
+                              "the displaced record is not the oldest one, or it was not "
+                              "reported: a lost verdict row with no name is §1 P25's gap");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.gate.lost(), "the displacement is not counted");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, rig.gate.pending(), "the queue is not 3 deep after it");
+    // And the NEWEST record is the one that survived, every time: that ordering is
+    // inherited from the one-slot gate it replaces, not invented here.
+    rig.busyFor = 0;
+    logfmt::SurfaceRecord landed{};
+    const std::vector<uint16_t> want{16, 17, 13};
+    for (int i = 0; i < 3; ++i) {
+        TEST_ASSERT_EQUAL_INT_MESSAGE(
+            static_cast<int>(logfmt::SurfaceGate::WRITTEN),
+            static_cast<int>(rig.gate.drain(20u, &landed)), "a survivor failed to drain");
+        TEST_ASSERT_EQUAL_UINT16_MESSAGE(want[i], landed.id,
+                                         "the survivors drained in the wrong order");
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.gate.lost(), "the count moved on a clean drain");
+}
+
+void test_a_busy_store_keeps_the_record_queued_and_uncounted() {
+    Rig rig;
+    rig.gate.post(rec(7, 2));
+    rig.busyFor = 1;
+    logfmt::SurfaceRecord landed{};
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        static_cast<int>(logfmt::SurfaceGate::BUSY),
+        static_cast<int>(rig.gate.drain(20u, &landed)), "a busy store was reported as a write");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.gate.pending(),
+                                     "a busy attempt dropped the record from the queue");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, rig.gate.lost(),
+                                     "a busy attempt counted a loss: the record is still waiting");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        static_cast<int>(logfmt::SurfaceGate::WRITTEN),
+        static_cast<int>(rig.gate.drain(20u, &landed)), "the queued record did not land next pass");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.gate.writtenThroughGate(),
+                                     "the record was written more than once");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(logfmt::SurfaceGate::EMPTY),
+                                  static_cast<int>(rig.gate.drain(20u, &landed)),
+                                  "an empty queue is not empty");
+}
+
+void test_a_refused_store_drops_counts_and_never_blocks_the_head() {
+    Rig rig;
+    rig.gate.post(rec(7, 2));
+    rig.gate.post(rec(16, 5));
+    rig.verdict = logfmt::SurfaceGate::FAILED;
+    logfmt::SurfaceRecord landed{};
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        static_cast<int>(logfmt::SurfaceGate::FAILED),
+        static_cast<int>(rig.gate.drain(20u, &landed)), "a refusal was reported as something else");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.gate.lost(), "a refused record was not counted");
+    TEST_ASSERT_FALSE_MESSAGE(landed.id != 7,
+                              "the refused record was not handed back to be named on the console");
+    // The head advanced: a dead record must not sit at the front and starve the
+    // ones behind it (contgate.h's reasoning, same remedy).
+    rig.verdict = logfmt::SurfaceGate::WRITTEN;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        static_cast<int>(logfmt::SurfaceGate::WRITTEN),
+        static_cast<int>(rig.gate.drain(20u, &landed)), "the queue was blocked behind a refusal");
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(16u, landed.id, "the wrong record followed the refusal");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, rig.gate.pending(), "the queue did not empty");
+}
+
+void test_the_stamp_reaches_the_announce_and_the_budget_reaches_the_store() {
+    Rig rig;
+    rig.gate.post(rec(7, 2));
+    logfmt::SurfaceRecord landed{};
+    (void)rig.gate.drain(logfmt::SurfaceGate::kWaitForever, &landed);
+    // The 2026-11-26 failure, expressed as a rule: the console line must carry
+    // the store's seq, never a zero.
+    TEST_ASSERT_TRUE_MESSAGE(landed.seq != 0u, "the landed record has no seq");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(101u, landed.seq, "the announce did not get the stamp");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.budgets.size(), "the store was called twice");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(logfmt::SurfaceGate::kWaitForever, rig.budgets[0],
+                                   "the caller's store-wait budget did not reach the seam");
+    rig.gate.post(rec(8, 1));
+    (void)rig.gate.drain(100u, &landed);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(100u, rig.budgets[1],
+                                   "the drain budget is being overridden in the gate");
+}
+
+void test_a_record_that_cannot_get_back_in_is_counted_once() {
+    // The narrow race a deeper queue has and the one-slot gate did not: a record
+    // is OUT of the queue while it is being written, and if newer posts fill the
+    // queue in that window, the record that waited longest is the one that cannot
+    // go back. It must be counted exactly once, named, and must not corrupt the
+    // order of the records that did fit. Reached here the way the board reaches
+    // it — from inside the write, with real posts — not with test-only seams.
+    Rig rig;
+    int calls = 0;
+    rig.gate.setWriter([&rig, &calls](logfmt::SurfaceRecord& r, uint32_t) {
+        ++calls;
+        if (calls == 1) {
+            // The dive edge, arriving while this record is mid-write.
+            rig.gate.post(rec(8, 1));
+            rig.gate.post(rec(9, 1));
+            rig.gate.post(rec(10, 1));
+            return logfmt::SurfaceGate::BUSY;
+        }
+        r.seq = ++rig.stamp;
+        rig.writtenIds.push_back(r.id);
+        return logfmt::SurfaceGate::WRITTEN;
+    });
+    rig.gate.post(rec(7, 1));
+    logfmt::SurfaceRecord landed{};
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        static_cast<int>(logfmt::SurfaceGate::FAILED),
+        static_cast<int>(rig.gate.drain(20u, &landed)),
+        "a record that could not requeue was not reported as a loss");
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(7u, landed.id, "the loss was reported under the wrong id");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.gate.lost(), "the loss was not counted, or twice");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3u, rig.gate.pending(), "the queue changed size on a refusal");
+    // The three that fit still drain, in their own order, and nothing else is lost.
+    for (int i = 0; i < 3; ++i)
+        TEST_ASSERT_EQUAL_INT_MESSAGE(
+            static_cast<int>(logfmt::SurfaceGate::WRITTEN),
+            static_cast<int>(rig.gate.drain(20u, &landed)), "a record that fit was not written");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1u, rig.gate.lost(), "the same loss was counted twice");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(4u, rig.gate.posted(), "posts were miscounted");
 }
 
 int main() {
@@ -701,5 +993,13 @@ int main() {
     RUN_TEST(test_control_task_store_entry_points_are_bounded);
     RUN_TEST(test_the_supervisor_holds_the_fuse_half_it_promise);
     RUN_TEST(test_surface_announce_carries_the_written_seq);
+    RUN_TEST(test_the_surface_commit_is_off_the_control_task);
+    RUN_TEST(test_the_post_never_touches_the_store);
+    RUN_TEST(test_the_queue_holds_three_and_drains_in_arrival_order);
+    RUN_TEST(test_a_full_queue_loses_the_oldest_and_names_it);
+    RUN_TEST(test_a_busy_store_keeps_the_record_queued_and_uncounted);
+    RUN_TEST(test_a_refused_store_drops_counts_and_never_blocks_the_head);
+    RUN_TEST(test_the_stamp_reaches_the_announce_and_the_budget_reaches_the_store);
+    RUN_TEST(test_a_record_that_cannot_get_back_in_is_counted_once);
     return UNITY_END();
 }

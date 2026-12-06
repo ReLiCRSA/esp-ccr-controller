@@ -90,6 +90,13 @@ SURFACE_LINE = re.compile(
 SURFACE_RECORD = re.compile(r"^surface: record (?P<seq>\d+) id (?P<id>\d+)"
                             r"(?: value (?P<value>\d+))?(?: .*)?$")
 SURFACE_FAIL = re.compile(r"^surface: record NOT written")
+# A queue that could not hold a verdict says which record died (src/main.cpp
+# `surfaceQueueRecord`, 2026-12-06). §1 P25's diagnosability gap was the old
+# sentence — "a record was parked, never which" — so the grader's rule is the
+# PAIRING: a `surfskip=` increment without a named record beside it is the gap
+# back, and a named record without the increment is a loss no counter knows about.
+# NOT anchored: the acceptance battery stamps these lines `[  42.29s] `.
+SURF_LOST = re.compile(r"surface: record LOST id (?P<id>\d+) value (?P<value>\d+)")
 
 # The surface ring's capacity, read from the firmware's own header instead of typed
 # here: a capacity typed into a grader is a number that can go stale, and this one
@@ -3408,6 +3415,27 @@ def grade_watch(lines, boot_lines=None, cal_lines=None):
             checks.append((f"{key}= lost {what}s == 0 (max {lost[key]})",
                            lost[key] == 0, "see HB lines"))
 
+    # §1 P25's diagnosability half, graded as a PAIRING rather than as a printed
+    # sentence. `surfskip=` says HOW MANY verdict records the queue could not hold;
+    # the console line says WHICH ONE. Either half alone is useless: a counter with
+    # no named record is the old "DEFERRED - store busy" sentence (the finding was
+    # that a dive edge could cost a calibration verdict and leave no trace of it),
+    # and a named record the counter never counted means the two surfaces disagree
+    # about whether anything was lost at all.
+    named = [l for l in lines if SURF_LOST.search(l)]
+    if lost["surfskip"] is not None:
+        if lost["surfskip"] > 0:
+            checks.append(("surfskip= losses are NAMED on the console "
+                           "(a counted record with no id/value beside it is P25's gap)",
+                           bool(named),
+                           f"surfskip= reached {lost['surfskip']} with no "
+                           "`surface: record LOST id <id> value <value>` line in the capture"))
+        else:
+            checks.append(("surfskip= == 0 agrees with the console: no loss named",
+                           not named,
+                           f"{len(named)} record(s) named as lost while the counter "
+                           "never moved: two surfaces, two stories"))
+
     # Batch D: the config generation pair. Graded like every other HB field —
     # a missing field is itself the failure, because the claim it carries would
     # otherwise go back to being a comment. Three lies beyond that, each a
@@ -3563,7 +3591,7 @@ def selftest_control_margin():
                 "judged windows", "miss counted", "recorded a peak",
                 "rblind=", "pulses= covers", "blind windows",
                 "stkslot=", "the task holding the stack floor",
-                "names its holder")
+                "names its holder", "NAMED on the console", "agrees with the console")
         return [c for c in checks if any(s in c[0] for s in keep)]
 
     cases = [
@@ -3580,6 +3608,13 @@ def selftest_control_margin():
          [hb(45, 3, 0)], "logskip= lost"),
         ("a surface verdict record lost",
          [hb(45, 0, 2)], "surfskip= lost"),
+        # §1 P25's diagnosability pairing. `surfskip=` counts the loss; the console
+        # sentence names the record that died. Each half alone is the gap.
+        ("a counted loss with NOTHING named beside it: the counter alone is P25's gap",
+         [hb(45, 0, 2)], "NAMED on the console"),
+        ("a record named lost while surfskip= never moved: two surfaces, two stories",
+         [hb(45, 0, 0), "surface: record LOST id 16 value 5 - queue full, the oldest "
+          "waiting record is gone (surfskip= on HB)"], "agrees with the console"),
         ("the cumulative counter climbing: 0 then 4 rows gone",
          [hb(45, 0, 0), hb(60, 4, 0)], "logskip= lost"),
         ("a continuity snapshot lost: the crash window the next dive seeds from grew",
@@ -3666,21 +3701,35 @@ def selftest_control_margin():
         got = new_leg(grade_watch(list(hb_lines)))
         failed = [c[0] for c in got if not c[1]]
         if want is None:
-            # An honest capture grades seventeen checks in this leg — the four
+            # An honest capture grades eighteen checks in this leg — the four
             # thresholds, the two cfggen= pair rules, the railstate range, the
             # fire-tail presence, the three verdict/counter coherence rules,
             # the three §1 P22 rows (rblind= presence, the four-counter
-            # identity, blind-vs-not-sensed coherence) and the three §1 P21
-            # rows (stkslot= presence, its vocabulary join, its arithmetic
-            # coherence with u2stk=); the "HB reports ... (field=)" checks
-            # only appear when a field is missing.
-            checks.append((f"control margin: {name}", len(got) == 17 and not failed,
-                           f"expected the seventeen threshold checks, none failed: "
+            # identity, blind-vs-not-sensed coherence), the three §1 P21 rows
+            # (stkslot= presence, its vocabulary join, its arithmetic coherence
+            # with u2stk=) and the §1 P25 counter/console pairing row; the "HB
+            # reports ... (field=)" checks only appear when a field is missing.
+            checks.append((f"control margin: {name}", len(got) == 18 and not failed,
+                           f"expected the eighteen threshold checks, none failed: "
                            f"{len(got)} seen, {failed}"))
         else:
             checks.append((f"control margin: {name}",
                            any(want in f for f in failed),
                            f"no failure matching {want!r}; failures seen: {failed}"))
+
+    # The pairing's PASS side, asserted on its own because the table above can only
+    # name a failing row: a counted loss WITH the record named beside it must still
+    # redden `surfskip= == 0` (something was lost) and must NOT redden the NAMED row.
+    paired = new_leg(grade_watch([
+        hb(45, 0, 2),
+        "surface: record LOST id 7 value 4 - queue full, the oldest waiting record "
+        "is gone (surfskip= on HB)"]))
+    named_row = next((c for c in paired if "NAMED on the console" in c[0]), None)
+    lost_row = next((c for c in paired if "surfskip= lost" in c[0]), None)
+    checks.append(("control margin: a counted loss with its record named satisfies the "
+                   "NAMED row without excusing the loss",
+                   bool(named_row) and named_row[1] and bool(lost_row) and not lost_row[1],
+                   f"named row: {named_row}; counter row: {lost_row}"))
     return checks
 
 

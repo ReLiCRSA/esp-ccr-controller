@@ -97,6 +97,12 @@ struct Trace {
     bool clockBad = false;    // a boundary moved backwards: this probe is lying
     bool tableFull = false;   // a tag arrived with no slot left
     bool nameBad = false;     // a tag longer than kNameLen: refused, never truncated
+    // Tags that reached act() from a task other than the measured one (the
+    // storage split of 2026-12-06 put the surface store's brackets on HudTask).
+    // They are never attributed — charging another task's flash work to a control
+    // iteration is the exact error this probe was built to avoid — and the count
+    // is published so the blindness is on the record, not under it.
+    uint32_t foreign = 0;
 };
 
 struct Report {
@@ -105,6 +111,7 @@ struct Report {
     bool clockBad = false;    // printed as a violation, never absorbed
     bool tableFull = false;
     bool nameBad = false;     // a tag too long for the name table: refused
+    uint32_t foreign = 0;     // tags that ran on another task: counted, not attributed
     uint32_t iter = 0;
     uint32_t spanMs = 0;
     uint32_t attributedMs = 0;
@@ -251,6 +258,7 @@ inline Report step(Trace& t, uint64_t nowUs, uint64_t iterStartUs) {
     for (int i = 0; i < rep.topN; ++i) rep.topUs[i] = t.r[rep.topIdx[i]].iterUs;
     rep.tableFull = t.tableFull;
     rep.nameBad = t.nameBad;
+    rep.foreign = t.foreign;
     // Print when the iteration is worth explaining, when it set the boot's
     // record (so a quiet boot still states its worst), or when the probe caught
     // itself lying.
@@ -261,6 +269,7 @@ inline Report step(Trace& t, uint64_t nowUs, uint64_t iterStartUs) {
     t.clockBad = false;    // each violation is reported once
     t.tableFull = false;
     t.nameBad = false;
+    t.foreign = 0;
     return rep;
 }
 

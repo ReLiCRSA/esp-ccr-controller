@@ -415,6 +415,16 @@ constexpr size_t SURFACE_RECORD_SIZE = 24;
 // oldest goes first. Full is not an error — see compactSurface.
 constexpr int SURFACE_MAX_RECORDS = 256;
 
+// The queue that parks verdict records between "ControlTask decided" and "the
+// store wrote it" (log/surfgate.h). Owner ruling 2026-12-06, on the numbers
+// §1 P25 measured the day before: dive-edge records arrive ~30 ms apart while a
+// full-ring append holds the store 305-530 ms (compact) + 165-180 ms (write), so
+// ONE parked record structurally cannot survive that gap — that was the lost
+// calibration verdict. 3 slots x 24 B = 72 B. Depth is not a margin to tune: the
+// bench witness is the HB `surfskip=` row staying at 0, and the counter that
+// moves if this ever goes back to 1.
+constexpr int SURFACE_PENDING_SLOTS = 3;
+
 struct SurfaceRecord {
     uint32_t epoch;    // wall clock at the record; 0 = no clock, renders kNoClock
     uint32_t seq;      // 1..SEQ_MAX, monotonic across boots, derived from the file

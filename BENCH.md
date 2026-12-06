@@ -4075,6 +4075,98 @@ and `CELLPROOF_DEPTH=10`; and §1 P18's re-anchor. (The warm-up refusal side WAS
 open item and is witnessed since, by the evening's `--warmup-gate` leg — see the evening's
 subsection below.)
 
+## 2026-12-06 — the surface log's storage split lands host-side: post on ControlTask, commit on HudTask (§1 P25 ruled, §1 P22's design question ruled)
+
+Owner ruled on §1 P25's measurement: **(A)** the pending queue goes from one slot to "2-3"
+(3 implemented), **(B)** the LittleFS commits leave ControlTask. Batching the compaction and
+publishing the ring's state were **not** ruled, so nothing was implemented for them. The shape
+chosen is the one already shipped for the other two logs (`log/contgate.h`, `log/rowgate.h`) rather
+than a new task: ControlTask posts, **HudTask** commits.
+
+What is in the tree:
+
+* `src/log/surfgate.h` — `logfmt::SurfaceGate`: `post()` (a 24 B copy, no store call, no log mutex,
+  no flash), `drain(budgetMs, &landed)` (bounded store wait + the commit, called with **no gate
+  mutex held**), answers `WRITTEN/BUSY/FAILED/EMPTY`, counters
+  `lost / posted / writtenThroughGate / drainAttempts / pending`.
+  Depth `SURFACE_PENDING_SLOTS = 3` (`src/log/divelog.h`, 3 × 24 B = 72 B); drain budget
+  `SURFACE_DRAIN_BUDGET_MS = 100` (`include/config/defaults.h`, bounded by this finding's own
+  305–530 ms compaction + 63–96 ms `count()` numbers and kept under a fifth of
+  `TASK_STALL_HUD_MS`).
+* Drain sites: HudTask each beat (`src/main.cpp`, beside the existing `continuityDrain`), and one
+  bounded pass at dive close on the command task (`hookCloseDive`) with the unbounded seam, so a
+  verdict row cannot miss the dive it belongs to. The ControlTask retry site and its
+  `surf:retry+lock` bracket are deleted; the four verdict writers
+  (`surfaceCalAir`, `surfaceCalO2`, `surfacePredive`, the continuity-loss record) share one
+  `surfaceQueueRecord()` that only posts.
+* Losses are **named**: `surface: record LOST id <id> value <v> - queue full, the oldest waiting
+  record is gone (surfskip= on HB)`, and the announce `surface: record <seq> id <id> value <value>`
+  rides the drain because `seq` is stamped by the store (the 2026-11-26 `record 0` bug is pinned by
+  `test_surface_announce_carries_the_written_seq`, rewritten for the queue).
+* The drain answers with four named values, not two: `SurfDrain { SURF_DRAINED, SURF_BUSY,
+  SURF_EMPTY, SURF_DROPPED }`. A two-answer drain pushes the caller into diffing
+  `surfaceSkippedRecords()` around the call, and that is a race — `hookCloseDive` drains the same
+  queue on the command task, so HudTask would report someone else's loss against a `landed` record
+  it did not lose. Both drain sites therefore name what they dropped, which is what makes the
+  invariant `hw_accept` grades (every counted loss has exactly one line naming it) true by
+  construction rather than by hope.
+* `src/util/cycleprobe.{h,cpp}` learned a task filter: `begin()` records the measured task's handle,
+  `act()` ignores-and-counts tags from any other task, and an iteration with such tags prints
+  `CYCLEPROBE-FOREIGN it=N: K tag(s) ran on a task other than the measured one…`. Without it the
+  probe would charge a HudTask compaction to whichever control iteration was open.
+
+Host witnesses, all re-run on this change (exit codes, not prose):
+
+| check | result |
+|---|---|
+| `pio test -e native -e native_o2` | **exit 0, 1284 cases PASSED** (1266 at `994025d`; +7 gate cases, +1 probe case, +2 rewritten source-shape tests) |
+| `pio test -e native -f test_controlplane` | exit 0, **28** cases |
+| `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
+| `pio run -e esp32` / `pio run -e esp32_cycleprobe` | both **exit 0** — build only, **no upload**: the 24 h soak (`logs/soak_20261205_210353.log`, started 21:03) owns `/dev/ttyUSB0` |
+| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 364 cases** (361 at HEAD: +2 planted counter/console shapes, +1 pass-side pairing assertion) |
+| `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 18 fixtures** (15 at HEAD) |
+| `tools/bench_cycleprobe.py logs/cycleprobe_20261204_run5.log` | **exit 0, 10 checks, 0 failures** — the pre-split witness still grades green after the grader grew the cross-task rule (9 checks before it) |
+| `cat logs/accept_20261205_205246_console.log logs/accept_20261205_205246_watch.log \| tools/bench_cycleprobe.py` | **exit 0, 10 checks, 0 failures**, and the summary now publishes `foreign tags refused = 0 over 0 iteration(s)` for a pre-split capture |
+
+Mutation checks, both directions, each planted with `applied=` printed and restored
+byte-identical (`cmp` clean, then the clean run back at exit 0):
+
+| planted fault | what reddened |
+|---|---|
+| `surfgate.h` evicts the **newest** waiting record instead of the oldest | `test_a_full_queue_loses_the_oldest_and_names_it` (exit 1, native) |
+| `drain()` drops the record instead of requeueing after `BUSY` | `test_a_busy_store_keeps_the_record_queued_and_uncounted` **and** `test_a_record_that_cannot_get_back_in_is_counted_once` |
+| `drain()` overrides the caller's store budget (passes a constant) | `test_the_stamp_reaches_the_announce_and_the_budget_reaches_the_store` (`Expected 4294967295 Was 7`) |
+| HudTask's drain stubbed out: `if (false && comms::surfaceLogDrain(…))` | **survived every string check** — the call, the budget constant and the announce were all still present in the text. That is why the source-shape test now bans dead-code markers (`if (false`, `&& false`, `#if 0`) in the three bodies it reads; with the ban in place the same mutant exits 1 naming "a dead-code marker (if (false) appeared in the surface path" |
+| `bench_cycleprobe.py`: the new cross-task rule can never fire | selftest exit 1 naming "planted a post-split build charging a surface-store bracket to a control iteration reddens its own claim" |
+| `hw_accept.py`: the `surfskip=`↔named-loss pairing forced true | selftest exit 1 naming "control margin: a counted loss with NOTHING named beside it: the counter alone is P25's gap" |
+| `surfaceLogDrain` folded back to two answers (`WRITTEN` → `SURF_DRAINED`, everything else → `SURF_DROPPED`) — the shape that lets a caller diff counters instead of reading the answer | `test_surface_announce_carries_the_written_seq`: "the drain folded away SURF_BUSY - the caller cannot tell a loss from a busy store" |
+| the HudTask drain site counts but never names (`(void)d;` in place of the `LOST` sentence) | same case: "the drain site does not name the record the gate dropped - a counted surfskip= with no id beside it is §1 P25's gap". The dive closer's naming is pinned by its own assertion in the same case |
+
+**An instrument defect the change surfaced, and its limit.** `test_controlplane`'s `functionBody()`
+helper did not brace-match: it spanned from a header to the next `}` at column zero, so for a
+one-line function like `void diveLogRetryGrid() { g_gridGate.retry(); }` its "body" ran hundreds of
+lines past the closing brace and reported whatever lived below. That is how this change turned
+`test_control_task_store_entry_points_are_bounded` red for a reason unconnected to what that test
+claims (`portMAX_DELAY` far below `diveLogRetryGrid`). The helper is brace-matched now, and the
+episode is why the dead-code ban above exists: a text scan can read a call, a constant and a print
+line and still miss a call that was multiplied by zero. What the scan cannot reach at all stays
+owned by metal: `CYCLEPROBE-FOREIGN` lines plus a control `worst=` out of three digits.
+
+**Still owed, in order, all metal:**
+1. after the soak ends (~21:04) — `soak_replay.py` + `panic_lines` + the path-agnostic `nofile=`
+   reading of `logs/soak_20261205_210353.log`; then **read the coredump partition state at
+   `0x3f0000` before any flash** (§1 P17), then app-only flash `env:esp32_cycleprobe` and run the
+   dive-creating battery:
+   `~/.platformio/penv/bin/python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 --cal-air --warmup-gate --predive --dive-persist`
+2. the witnesses that split is expected to produce: control `worst=` down from 431–792 ms to tens
+   of ms with no `surf:store-*` in any control attribution, `CYCLEPROBE-FOREIGN` lines present
+   (the probe seeing the split work), `bench_cycleprobe.py` exit 0, and `surfskip= == 0` green for
+   the first time;
+3. the **new risk row**, never metered: `logskip= == 0` while HudTask holds `g_logMtx` for the same
+   300–530 ms that ControlTask's zero-wait dive-row retry (`diveLogRetryGrid`, `main.cpp:2041`)
+   tries to win — the split moves the wait, it does not remove the contention. Then reflash the
+   release image and re-run the battery clean.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

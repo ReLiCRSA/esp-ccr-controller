@@ -176,20 +176,33 @@ void diveLogPostGrid(const logfmt::Snapshot& s);  // one due row; small bounded 
 void diveLogRetryGrid();                          // every cycle: zero-wait retry
 uint32_t diveLogSkippedRows();                    // the HB `logskip=` field
 
-/// Bounded surface-record append for the control task (CAL AIR / pre-dive
-/// verdict edges). One pending record slot, retried like the grid row; a
-/// record lost to a busy store is counted, never silent.
-enum SurfAppend : uint8_t { SURF_WRITTEN = 0, SURF_BUSY = 1 };
-// On SURF_WRITTEN the record comes back stamped: the store assigns `seq` to
-// the copy it receives, and the caller's announcement prints that seq. A
-// bounded gate that appends its own pending copy MUST reflect it back — the
-// bench saw `surface: record 0` when this was missed (2026-11-26).
-SurfAppend surfaceLogAppendBounded(logfmt::SurfaceRecord& r);
-// Every cycle: zero-wait retry. Returns true when the pending record just
-// landed, with `landed` carrying the stamped copy so the caller can announce
-// the real seq (a delayed write still has a console line — the join key).
-bool surfaceRetryPending(logfmt::SurfaceRecord& landed);
+/// Surface-record QUEUE for the control task (CAL AIR / pre-dive / continuity
+/// verdict edges). ControlTask posts a copy and returns: no store call, no log
+/// mutex, no flash, on the task carrying the 1500 ms stall budget (log/surfgate.h
+/// + §1 P22's storage half, owner ruling 2026-12-06). SURF_LOST means the queue
+/// was full and this post displaced a record — `displaced` comes back holding the
+/// record that was lost (the OLDEST waiting one), so the caller can name it on
+/// the console; every lost record is the HB `surfskip=` counter.
+enum SurfAppend : uint8_t { SURF_QUEUED = 0, SURF_LOST = 1 };
+SurfAppend surfaceLogAppendBounded(logfmt::SurfaceRecord& r,
+                                   logfmt::SurfaceRecord* displaced = nullptr);
+/// The OTHER task's half: write what is queued, `budgetMs` bounding the wait for
+/// the STORE lock (HudTask on the board; `SurfaceGate::kWaitForever` only from
+/// the command task, e.g. the dive closer). Four answers, named separately on
+/// purpose: a caller that folds BUSY and EMPTY into "lost" either prints a loss
+/// that never happened or counts one, and §1 P25's whole diagnosability half is
+/// that the counter and the console sentence agree about whether anything went.
+/// SURF_DRAINED lands with `landed` carrying the STORE-STAMPED copy, because
+/// `seq` exists only after the append and the console line `surface: record <seq>
+/// id <id> value <value>` is the join key the bench proves console<->file
+/// agreement with (2026-11-26: printing a pre-append copy said `record 0` and
+/// broke that join). SURF_DROPPED means a record is gone and already counted, and
+/// `landed` names it.
+enum SurfDrain : uint8_t { SURF_DRAINED = 0, SURF_BUSY = 1, SURF_EMPTY = 2,
+                           SURF_DROPPED = 3 };
+SurfDrain surfaceLogDrain(uint32_t budgetMs, logfmt::SurfaceRecord& landed);
 uint32_t surfaceSkippedRecords();                 // the HB `surfskip=` field
+uint32_t surfaceQueuedRecords();                  // queue depth, for the bench
 
 int diveLogList(int* slots, uint32_t* mtimes, uint32_t* seqs, int max);
 

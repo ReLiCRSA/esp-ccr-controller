@@ -117,6 +117,20 @@ def surface_capacity():
     return int(m.group(1)) if m else None
 
 
+def surface_slack():
+    """SURFACE_COMPACT_SLACK from src/log/divelog.h (D2, 2026-12-06: a full ring
+    now evicts a BATCH of this many, once, instead of one per append). The same
+    anti-staleness rule as the capacity: the grader reads the firmware's own
+    number. A tree without the constant ran pre-D2 per-append compaction — the
+    exact-retention floor — so 1 is the honest fallback."""
+    try:
+        txt = DIVELOG_H.read_text()
+    except OSError:
+        return 1
+    m = re.search(r"SURFACE_COMPACT_SLACK\s*=\s*(\d+)", txt)
+    return max(1, int(m.group(1))) if m else 1
+
+
 def grade_surface_persistence(boot_n, wrote, new_boot_line):
     """Did the surface log come back with what this run wrote?
 
@@ -129,6 +143,16 @@ def grade_surface_persistence(boot_n, wrote, new_boot_line):
     are the ones a diver cares about), and the count is not below what a log of that
     age must hold — capped at the firmware's own capacity, because a ring that is full
     reports its capacity and no more, no matter what was appended to it.
+
+    Since D2 (owner ruling 2026-12-06, PLAN.md; first metal sighting the same
+    night at 22:36: one drop-8 batch for six appends, fill 256 -> 254, surfcomp
+    0 -> 1), a full ring evicts SURFACE_COMPACT_SLACK records per batch, so the
+    count floor is the exact batch arithmetic, not the hard cap. The floor is
+    computed, not loosened: with `below` free slots at boot and `w` appends,
+    batches fire on the (below+1)-st append and then every `slack` appends, so
+    `k = 1 + (w - below - 1) // slack` rewrites evicted `k * slack` records —
+    one more lost record than that formula still reddens. Top seq staying is
+    still graded strictly: batching never renumbers and never eats the newest.
     """
     cap = surface_capacity()
     m = SURFACE_LINE.search(new_boot_line) if new_boot_line else None
@@ -143,11 +167,15 @@ def grade_surface_persistence(boot_n, wrote, new_boot_line):
         return [("every surface record written before the reset survived it", False,
                  f"the boot after the reset does not report its surface log: {new_boot_line!r}")]
     n_after, hi_after = int(m.group("n")), int(m.group("hi"))
-    want_n = min((boot_n or 0) + len(wrote), cap)
+    slack = surface_slack()
+    w = len(wrote)
+    below = cap - (boot_n or 0)
+    k = 0 if w <= below else 1 + (w - below - 1) // slack
+    want_n = (boot_n or 0) + w - k * slack
     detail = (f"boot after reset: {new_boot_line!r}; the first boot said {boot_n} records "
-              f"and this run wrote {len(wrote)} (seq {min(wrote)}..{max(wrote)}); want "
-              f">= {want_n} records (the firmware's ring holds {cap}) and top seq "
-              f">= {max(wrote)}")
+              f"and this run wrote {w} (seq {min(wrote)}..{max(wrote)}); want "
+              f">= {want_n} records (ring holds {cap}; {k} compaction batch(es) of "
+              f"slack={slack} evict {k * slack}) and top seq >= {max(wrote)}")
     return [("every surface record written before the reset survived it",
              n_after >= want_n and hi_after >= max(wrote), detail)]
 
@@ -2835,10 +2863,31 @@ def selftest_surface_ring():
     res = grade_surface_persistence(cap, [367, 371], f"surface: {cap} records, seq 115..370")
     out.append(("a newest record that did not survive is refused",
                 any(not ok for _, ok, _ in res), ""))
+    # Under D2's batching, 4 appends over a full ring legitimately land at
+    # cap - slack + 4 = cap - 4; cap - 3 was a pre-D2 refusal shape and is now
+    # legal. The sharpest refusal moved to one record BELOW the batch floor.
     res = grade_surface_persistence(cap, [367, 368, 369, 370],
-                                    f"surface: {cap - 3} records, seq 118..370")
-    out.append(("a count that fell without the seq range showing it is refused",
+                                    f"surface: {cap - 5} records, seq 118..370")
+    out.append(("a count one past the batch floor, with no seq-range explanation, "
+                "is refused",
                 any(not ok for _, ok, _ in res), ""))
+    # The 2026-12-06 22:36 metal shape, verbatim: boot 256 records, six appends,
+    # one drop-8 batch, after 254 with the top seq carried. The exact batch
+    # arithmetic passes it; the old hard-cap floor reddened it as data loss.
+    res = grade_surface_persistence(cap, [436, 437, 438, 439, 440, 441],
+                                    f"surface: {cap - 2} records, seq 188..441")
+    out.append(("the drop-8 batch witnessed on metal (6 appends, 1 batch, 254 after) "
+                "passes the batch floor",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
+    res = grade_surface_persistence(cap, [436, 437, 438, 439, 440, 441],
+                                    f"surface: {cap - 4} records, seq 188..441")
+    out.append(("a batch-economical count that is still two past the floor is refused",
+                any(not ok for _, ok, _ in res), ""))
+    res = grade_surface_persistence(cap - 10, [436, 437, 438, 439, 440],
+                                    f"surface: {cap - 5} records, seq 186..440")
+    out.append(("a boot with free slots evicts nothing: five appends on a ten-room "
+                "ring must all be there",
+                all(ok for _, ok, _ in res), [d for _, ok, d in res if not ok]))
     res = grade_surface_persistence(cap, [367], "surface: log open failed")
     out.append(("a boot that cannot report its surface log is refused, not skipped",
                 any(not ok for _, ok, _ in res), ""))

@@ -4124,7 +4124,7 @@ Host witnesses, all re-run on this change (exit codes, not prose):
 | `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
 | `pio run -e esp32` / `pio run -e esp32_cycleprobe` | both **exit 0** — build only, **no upload**: the 24 h soak (`logs/soak_20261205_210353.log`, started 21:03) owns `/dev/ttyUSB0` |
 | `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 364 cases** (361 at HEAD: +2 planted counter/console shapes, +1 pass-side pairing assertion) |
-| `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 18 fixtures** (15 at HEAD) |
+| `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 24 fixtures** (15 at `994025d`, 18 after the cross-task rule) |
 | `tools/bench_cycleprobe.py logs/cycleprobe_20261204_run5.log` | **exit 0, 10 checks, 0 failures** — the pre-split witness still grades green after the grader grew the cross-task rule (9 checks before it) |
 | `cat logs/accept_20261205_205246_console.log logs/accept_20261205_205246_watch.log \| tools/bench_cycleprobe.py` | **exit 0, 10 checks, 0 failures**, and the summary now publishes `foreign tags refused = 0 over 0 iteration(s)` for a pre-split capture |
 
@@ -4152,16 +4152,41 @@ episode is why the dead-code ban above exists: a text scan can read a call, a co
 line and still miss a call that was multiplied by zero. What the scan cannot reach at all stays
 owned by metal: `CYCLEPROBE-FOREIGN` lines plus a control `worst=` out of three digits.
 
+**The grader now states the split as bounds, not as an expectation (`--expect-split`, same day).**
+Without it, `bench_cycleprobe.py` only caught the *contradiction* — a foreign bracket charged to a
+control iteration — so a build where the commit quietly crept back (no foreign sightings, three-digit
+control spans) would have passed every row and left tonight's leg to be judged by eye. With the flag,
+four rows are added, each bounded by a measured number rather than a feeling: the capture's banner
+must claim the task filter; **≥1 `CYCLEPROBE-FOREIGN` sighting** must appear (on a dive-creating
+battery the store work always crosses tasks, so zero sightings is a drain that never ran, not a quiet
+board); no control iteration may exceed `--split-max-span` (default **200 ms**, against the measured
+431/463/562/792 ms dive-edge class); and any `surf:post*` bracket must stay under `--split-max-post`
+(default **20 ms**) — which is what turns `session_wiring.cpp:569`'s comment *"if that bracket ever
+reaches three digits, the bench sees it"* into a graded claim.
+
+Witnesses, both directions: selftest **24 fixtures, 0 failures, exit 0** (18 before the mode; the new
+fixtures plant the commit back on the control task at 792 ms, a `surf:post=150ms` post that grew into
+the store call, a split build with no foreign sighting at all, and a pre-split capture graded as
+post-split). Mutating the grader itself: neutering the S rows → selftest **exit 1** naming all four
+plants plus the pass side; making the "a probe leg must contain a long span" waiver unconditional
+instead of flag-scoped → **exit 1**, because the ordinary grade then excuses a capture that explains
+nothing; both restores `cmp` byte-identical → **exit 0**. Pass side on real captures: the two
+pre-split witnesses (`cycleprobe_20261204_run5.log`, the 205246 console+watch) still grade **10 checks
+/ 0 failures / exit 0** without the flag, and the same 205246 capture **with** the flag exits **1**
+naming `[(19725, 540), (37053, 593), (63213, 792)]` — yesterday's shape reddens tonight's grade, which
+is the only way tonight's green means anything.
+
 **Still owed, in order, all metal:**
 1. after the soak ends (~21:04) — `soak_replay.py` + `panic_lines` + the path-agnostic `nofile=`
    reading of `logs/soak_20261205_210353.log`; then **read the coredump partition state at
    `0x3f0000` before any flash** (§1 P17), then app-only flash `env:esp32_cycleprobe` and run the
    dive-creating battery:
    `~/.platformio/penv/bin/python tools/hw_accept.py --expect-web --handset /dev/ttyACM1 --cal-air --warmup-gate --predive --dive-persist`
-2. the witnesses that split is expected to produce: control `worst=` down from 431–792 ms to tens
-   of ms with no `surf:store-*` in any control attribution, `CYCLEPROBE-FOREIGN` lines present
-   (the probe seeing the split work), `bench_cycleprobe.py` exit 0, and `surfskip= == 0` green for
-   the first time;
+2. grade that capture with the split grade —
+   `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --expect-split <console+watch>` —
+   which is the one command that carries the split's expected witnesses: foreign sightings present, no
+   `surf:store-*` in any control attribution, control spans out of the three-digit class, and the
+   post bracket in ms. Then `surfskip= == 0` green for the first time on the battery's own row;
 3. the **new risk rows**, never metered: `logskip= == 0` while HudTask holds `g_logMtx` for the same
    300–530 ms that ControlTask's zero-wait dive-row retry (`diveLogRetryGrid`, `main.cpp:2041`)
    tries to win — the split moves the wait, it does not remove the contention; and **`stk=` beside

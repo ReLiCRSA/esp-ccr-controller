@@ -61,6 +61,12 @@ FOREIGN = re.compile(r"^CYCLEPROBE-FOREIGN it=(\d+):\s+(\d+)\s+tag")
 # publishes foreign work means the commit crept back onto the task carrying the
 # 1500 ms stall budget.
 STORE_TAG = re.compile(r"surf:store-")
+# The post bracket: ControlTask's whole cost since the split (a 24 B copy plus the
+# clock stamp). src/comms/session_wiring.cpp claims "if that bracket ever reaches
+# three digits, the bench sees it" — a claim with no grader is a comment, so this
+# tag is bounded in --expect-split mode. The 26 ms seen pre-split belonged to
+# `surf:append-tail`, which included the store attempt itself.
+POST_TAG = re.compile(r"surf:post")
 TOP = re.compile(r"([A-Za-z0-9_:+.-]+)=(\d+)ms")
 HBW = re.compile(r"\bworst=(\d+)")
 
@@ -130,7 +136,18 @@ def parse(text):
     return cap
 
 
-def grade(cap, report_ms, tolerance_ms):
+def grade(cap, report_ms, tolerance_ms, split_expect=None):
+    """split_expect: None, or a dict {"max_span_ms":…, "max_post_ms":…}.
+
+    Set it for a capture that was taken on the POST-split build (owner ruling B,
+    2026-12-06: the surface store's LittleFS commit runs on HudTask). Without it
+    this grader only catches the CONTRADICTION (a foreign bracket charged to a
+    control iteration); a capture where the commit quietly crept back — small
+    foreign count, three-digit control spans — would pass every other check and
+    leave tonight's metal leg to be judged by eye. The numbers it is bounded by
+    are measured, not guessed: the pre-split dive-edge spans were 431/463/562/792
+    ms owned end to end by `surf:store-*` (`logs/accept_20261205_205246_*`).
+    """
     checks = []
 
     def g(name, ok, detail=""):
@@ -162,6 +179,33 @@ def grade(cap, report_ms, tolerance_ms):
       f"split-build banner={cap.split}, foreign tags={foreign_total}, "
       f"store brackets charged to control iterations={charged[:4]}"
       + ("" if cap.split else "  <- banner makes no foreign claim: rule not applicable"))
+
+    if split_expect:
+        # The POSITIVE side of the same ruling: not just "the split is not a lie",
+        # but "the split is happening, and it moved the time". Four claims, each
+        # with a measured bound, so a quiet regression cannot hide in the middle.
+        span_max = split_expect["max_span_ms"]
+        post_max = split_expect["max_post_ms"]
+        g("S the capture is from the post-split build (the banner claims the task filter)",
+          cap.split, "banner does not claim 'tags from another task are counted' - the "
+                     "capture predates the split, so --expect-split is the wrong grade")
+        g("S the split is SEEN: at least one CYCLEPROBE-FOREIGN sighting",
+          foreign_total > 0,
+          f"0 foreign tags: on a dive-creating battery the store work always crosses "
+          f"tasks, so this is a drain that never ran, not a quiet board")
+        over = [(it, span, tops) for it, span, _a, _u, _w, tops in cap.lines
+                if span > span_max]
+        g(f"S no control iteration exceeds {span_max} ms (the pre-split dive-edge class "
+          f"was 431-792 ms, owned by surf:store-*)",
+          not over, f"{len(over)} over: {[(i, s) for i, s, _ in over][:4]}")
+        posts = [(it, r, v) for it, _s, _a, _u, _w, tops in cap.lines
+                 for r, v in tops if POST_TAG.search(r)]
+        big_post = [p for p in posts if p[2] > post_max]
+        g(f"S the control-task POST stays bounded (surf:post* <= {post_max} ms; a copy "
+          "and a clock read, nothing else)",
+          not big_post,
+          f"{len(posts)} post brackets, over {post_max} ms: {big_post[:4]} - a three-digit "
+          "post means the store work is back inside the control iteration")
 
     bad = []
     for it, span, attr, unattr, worst, tops in cap.lines:
@@ -205,8 +249,10 @@ def grade(cap, report_ms, tolerance_ms):
             unexplained.append(f"it={it} span={span} attr={attr} unattr={unattr} top={tops}")
     g(f"C every span >= {report_ms} ms is explained: a named region or non-running "
       "time owns >= 40% of it",
-      bool(big) and not unexplained,
-      f"{len(big)} long spans; unexplained: {unexplained[:3]}")
+      (bool(big) or split_expect is not None) and not unexplained,
+      f"{len(big)} long spans; unexplained: {unexplained[:3]}"
+      + ("  <- split grade: a capture with no long span is the predicted shape, and the "
+         "S bound is the row that proves it" if split_expect and not big else ""))
 
     record = max(big, key=lambda l: l[1]) if big else None
     if record:
@@ -226,9 +272,19 @@ def grade(cap, report_ms, tolerance_ms):
           bool(tops) or sched >= int(0.4 * span),
           f"record it={it} span={span}ms attr={attr}ms unattr={unattr}ms -> {answer}")
     else:
-        g("C the boot's record span has an answer written down", False,
-          f"no span reached {report_ms} ms: the leg has nothing to attribute and "
-          "must not claim it did")
+        # No span reached the reporting threshold. On a pre-split capture that is a
+        # failure: the leg was supposed to attribute a long iteration and did not.
+        # Under --expect-split it is the PREDICTED shape (the commit left the task,
+        # so the 431-792 ms class should not appear at all), and the S bound is the
+        # row that grades that — so name the row that answered instead of
+        # contradicting it.
+        g("C the boot's record span has an answer written down", bool(split_expect),
+          ("no span reached the threshold because the split is what this grade expects; the "
+           "bound that answered is `S no control iteration exceeds "
+           f"{split_expect['max_span_ms']} ms`"
+           if split_expect else
+           f"no span reached {report_ms} ms: the leg has nothing to attribute and "
+           "must not claim it did"))
 
     return checks
 
@@ -267,6 +323,17 @@ def main():
                     help="a span this long must be explained (default 200 ms)")
     ap.add_argument("--tolerance", type=int, default=8,
                     help="ms the probe's record may differ from HB's worst= (default 8)")
+    ap.add_argument("--expect-split", action="store_true",
+                    help="grade the POST-split build (owner ruling B, 2026-12-06): the "
+                         "store's brackets must be refused as foreign, the control-task "
+                         "post must stay a copy, and no control iteration may reach the "
+                         "pre-split 431-792 ms class")
+    ap.add_argument("--split-max-span", type=int, default=200,
+                    help="--expect-split: the largest control iteration the split build "
+                         "may show (default 200 ms; pre-split was 431-792 ms)")
+    ap.add_argument("--split-max-post", type=int, default=20,
+                    help="--expect-split: the largest surf:post* bracket allowed on the "
+                         "control task (default 20 ms: a 24 B copy and a clock read)")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
@@ -277,7 +344,9 @@ def main():
         print(f"setup error: {e}", file=sys.stderr)
         sys.exit(2)
     cap = parse(text)
-    checks = grade(cap, a.report, a.tolerance)
+    split_expect = ({"max_span_ms": a.split_max_span, "max_post_ms": a.split_max_post}
+                    if a.expect_split else None)
+    checks = grade(cap, a.report, a.tolerance, split_expect)
     fails = 0
     for name, ok, detail in checks:
         print(f"[{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok or not detail
@@ -325,6 +394,22 @@ ATTR_SPLIT = ATTR_CODE.replace(
 ATTR_SPLIT += "CYCLEPROBE-FOREIGN it=300: 4 tag(s) ran on a task other than the measured " \
               "one; their time is not attributed here and is not this task's to explain\n"
 
+# What a POST-split dive-creating battery should look like: the split banner, a
+# foreign sighting (the store's brackets landing on the drain task), control spans
+# in tens of ms, and the control task's surface cost being a 1 ms copy. The bounds
+# in --expect-split are set against the measured PRE-split numbers (431-792 ms
+# spans owned by surf:store-*, `logs/accept_20261205_205246_*`), not against hope.
+SPLIT_OK = "\n".join([
+    SPLIT_BANNER,
+    "HB st=0 c0=1560 c1=1588 c2=1592 fresh=111 vote=0.210 al=0x0000 mode=0 pulses=0 "
+    "stk=2076 u2stk=4072 worst=38 logskip=0 surfskip=0 contskip=0 cfggen=4/4 railstate=3 "
+    "rfires=0 rmiss=0 rmax=0 rblind=0 heap=190080 expref=0 expab=0 stkslot=hud",
+    "CYCLEPROBE* it=40 span=38ms attr=13ms unattr=25ms top: cycle:loop=12ms surf:post=1ms",
+    "CYCLEPROBE it=41 span=24ms attr=9ms unattr=15ms top: cycle:loop=9ms",
+    "CYCLEPROBE-FOREIGN it=41: 4 tag(s) ran on a task other than the measured one; their "
+    "time is not attributed here and is not this task's to explain",
+]) + "\n"
+
 
 def _names(checks):
     return {name: ok for name, ok, _ in checks}
@@ -338,8 +423,8 @@ def selftest():
         if not cond:
             fails.append(name)
 
-    def grade_text(t, report=200, tol=8):
-        return grade(parse(t), report, tol)
+    def grade_text(t, report=200, tol=8, split=None):
+        return grade(parse(t), report, tol, split)
 
     h = _names(grade_text(ATTR_CODE))
     expect("a capture whose long cycles name a region passes every check",
@@ -447,6 +532,52 @@ def selftest():
     plant("a post-split build charging a surface-store bracket to a control iteration",
           ATTR_SPLIT + charged_line,
           "B no foreign bracket is charged")
+
+    # ---- --expect-split: the POSITIVE witness that the split is working -------
+    SPLIT_ON = {"max_span_ms": 200, "max_post_ms": 20}
+    so = _names(grade_text(SPLIT_OK, split=SPLIT_ON))
+    expect("a post-split capture that shows the foreign work and small spans passes the "
+           "split grade (S rows present and green)",
+           all(so.values()) and any(k.startswith("S ") for k in so),
+           str([n for n in so if not so[n]]))
+    plain = _names(grade_text(SPLIT_OK))
+    c_rows = [k for k in plain if k.startswith("C ")]
+    expect("...and the same capture graded WITHOUT the flag still reddens for having no "
+           "long span to attribute (the waiver belongs to the flag, not to the shape: an "
+           "ordinary probe leg that explains nothing is still a wasted leg)",
+           not any(k.startswith("S ") for k in plain)
+           and all(not plain[k] for k in c_rows),
+           f"S rows={[k for k in plain if k.startswith('S ')][:3]}, "
+           f"C rows={[k for k in c_rows]} all expected red")
+
+    def plant_split(name, text, target):
+        got = _names(grade_text(text, split=SPLIT_ON))
+        red = [k for k, v in got.items() if not v]
+        expect(f"planted {name} reddens its own claim",
+               any(k == target or k.startswith(target) for k in red), f"red: {red}")
+
+    plant_split("the commit back on the control task: a 792 ms iteration on a split build "
+                "(the measured pre-split dive-edge span)",
+                SPLIT_OK.replace("worst=38", "worst=792").replace(
+                    "CYCLEPROBE* it=40 span=38ms attr=13ms unattr=25ms top: "
+                    "cycle:loop=12ms surf:post=1ms",
+                    "CYCLEPROBE* it=40 span=792ms attr=780ms unattr=12ms top: "
+                    "predive:record+console=780ms surf:post=1ms"),
+                "S no control iteration exceeds")
+    plant_split("the post grew into the store call: surf:post=150ms beside a span under "
+                "the span bound",
+                SPLIT_OK.replace("worst=38", "worst=170").replace(
+                    "CYCLEPROBE* it=40 span=38ms attr=13ms unattr=25ms top: "
+                    "cycle:loop=12ms surf:post=1ms",
+                    "CYCLEPROBE* it=40 span=170ms attr=161ms unattr=9ms top: "
+                    "surf:post=150ms cycle:loop=11ms"),
+                "S the control-task POST stays bounded")
+    plant_split("no foreign sighting at all on a split build (a drain that never ran)",
+                "\n".join(l for l in SPLIT_OK.splitlines()
+                          if not l.startswith("CYCLEPROBE-FOREIGN")) + "\n",
+                "S the split is SEEN")
+    plant_split("a pre-split capture graded as post-split (the wrong grade claimed)",
+                ATTR_CODE, "S the capture is from the post-split build")
 
     print(f"--- selftest: {len(fails)} failure(s) ---")
     return 1 if fails else 0

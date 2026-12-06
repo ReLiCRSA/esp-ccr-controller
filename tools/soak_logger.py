@@ -100,6 +100,17 @@ HB_RE = re.compile(
 # pins against is how two graders of one wire format drift apart.
 HB_STK_RE = re.compile(r"\bstk=(\d+)\b")
 HB_STKSLOT_RE = re.compile(r"\bstkslot=(\S+)")
+# The CYCLE tail: `worst= logskip= surfskip= contskip=`. Read off the line like the
+# stk pair, not as an HB_RE group — HB_RE deliberately ends its anchor at `batlow=`
+# so a capture that straddles a firmware flash still parses (see the note there).
+# This tail is the one the 24 h witness most needs and did not have: the three
+# counters are how many records the machine dropped — a dive-file row, a surface
+# verdict record, a continuity snapshot — and until now a soak could only report
+# "boots=1 gaps=0" about a run whose log was quietly losing rows. §1 P25 counted
+# `surfskip=1` in 7 of 7 dive-creating acceptance runs; none of those runs were
+# soak-gradable on that fact. Cumulative since boot, so the honest fold is the
+# MAXIMUM per boot-window, exactly like `expref=` (the note there).
+HB_CYCLE_RE = re.compile(r"\bworst=(\d+) logskip=(\d+) surfskip=(\d+) contskip=(\d+)\b")
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
 
@@ -152,6 +163,22 @@ def apply_i2c_fault(m, stats) -> str:
     return key
 
 
+def soak_is_clean(stats: dict) -> bool:
+    """The soak's exit-code gate, split out so --selftest can grade the DECISION
+    and not just the counters (the flag_failures lesson, 2026-12-06: a rule that
+    lives inside main() is a rule no fixture can redden).
+
+    The clean gate stays boots-and-gaps-and-panics at its core. A refused export
+    needs a client to ask for one, so it is reported, not gated. The three loss
+    counters DID join the gate on 2026-12-06: they do not depend on anyone
+    pressing Download — the machine dropped its own record — and §1 P25 showed a
+    lost surface verdict is a fact about the dive."""
+    return (stats["boots"] <= 1 and stats["gap_events"] == 0
+            and stats["panic_lines"] == 0
+            and stats["max_logskip"] == 0 and stats["max_surfskip"] == 0
+            and stats["max_contskip"] == 0)
+
+
 def new_stats() -> dict:
     """The ONE counter vocabulary for a soak capture.
 
@@ -185,6 +212,16 @@ def new_stats() -> dict:
         "rail_overvolt_lines": 0,  # railstate=2 (divider fault / era: band HIGH)
         "rail_unseen_lines": 0,    # railstate=3 (not sensed)
         "rail_stuck_lines": 0,     # railstate=4 (drive level, nothing commanded)
+        # The CYCLE tail (see HB_CYCLE_RE): how many records this boot LOST.
+        # Cumulative since boot like `expref=`, so the honest fold is the
+        # maximum, and the era branch counts lines from an image that had not
+        # appended the tail yet — a zero read from those is absence, not health.
+        "hb_cycle_lines": 0,
+        "hb_cycle_pre_lines": 0,
+        "max_worst_ms": 0,        # worst control iteration on the beat
+        "max_logskip": 0,         # dive-log rows dropped
+        "max_surfskip": 0,        # surface verdict records dropped (§1 P25)
+        "max_contskip": 0,        # continuity snapshots dropped (H1)
         "rail_pre_batch_e_lines": 0,  # HB line with no rail field at all
         "rail_pre_fire_lines": 0,  # rail verdict there, fire tail not yet appended
         "max_rmiss": 0,            # most windows that missed the pull-in line
@@ -330,6 +367,19 @@ def apply_hb(m, stats) -> dict:
         stats["stk_floor_by_slot"][name] = free if prev is None else min(prev, free)
     elif stkm:
         stats["stk_pre_slot_lines"] += 1
+    # The cycle tail, same era discipline as the stk pair above.
+    cyc = HB_CYCLE_RE.search(m.string)
+    if cyc:
+        stats["hb_cycle_lines"] += 1
+        w, lsk, ssk, csk = (int(cyc.group(1)), int(cyc.group(2)),
+                            int(cyc.group(3)), int(cyc.group(4)))
+        last["worst"], last["logskip"], last["surfskip"], last["contskip"] = (
+            w, lsk, ssk, csk)
+        for key, val in (("max_worst_ms", w), ("max_logskip", lsk),
+                         ("max_surfskip", ssk), ("max_contskip", csk)):
+            stats[key] = max(stats[key], val)
+    else:
+        stats["hb_cycle_pre_lines"] += 1
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -525,6 +575,64 @@ def selftest() -> int:
             fails.append(f"railstate={rstate} did not count under {key}")
     # Those four were pre-fire-tail images: counted as pre-fire, never silently
     # treated as "zero windows judged".
+    # --- the CYCLE tail, graded in both directions --------------------------
+    # A current line that LOST records: dive rows, a surface verdict (§1 P25)
+    # and a continuity snapshot. The counters are cumulative since boot, so the
+    # fold is a maximum, and the maximum has to be the worst line's, not the
+    # last line's.
+    cyc_hb = ("HB st=0 c0=1500 c1=1500 c2=1500 fresh=111 smp=900 i2cerr=0 rec=0 "
+              "vbat=4.02 stale=0 batlow=0 vote=0.210 sp=0.40 al=0x0000 mode=0 "
+              "pulses=4 sol=0 ctrl=1 stk=1408 u2stk=1536 worst=431 logskip=2 "
+              "surfskip=1 contskip=3 cfggen=4/4 railstate=0 heap=181234 "
+              "heapmin=96000 heapbig=70000 expref=0 expab=0 rfires=7 rmiss=2 "
+              "rmax=912 rblind=0 stkslot=control")
+    fixtures += 1
+    st2 = copy.deepcopy(base_stats)
+    m = HB_RE.match(cyc_hb)
+    if not m:
+        fails.append("cycle-tail line did not match HB_RE")
+    else:
+        st2["hb_lines"] += 1
+        apply_hb(m, st2)
+        got = (st2["hb_cycle_lines"], st2["max_worst_ms"], st2["max_logskip"],
+               st2["max_surfskip"], st2["max_contskip"])
+        if got != (1, 431, 2, 1, 3):
+            fails.append(f"cycle tail folded wrong: {got} != (1, 431, 2, 1, 3)")
+        # and the era half: an image with no tail is NOT a zero-loss claim. The
+        # shape is the real 2026-11-22 capture's (logs/soak_20261122_094551.log:
+        # that HB line stops at batlow= — the cycle tail came later), so the
+        # branch is pinned against a wire shape this repo actually holds.
+        fixtures += 1
+        pre_tail = ("HB st=0 c0=1485 c1=1485 c2=0 fresh=110 smp=195235 "
+                    "i2cerr=0 rec=0 vbat=1.73 stale=0 batlow=1")
+        st3 = copy.deepcopy(base_stats)
+        st3["hb_lines"] += 1
+        m3 = HB_RE.match(pre_tail)
+        if not m3:
+            fails.append("pre-2026-11-29 HB shape no longer matches HB_RE")
+        else:
+            apply_hb(m3, st3)
+            if st3["hb_cycle_lines"] != 0 or st3["hb_cycle_pre_lines"] != 1:
+                fails.append("a pre-tail line scored as a zero-loss line: "
+                             f"{st3['hb_cycle_lines']}/{st3['hb_cycle_pre_lines']}")
+            if st3["max_surfskip"] != 0:
+                fails.append("era line invented a loss counter")
+
+    # The gate DECISION, graded as a decision: dropping a record is not clean,
+    # and a pre-tail capture (no counters at all) still is, because absence is
+    # reported separately rather than scored as health.
+    fixtures += 1
+    dirty = copy.deepcopy(base_stats)
+    dirty.update({"boots": 1, "gap_events": 0, "panic_lines": 0, "max_surfskip": 1})
+    if soak_is_clean(dirty):
+        fails.append("a capture that lost a surface verdict still passed the gate")
+    fixtures += 1
+    era = copy.deepcopy(base_stats)
+    era.update({"boots": 1, "gap_events": 0, "panic_lines": 0,
+                "hb_cycle_pre_lines": 12})
+    if not soak_is_clean(era):
+        fails.append("a pre-tail capture was reddened for counters it never had")
+
     if stats["rail_pre_fire_lines"] != 4:
         fails.append(f"pre-fire rail lines miscounted: "
                      f"{stats['rail_pre_fire_lines']} of 4")
@@ -1141,7 +1249,12 @@ def main() -> int:
           f"{stats['rail_overvolt_lines']}/{stats['rail_unseen_lines']}/"
           f"{stats['rail_stuck_lines']}/{stats['rail_pre_fire_lines']} "
           f"railwindows(missmax/peakmVmax/blindwindowsmax)={stats['max_rmiss']}/"
-          f"{stats['max_rmax']}mV/{stats['max_rblind']} -> {sum_path}")
+          f"{stats['max_rmax']}mV/{stats['max_rblind']} "
+          f"lost(dive/surface/contskip max)={stats['max_logskip']}/"
+          f"{stats['max_surfskip']}/{stats['max_contskip']} "
+          f"worstmax={stats['max_worst_ms']}ms "
+          f"cycle(lines/no-tail)={stats['hb_cycle_lines']}/"
+          f"{stats['hb_cycle_pre_lines']} -> {sum_path}")
     print(f"[soak] {stats['heap_note']}")
     print(f"[soak] {stats['capture_note']}")
     if "i2c_note" in stats:
@@ -1156,9 +1269,13 @@ def main() -> int:
     # output arrived garbled, and a gate reading only the boot count could be
     # satisfied by a run where the crash swallowed the boot banner inside its own
     # corrupted bytes. A named panic is the one witness that cannot be lost twice.
-    clean = (stats["boots"] <= 1 and stats["gap_events"] == 0
-             and stats["panic_lines"] == 0)
-    return 0 if clean else 1
+    # The three loss counters join the gate (2026-12-06). Unlike an export
+    # refusal, they do not depend on anyone pressing Download: the machine
+    # dropped its OWN record, and §1 P25 showed a lost surface verdict is a
+    # fact about the dive, not about the client. A pre-tail image reads zero
+    # here because the counter never existed — which is why the summary prints
+    # the cycle/no-tail line split: absence is reported, never scored as health.
+    return 0 if soak_is_clean(stats) else 1
 
 
 if __name__ == "__main__":

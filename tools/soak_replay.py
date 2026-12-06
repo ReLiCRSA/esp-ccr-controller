@@ -64,7 +64,9 @@ def main() -> int:
 
     stats = replay(args.log)
     keys = ("boots", "safe_boots", "fatal", "panic_lines", "hb_lines",
-            "i2c_fault_lines", "core_i2c_lines", "lossy_lines", "gap_events")
+            "i2c_fault_lines", "core_i2c_lines", "lossy_lines", "gap_events",
+            "max_logskip", "max_surfskip", "max_contskip", "max_worst_ms",
+            "hb_cycle_lines", "hb_cycle_pre_lines")
     for k in keys:
         print(f"  {k:16s} {stats[k]}")
     print(f"  i2c keys         {stats['i2c_faults']}")

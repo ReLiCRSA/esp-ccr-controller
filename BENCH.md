@@ -252,7 +252,7 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # a third concurrent stream on purpose and the firmware
                                  # does not count it, so a pairing that reddens it would
                                  # punish the honest answer
-tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 41 fixtures, re-counted 2026-12-06 (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic)
+tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 45 fixtures, re-counted 2026-12-06 (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic)
  tools/.../python tools/soak_replay.py <log> --want k=v …  # grade soak_logger's counters against a REAL capture instead of hand-built fixtures — reads the file as bytes through the tool's own `capture_line`/`classify_line`, prints every counter, exits 1 if a `--want` disagrees. Witnessed both ways: the 2026-11-30 crashed soak replays to boots=1, panic_lines=1, safe_boots=2, 4 attributable I²C faults + 1 core line, `lossy_lines=0` (exit 0 — that zero is §1 P17's finding, the bytes were gone before the file was written), and a wrong `--want safe_boots=1` reddens it (exit 1). No port opened.
 tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation leg, no port:
                                    # the phase table (beats per phase, the block RANGE not
@@ -3552,7 +3552,7 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       one. Capture f recounted from its bytes: 156 lines, 70 non-`HB`, 29 E-level (2
       radio, 27 missing-file) — note this **corrects the "63 non-`HB` lines" figure** in
       §1 P10, which had never been recounted.
-      `soak_logger.py --selftest` **41 fixtures, exit 0**: real shapes count; benign radio
+      `soak_logger.py --selftest` **45 fixtures, exit 0**: real shapes count; benign radio
       chatter (`wifi: radio down`, `web: radio off`, `WIFI,1,0,600,1`) and a warning-level
       `W (…) wifi:` do not; the missing-file line stays in its own counter; a non-radio
       error counts as `other`, never radio; and the Wire `requestFrom` line keeps one owner
@@ -4207,7 +4207,38 @@ captures**, not fixtures: key removed from `new_stats()` → replay exit 1 with 
 restored → replay **exit 0**. Pass side across eras: the live 2026-12-06 log and the pre-`rblind`
 `logs/soak_20261130_204214.log` both replay exit 0, and the old one still reports the exact shape its
 docstring names (`boots=1 safe_boots=2 panic_lines=1 i2c_fault_lines=4 core_i2c_lines=1 lossy_lines=0`).
-`soak_logger.py --selftest`: **41 fixtures, 0 failures, exit 0**.
+`soak_logger.py --selftest`: **45 fixtures, 0 failures, exit 0** — the four added on 2026-12-06
+are the CYCLE-tail fixtures below, and the gate they pin now includes record loss.
+
+**The soak can now grade record loss (2026-12-06).** Building tonight's grading command exposed a
+hole in the 24 h witness: `HB_CYCLE_RE` (`worst= logskip= surfskip= contskip=`) lived in `hw_accept`
+and in the docstrings, but `soak_logger` never folded the tail, so the soak summary said nothing about
+dropped records and `soak_replay --want max_surfskip=0` was not even a key — the one class §1 P25
+proved does **not** need a client to trigger it (`surfskip=1` in **7 of 7** dive-creating acceptance
+runs) was invisible to the long-run grader. Now folded per beat like the `stk=`/`stkslot=` pair —
+read off the line, not as an `HB_RE` group, so the straddled-reflash anchor is untouched — with
+`max_worst_ms` / `max_logskip` / `max_surfskip` / `max_contskip` as maxima (the counters are cumulative
+since boot, so the worst line's value is the honest fold, like `expref=`) and a
+`hb_cycle_lines`/`hb_cycle_pre_lines` split so a beat from an image that had not appended the tail is
+**absence, never a zero-loss claim**. `soak_is_clean()` was extracted from `main()` so the *decision*
+is fixture-testable — the `flag_failures` lesson, twice learned — and the loss counters joined the
+gate: an export refusal needs someone to press Download, so it is reported and not gated, but a lost
+dive row / surface verdict / continuity snapshot is the machine dropping its own record. Mutations,
+all restores `cmp` byte-identical: loss counters not folded → exit 1 (`(1, 431, 0, 0, 0) != (1, 431, 2,
+1, 3)`); era branch removed so a tail-less beat counts as zero-loss → exit 1; gate narrowed to
+`logskip` only → exit 1 naming the lost surface verdict. Pass side on **real captures**: today's log
+replays exit 0 with `max_logskip=0 max_surfskip=0 max_contskip=0` over **11 571** cycle-bearing beats,
+and the era capture `logs/soak_20261130_204214.log` still replays exit 0 with the shape its docstring
+names (`boots=1 safe_boots=2 panic_lines=1 i2c_fault_lines=4 core_i2c_lines=1 lossy_lines=0`) and
+`hb_cycle_lines=14713`.
+
+One honest caveat about ordering: the soak process that started at 21:03 on 2026-12-05 has the **old**
+`soak_logger` in memory, so tonight's 24 h summary prints no loss figures and grades with the old
+gate. The new fold witnesses that capture from the outside — `soak_replay` reads the same file with
+the new counters, which is why the pass side above is stated as a replay of the live log, not as its
+own exit code. From the next soak on, the strictness lives in the logger itself: a dive leg that drops
+a record inside a soak window now reddens the soak, so a red soak exit from 2026-12-06 on is P25
+evidence, not tool noise.
 
 **Mid-soak reading (2026-12-06 09:40, 12 h 40 m of 24 h) — a reading, not the graded witness.**
 9106 HB beats, and every counter at rest: **`boots=0`, `safe_boots=0`, `fatal=0`, `panic_lines=0`,
@@ -4223,18 +4254,41 @@ Zero `/littlefs/…does not exist` lines in the whole capture: the `surface.tmp`
 is a **full-ring append** event, and an idle board with a non-full ring never compacts — which
 corroborates the mechanism from the quiet side.
 
+**Second mid-soak reading (2026-12-06 12:34–12:39) — the capture stopped being idle, and two
+numbers moved.** Dive-creating activity reached the board over the air (the console stayed with the
+soak: `fuser /dev/ttyUSB0` shows only `soak_logger`): two 3-pulse pre-dive fires at 12:34:35 and
+12:39:10, **6 coil fires witnessed** (`rfires=6`, `rmax` 879–920 mV, `rmiss=0`, `rblind=0`), four
+surface records written (420–423, ring ids 17/16 — the full-ring wrap, which is why compaction ran),
+and two `surface: record DEFERRED - store busy` lines whose retries both landed. The cycle tail held
+**`logskip=0 surfskip=0 contskip=0` on every one of the 434 beats in and after that window** — so
+this is the §1 P25 mechanism (`/littlefs/surface.tmp does not exist`, 4 lines here) firing on the
+**pre-split** image **without** losing a record, which is what the pre-split rate predicts (1 lost in
+1422) and therefore says nothing about the split. What it does change is the stack picture: the
+**`stk=` floor fell from 2076 B to 588 B at 12:35:46, `stkslot=hud`, and stayed there** for the rest
+of the capture, and the capture's three worst control spans — **623 ms** at 12:34:46, **605 ms** at
+12:34:51, **740 ms** at 12:39:21 — are the first dive-edge samples this witness has ever held (the
+09:40 reading's max was 6 ms). `u2stk=` also fell, 4072 → 3000 B. Both legs ended in `pre-dive: FAIL
+step 5: injected oxygen did not raise every fitted cell`, the cell/enrichment question the owner is
+working, so no dive was entered and the gas-side legs are still owed. Still not proven: whether the
+588 B hud floor is the commit path or the HUD draw — this image predates the split, so hud was not
+yet holding `commitSync`.
+
 **The risk this reading puts a number on, for the metal leg to watch (owner-shaped, not patched
 here):** `hudTask` is created with **4096 B** (`src/main.cpp:2622`, a literal, not a define), and it
 now runs the commit whose path §1 P21 metered at **~3.7 KB** of stack — the same measurement that
 forced `TASK_STACK_CONTROL_BYTES` from 4096 to 6144 because at 4096 it "left a 384 B floor under
 stackwatch's 512 B shout line" (`PLAN.md`, control-task-stack row). Read the two numbers honestly,
-because they are not additive: P21's 3.7 KB was measured down **ControlTask's** call chain, and today's
-2076 B hud floor is an **idle** floor — no surface record and no continuity snapshot was committed in
-these 9106 beats (`rec=0`), and HudTask already carries the continuity store call for dives. So the
-new hud floor is **unmeasured**, which is exactly why it goes on the metal list rather than into a
-define: the fields that answer it are `stk=` and `stkslot=hud`, third thing to watch after control
-`worst=` and `logskip=`. If it comes back under 512 B, the fix is the same shape as the control-task
-row (raise the stack, one define — and `hud` deserves one, since it now owns store work), not a
+because they are not additive: P21's 3.7 KB was measured down **ControlTask's** call chain. The 09:40
+reading's 2076 B hud floor was an **idle** floor — no surface record and no continuity snapshot
+committed in those 9106 beats (`rec=0`). The 12:34–12:39 window then measured what the store-active
+floor actually is **on the pre-split image**: **588 B**, `stkslot=hud`, i.e. **76 B above the shout
+line with the commit chain still on ControlTask**. HudTask already carries the continuity store call
+for dives, so the margin that the split now spends was already thin before it arrived. That is why
+this moved from "watch it on the metal" to a decision the owner can make **before** tonight's flash
+(the brief's D1: one define, cost 2048 B against a 181 104 B idle floor) — deciding after the flash
+means reading a `stk=` that is allowed to fail `hw_accept`'s 512 B gate, and if it does, a second
+flash round. If it comes back under 512 B anyway, the fix is the same shape as the control-task row
+(raise the stack, one define — and `hud` deserves one, since it now owns store work), not a
 restructuring of the drain.
 
 **The docs' own claims are now graded, not hand-audited: `tools/docs_audit.py`.** The rule "a doc line
@@ -4253,7 +4307,7 @@ reported as unparsed for a human, never silently passed.
 First live run (`logs/docs_audit_20261206.log`, **exit 0**): **345 citations resolve, 0 missing, 0
 empty**; 6 command-context (`--log <path>` output examples, reported not graded); selftest counts 5
 match / 0 stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0
-(364/41/143/62/71/7/9/21/30/21/24/15/43 — the last is `docs_audit`'s own fixture count, which grew
+(364/45/143/62/71/7/9/21/30/21/24/15/43 — the last is `docs_audit`'s own fixture count, which grew
 with every mode added below). It found three real rot lines on the way and they were fixed,
 not waived: C2's command list cited `soak_logger --selftest` at 25 fixtures — a 2026-11-30-era
 figure, today 41 — the storm section cited `web_storm` at 56 (62 today), and the C3-c 2026-12-03

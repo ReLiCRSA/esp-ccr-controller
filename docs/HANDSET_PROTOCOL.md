@@ -436,6 +436,80 @@ A handset should detect SAFE from the `T,` line's mode field rather than from an
 `ERR` — the downlink never stopped, so the state is visible before the diver
 tries anything.
 
+### The complete refusal vocabulary
+
+The grammar, the router, the settings registry and the link layer between them
+answer **exactly** these `ERR` strings — every one is published here, and a
+handset may match on them verbatim. This list is graded **two ways** by
+`tools/docs_audit.py`: a refusal quoted above that no code path emits is a
+ghost, and a refusal the firmware answers that this section never names is
+unpublished — a client coded from this document alone could not handle it.
+The vocabulary is append-only like everything else here: a new refusal string
+is a protocol decision and must land in this table in the same change that puts
+it on the wire. Retired phrases (the 2026-11-24 not-implemented refusal)
+keep their history in the §8 notes and are never re-issued with a new meaning —
+which is why this table quotes only strings the firmware answers today.
+
+| Refusal | Answers this | When it reaches the wire |
+|---|---|---|
+| `ERR empty` | parser | the line held nothing after trimming (§2) |
+| `ERR line too long` | link/parser | an upline longer than MAX_LINE: dropped whole, never truncated-and-run (§1–2) |
+| `ERR unknown command` | parser | no verb matches — where retired verbs like `PULSE` and `CAL DEPTH` land |
+| `ERR bad command` | router | defensive fallback when the parser failed without naming a reason |
+| `ERR reply overflow` | router | the full reply would not fit the send buffer: refuse rather than emit half a line |
+| `ERR SET needs KEY=VALUE` | parser | `SET` with no payload |
+| `ERR SET needs '='` | parser | `SET` payload with no `=` |
+| `ERR key too long` | parser | the key does not fit the field; measured, never truncated (§2.1) |
+| `ERR value too long` | parser/registry | the value exceeds the transport field or the key's own bound (§2.1 — the same phrase on both layers) |
+| `ERR SET empty value` | parser | nothing after the `=` |
+| `ERR bad key` | parser | the key is malformed (illegal characters) before the registry sees it |
+| `ERR unknown key` | registry | well-formed key that no table entry has — for both `GET` and `SET` |
+| `ERR empty value` | registry | a key that requires content got none |
+| `ERR value too short` | registry | below the key's published minimum |
+| `ERR not a number` | registry | a numeric key got non-numeric text |
+| `ERR needs integer` | registry | an integer key got a decimal value |
+| `ERR out of range` | registry | outside the key's published bounds |
+| `ERR wants ON/OFF` | registry | a boolean key got neither ON nor OFF |
+| `ERR bad value` | router | a rejected value whose registry reason was empty; the fallback phrase |
+| `ERR CAL needs target` | parser | bare `CAL` |
+| `ERR unknown CAL target` | parser | a target other than AIR / O2 — where `CAL DEPTH` lands since 2026-11-30 |
+| `ERR CAL AIR takes CLEAR` | parser | a third `CAL AIR` word that is not exactly `CLEAR` — a typo is a syntax error, never a 12 s window (§1 P19) |
+| `ERR TEST needs CELLS` | parser | `TEST` takes only CELLS |
+| `ERR CELLPROOF needs OVERRIDE` | parser | `CELLPROOF` takes only OVERRIDE |
+| `ERR DIVE needs START/END` | parser | bare `DIVE` |
+| `ERR unknown DIVE action` | parser | a second `DIVE` word other than START / END |
+| `ERR LOG needs LIST/EXPORT` | parser | bare `LOG` |
+| `ERR unknown LOG action` | parser | a `LOG` action other than LIST / EXPORT |
+| `ERR LOG EXPORT needs index` | parser | `LOG EXPORT` with no index |
+| `ERR bad dive index` | parser | not a number, trailing characters, or outside 0..MAX_DIVE_SLOTS — measured, never clamped |
+| `ERR TIME needs SET` | parser | bare `TIME` |
+| `ERR unknown TIME action` | parser | a `TIME` action other than SET |
+| `ERR TIME SET needs <epoch>` | parser | `TIME SET` with no value |
+| `ERR TIME SET takes one value` | parser | trailing junk after the epoch |
+| `ERR epoch must be digits` | parser | the value is not all digits |
+| `ERR epoch out of range` | router | digits, but not a believable dive date — policy lives here, not in the grammar |
+| `ERR WIFI needs ON/OFF` | parser | bare `WIFI` |
+| `ERR WIFI wants ON or OFF` | parser | a `WIFI` word other than ON / OFF |
+| `ERR bad cal` | router | defensive default of the CAL switch: every CalAction has an answer, so this is unreachable while the enum stays complete — published so no client ever has to guess it |
+| `ERR predive required` | router | AUTO asked before the pre-dive sequence passed — no client bypass exists |
+| `ERR dive active` | router | `CHECK` while a dive is open |
+| `ERR no dive` | router | `DIVE END` with no open dive |
+| `ERR test running` | router | `TEST CELLS` while a cell test already runs |
+| `ERR no clamp active` | router | `CELLPROOF OVERRIDE` with no clamp to lift |
+| `ERR cal locked in dive` | router | any CAL action mid-dive |
+| `ERR wifi locked in dive` | router | `WIFI ON/OFF` while a dive is open |
+| `ERR dive locked` | router | `SET` of a dive-locked key mid-dive |
+| `ERR safe mode` | router | a command SAFE mode refuses — see SAFE mode above |
+| `ERR no histogram` | router | `GET HIST` before any dive produced one |
+| `ERR no deco picture: control not running` | router | `DECO` while the control loop is not answering |
+| `ERR schema not primed` | router | `GET SCHEMA` before the schema is primed (early boot) |
+| `ERR no such dive` | link | `LOG EXPORT n` names an empty slot or a file that will not open (index 0 answers this on purpose — the published v1 behaviour) |
+| `ERR no log store` | link | `LOG LIST`/`LOG EXPORT` on a build with no store wired |
+| `ERR LOG FAILED: dive unrecorded` | link | follows `OK DIVE`: the dive log could not be opened or closed — the dive ran, its record did not (§3 DIVE START) |
+| `ERR settings not saved` | link | follows a SET receipt: values live in RAM, the flash write failed (saves happen between dives only) |
+| `ERR clock not set` | link | follows `OK TIME`: the RTC write failed, the epoch did not move |
+| `ERR export locked in dive` | export gate | `LOG EXPORT` (and `/dive/<n>.csv`, same phrase) while a dive is open |
+
 ## 4. Downlink line formats (exact)
 
 ### `T,` telemetry (2 Hz)

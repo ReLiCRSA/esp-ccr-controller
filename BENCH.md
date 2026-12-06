@@ -4339,7 +4339,7 @@ reported as unparsed for a human, never silently passed.
 First live run (`logs/docs_audit_20261206.log`, **exit 0**): **345 citations resolve, 0 missing, 0
 empty**; 6 command-context (`--log <path>` output examples, reported not graded); selftest counts 5
 match / 0 stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0
-(364/46/143/62/71/7/9/21/30/21/24/15/17/43 — the last is `docs_audit`'s own fixture count, which grew
+(364/46/143/62/71/7/9/21/30/21/24/15/17/60 — the last is `docs_audit`'s own fixture count, which grew
 with every mode added below). It found three real rot lines on the way and they were fixed,
 not waived: C2's command list cited `soak_logger --selftest` at 25 fixtures — a 2026-11-30-era
 figure, today 41 — the storm section cited `web_storm` at 56 (62 today), and the C3-c 2026-12-03
@@ -4374,7 +4374,7 @@ so the mutant escaped on a vacuous fixture — the same class of hole the anti-v
 in the P4 model). All restores `cmp` byte-identical, selftest 0 failures after each.
 The 23-vs-24 plant caught a blindness the first version had: it let a section dated *today*
 grandfather its own counts — "date the old figure" protects OLD figures, so a date equal to today is
-now a live claim, and that fixture is in the suite. `--selftest`: **43 fixtures, 0 failures, exit 0**.
+now a live claim, and that fixture is in the suite. `tools/docs_audit.py --selftest`: **60 fixtures, 0 failures, exit 0** (17 of them the wire-contract battery of C3-f, added the same day).
 
 **A third graded class: the docs are a runbook, so their command lines have to run.** Every `--flag`
 written next to a `tools/<name>.py` is looked up in that tool's own `--help` (attribution is per line:
@@ -4485,6 +4485,70 @@ Not proven by this, and said plainly: it pins **text shapes**, not runtime behav
 carried through the firmware *and* every reader stays green even if the wire's meaning changed; and
 it reads the one `HB ` printer in `src/main.cpp`, so a second heartbeat-style printer would be
 invisible until this tool is taught about it.
+
+### C3-f — the handset wire contract goes on an exit code: `docs_audit.py`'s wire pass
+
+**The hazard is a contract that drifted from the code answering it.** `HANDSET_PROTOCOL.md` §3
+is the published handset contract; the vocabulary that answers it lives in four code places —
+the parser grammar (`uart_proto.cpp`), the router's replies and GET keys (`cmd_router.cpp`), the
+settings registry (`settings.cpp`), and the refusals the link layer puts on the wire
+(`uart_link.cpp`, `export_lock.h`). Nothing graded the two against each other: the O2-calibration
+work found §3 quoting replies and the grammar answering refusals with no overlap check either way.
+
+The pass grades **five two-way claims**, host-only (reads six files, opens no port):
+
+1. every §3 command row resolves in the grammar — every ALL-CAPS token is a verb, a subcommand,
+   or (for `GET`) a router/registry key: a doc **ghost command** reddens;
+2. every verb and subcommand the parser strcmps is named somewhere in the doc — an
+   **unpublished grammar token** reddens;
+3. every `ERR` string the firmware can emit is quoted in the doc, and every `ERR …` quoted in
+   §3 exists in code — **unpublished refusal** / **ghost reply**;
+4. same both ways for `OK <NOTE>` receipts;
+5. every fixed GET key the router answers is quoted (`GET *` included; `GET SP2`-style
+   settings reads resolve through the registry).
+
+First live run's harvest, before any doc change: **33 refusals the firmware answers and §3 never
+published** — every grammar `needs`/`wants` phrase, the registry reasons, and three link-layer
+follow-ups (`settings not saved`, `clock not set`, `no log store`). §3 now carries **the complete
+refusal vocabulary** — 57 rows with who answers and when — a docs-only completion: no string was
+added, renamed or re-meaning'd on the wire. The table's preamble states the rule that keeps it
+true: a new refusal string is a protocol decision and must land in the table in the same change.
+Live run after the table: **exit 0 — 38 §3 command rows, 14 grammar verbs, 15 GET keys,
+57 refusal strings, 13 receipts, 0 breaks**.
+
+Extraction subtleties found the hard way, each pinned by a fixture: the parser nests its token
+call inside the comparison (`strcmp(tok(const_cast<char*>(rest), &rest), "CLEAR") == 0`) and a
+shallower regex loses `CLEAR`; `O2` carries a digit; **the replyOk *definition* was being matched
+as a call** and inventing a receipt called `OK %s\n`; ternary fallbacks are real vocabulary
+(`replyErr(r, serr ? serr : "bad value")` puts "bad value" on the wire — missing it made the doc's
+honest `ERR bad value` read as a ghost); the `Decision{true, "export locked in dive", 409}`
+literal needed a non-greedy match (the greedy one captured `, 409};` as a refusal phrase); and
+widening the GET-key scan to `cmd.key` harvests WIFI's ON/OFF as bogus keys, so `*` is matched
+by name instead. The grader also caught **the doc author planting a ghost in its own preamble**:
+the sentence about retired phrasings backtick-quoted `ERR not implemented`, a string no code
+emits — graded, then reworded.
+
+Plants on the **real sources**, each `applied=` printed, each restore `cmp` byte-identical:
+
+| plant | exit | what it says |
+|---|---|---|
+| §3 gains `SELFTEST NOW` | **1** | ghost command **and** ghost reply named together |
+| firmware verb `CHECK` renamed to `CHECX` | **1** | ghost-command `CHECK` (row no verb answers) + unpublished-grammar `CHECX` |
+| firmware gains `replyErr(r, "a reason nobody published")` | **1** | unpublished-refusal names the string |
+| one vocabulary row deleted (`ERR bad cal`, quoted exactly once) | **1** | unpublished-refusal — deleting the only mention is a doc lie |
+| `OK CLAMP LIFTED` renamed in code | **1** | ghost-reply (old name in §3) + unpublished-receipt (new name nowhere) |
+| firmware gains GET key `BOOM` | **1** | unpublished-get names the key |
+| grader: ternary capture removed | **1** | the doc's honest `ERR bad cal`/`bad command` rows turn into ghosts — a weakened extraction attacks the doc |
+| grader: ghost-command / unpublished-refusal check removed | **1** each | the fixture suite reddens |
+
+**One plant escaped and it is a design fact, not a bug:** deleting the `ERR no histogram`
+vocabulary row left the run **green** — the phrase is also quoted on the `GET HIST` row, and the
+"documented" direction accepts a mention anywhere in the doc. Deleting one of two mentions is not
+un-publishing; the second plant deleted a single-mention phrase and reddened. Not proven, said
+plainly: it grades **strings**, not semantics — a rename carried through firmware *and* §3 stays
+green even if the meaning changed; it reads the six files listed above, so a refusal emitted from
+somewhere else is invisible until this pass is taught that file; and §3 prose outside tables is
+graded in the ghost-reply direction only via backtick spans.
 
 ## 2026-12-06 — the seqlock fence counterfactual gets a model harness, and the host
 ## gate's quoted case count turns out never to have been metered (§1 P4 half closed)

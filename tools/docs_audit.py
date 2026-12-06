@@ -500,6 +500,165 @@ def flag_failures(rows: list) -> list:
             if st in ("unknown-flag", "missing-tool")]
 
 
+
+# ============================================================================
+# The handset wire contract: docs/HANDSET_PROTOCOL.md §3 vs the firmware that
+# answers it. The doc is the published contract; the vocabulary lives in four
+# places — the parser grammar (uart_proto.cpp), the router's replies and GET
+# keys (cmd_router.cpp), the settings registry (settings.cpp) and the unsolicited
+# ERRs the link layer puts on the wire (uart_link.cpp, export_lock.h). Two-way
+# grading: a command/reply the doc promises but no code produces is a GHOST; a
+# verb/key/refusal the firmware really answers that the doc never publishes is
+# UNPUBLISHED — a handset author reading only the contract cannot code it.
+# ============================================================================
+
+WIRE_FW_FILES = ["src/comms/uart_proto.cpp", "src/comms/cmd_router.cpp",
+                 "src/comms/settings.cpp", "src/comms/uart_link.cpp",
+                 "src/comms/export_lock.h"]
+WIRE_DOC = "docs/HANDSET_PROTOCOL.md"
+
+
+def extract_wire_fw(src: dict) -> dict:
+    """Vocabulary the firmware actually answers, from source TEXT (fixtures pass
+    synthetic strings; the live run reads the real files)."""
+    up = src.get("src/comms/uart_proto.cpp", "")
+    cr = src.get("src/comms/cmd_router.cpp", "")
+    se = src.get("src/comms/settings.cpp", "")
+    ul = src.get("src/comms/uart_link.cpp", "")
+    el = src.get("src/comms/export_lock.h", "")
+    verbs = set(re.findall(r'strcmp\(verb,\s*"([A-Z0-9_]+)"\)', up))
+    # subcommand tokens: whatever the parser strcmps against a SECOND operand —
+    # including the nested `strcmp(tok(const_cast<char*>(rest), &rest), "CLEAR")`
+    # shape, which a shallower regex loses (this exact nesting is why).
+    subs = set(re.findall(r'"([A-Z][A-Z0-9_]*)"\)\s*==\s*0', up))
+    subs |= set(re.findall(r'"([A-Z][A-Z0-9_]*)"\s*\)\s*!=\s*0', up))
+    errs = set(re.findall(r'\*err = "([^"]+)"', up))
+    errs |= set(re.findall(r'\*err = "([^"]+)"', se))
+    # replyErr's literals, ternary fallbacks included: `replyErr(r, serr ? serr
+    # : "bad value")` puts "bad value" on the wire; missing it made the doc's
+    # own honest `ERR bad value` look like a ghost on the first build of this
+    # pass. Same for replyOk's `safety ? "SAFETY" : nullptr`.
+    for call in re.finditer(r'replyErr\(r[,)]([^;]*?)\);', cr, re.S):
+        errs |= set(re.findall(r'"([^"]+)"', call.group(1)))
+    oks = set()
+    for call in re.finditer(r'replyOk\(r[,)]([^;]*?)\);', cr, re.S):
+        oks |= set(re.findall(r'"([^"]+)"', call.group(1)))
+    errs |= set(re.findall(r'formatErr\("([^"]+)"', ul))
+    errs |= set(re.findall(r'Decision\{[^{}]*?,\s*"([^"]+)"', el))
+    gets = set(re.findall(r'strcmp\(key,\s*"([A-Z0-9_]+)"\)', cr))
+    # The `GET *` dump answers through strcmp(cmd.key, "*"). Widening the key regex
+    # to `cmd.key` instead would also harvest WIFI's ON/OFF — the WIFI verb reuses
+    # the key field for its argument, and they are grammar tokens, not GET keys.
+    if re.search(r'strcmp\(cmd\.key,\s*"\*"\)', cr):
+        gets.add("*")
+    setk = set(re.findall(r'^\s*\{"([A-Z0-9_]+)",\s*Type::', se, re.M))
+    return {"verbs": verbs, "subs": subs, "errs": errs, "oks": oks,
+            "gets": gets, "setkeys": setk}
+
+
+def extract_wire_doc(doc: str) -> dict:
+    """What §3 promises, and what the whole doc mentions."""
+    try:
+        i, j = doc.index("## 3."), doc.index("## 4.")
+    except ValueError:
+        return {}
+    sec3 = doc[i:j]
+
+    def is_wild(x: str) -> bool:
+        return bool(re.fullmatch(r"<[^<>]+>", x.strip())) or "<KEY>" in x
+
+    rows = []           # (lineno, command_text) from §3 table first cells
+    for m in re.finditer(r"^\|([^|\n]*)\|([^|\n]*)\|", sec3, re.M):
+        cell = m.group(1).strip()
+        mm = re.match(r"`([^`]+)`", cell)
+        if not mm:
+            continue
+        cmd = mm.group(1).strip()
+        ln = sec3.count("\n", 0, m.start()) + doc.count("\n", 0, i) + 1
+        if cmd.startswith("<"):
+            continue    # code tables (`<code>`) are not command rows
+        if cmd.startswith("ERR ") or cmd.startswith("OK "):
+            continue    # the refusal-vocabulary table quotes replies; graded as
+                        # replies (below), never as commands
+        rows.append((ln, cmd))
+
+    def spans(text):
+        return re.findall(r"`([^`]*)`", text)
+
+    sec3_err = {t[4:].strip() for t in spans(sec3) if t.startswith("ERR ")
+                and not is_wild(t[4:])}
+    sec3_ok = {t[3:].strip() for t in spans(sec3) if t.startswith("OK ")
+               and len(t) > 3 and not is_wild(t[3:])}
+    all_err = {t[4:].strip() for t in spans(doc) if t.startswith("ERR ")}
+    all_ok = {t[3:].strip() for t in spans(doc) if t.startswith("OK ") and len(t) > 3}
+    toks = set()
+    for t in spans(doc):
+        for w in re.split(r"[|\s,]+", t):
+            if re.fullmatch(r"[A-Z][A-Z0-9_]*", w):
+                toks.add(w)
+    gets = set()
+    for t in spans(doc):
+        m2 = re.fullmatch(r"GET ([A-Z0-9_*]+)(?: [^`]*?)?", t)
+        if m2:
+            gets.add(m2.group(1))
+    return {"rows": rows, "sec3_err": sec3_err, "sec3_ok": sec3_ok,
+            "all_err": all_err, "all_ok": all_ok, "toks": toks, "gets": gets}
+
+
+def audit_wire(doc: str, src: dict) -> tuple:
+    """Rows of (kind, item, detail) failures + counts for the summary line."""
+    fw = extract_wire_fw(src)
+    d = extract_wire_doc(doc)
+    if not d:
+        return [("doc", WIRE_DOC, "no ## 3./## 4. section to grade")], {}
+    fails = []
+    n_rows = 0
+    for ln, cmd in d["rows"]:
+        n_rows += 1
+        words = [w for w in cmd.replace("|", " ").split()
+                 if re.fullmatch(r"[A-Z][A-Z0-9_]*", w)]
+        if not words:
+            continue
+        head, rest = words[0], words[1:]
+        if head not in fw["verbs"]:
+            fails.append(("ghost-command", f"{cmd} ({WIRE_DOC}:{ln})",
+                          "no parser verb answers it"))
+            continue
+        for w in rest:
+            ok = (w in fw["subs"] or w in fw["verbs"]
+                  or (head == "GET" and (w in fw["gets"] or w in fw["setkeys"])))
+            if not ok:
+                fails.append(("ghost-command", f"{cmd} ({WIRE_DOC}:{ln})",
+                              f"token `{w}` is no grammar subcommand and no GET key"))
+    for v in sorted(fw["verbs"] | fw["subs"]):
+        if v not in d["toks"]:
+            fails.append(("unpublished-grammar", v,
+                          "the parser answers this verb/token; §3 never names it"))
+    for e in sorted(d["sec3_err"]):
+        if e not in fw["errs"]:
+            fails.append(("ghost-reply", f"ERR {e}",
+                          "quoted as a reply in §3; no code path emits it"))
+    for e in sorted(fw["errs"]):
+        if e not in d["all_err"]:
+            fails.append(("unpublished-refusal", f"ERR {e}",
+                          "the firmware answers this; the contract never quotes it"))
+    for o in sorted(d["sec3_ok"]):
+        if o not in fw["oks"]:
+            fails.append(("ghost-reply", f"OK {o}",
+                          "quoted as a reply in §3; no replyOk produces it"))
+    for o in sorted(fw["oks"]):
+        if o not in d["all_ok"]:
+            fails.append(("unpublished-receipt", f"OK {o}",
+                          "the firmware answers this receipt; the doc never quotes it"))
+    for k in sorted(fw["gets"] - {"*"}):
+        if k not in d["gets"]:
+            fails.append(("unpublished-get", k,
+                          "a GET key the router answers; never quoted in the doc"))
+    counts = {"commands": n_rows, "verbs": len(fw["verbs"]),
+              "getkeys": len(fw["gets"]), "errs": len(fw["errs"]),
+              "oks": len(fw["oks"])}
+    return fails, counts
+
 def run_audit(root: Path, docs: list, python: str, native: bool = False,
               pio: str = "pio") -> int:
     text_by_doc = {}
@@ -578,6 +737,32 @@ def run_audit(root: Path, docs: list, python: str, native: bool = False,
           f"{fstat['missing-tool']} missing tools, {fstat['ungradeable']} "
           f"ungradeable (no --help), {fstat['foreign']} another program's, "
           f"{fstat['quoted']} quoted plants (marked)")
+
+    src = {}
+    for f in WIRE_FW_FILES:
+        p2 = root / f
+        if not p2.is_file():
+            fails += 1
+            print(f"[FAIL] wire contract: source {f} not found — the contract "
+                  f"cannot be graded without the code that keeps it")
+        else:
+            src[f] = p2.read_text(encoding="utf-8")
+    wdoc = root / WIRE_DOC
+    if not wdoc.is_file():
+        fails += 1
+        print(f"[FAIL] wire contract: {WIRE_DOC} not found")
+        wtext = ""
+    else:
+        wtext = wdoc.read_text(encoding="utf-8")
+    wrows, wc = audit_wire(wtext, src)
+    for kind, item, detail in wrows:
+        fails += 1
+        print(f"[FAIL] wire contract {kind}: {item} — {detail}")
+    if wc:
+        print(f"[docs_audit] handset wire contract: {wc['commands']} §3 command "
+              f"rows, {wc['verbs']} grammar verbs, {wc['getkeys']} GET keys, "
+              f"{wc['errs']} refusal strings, {wc['oks']} receipts — two-way, "
+              f"{len(wrows)} breaks")
 
     if native:
         per = measure_native_gate(pio, root)
@@ -836,6 +1021,132 @@ def selftest() -> int:
         expect("per-suite claims are not graded by the whole-gate measurement "
                "(a suite count belongs to its own run: absorbed into the gate "
                "pass, this 16 would read stale)", c == [], str(c))
+
+    # ---- the handset wire contract -------------------------------------------
+    UP = """
+        char* verb = tok(buf, &rest);
+        if (std::strcmp(verb, "GET") == 0) { out.kind = Kind::GET; return true; }
+        if (std::strcmp(verb, "AUTO") == 0) { out.kind = Kind::AUTO; return true; }
+        if (std::strcmp(verb, "CAL") == 0) {
+            char* a = tok(const_cast<char*>(rest), &rest);
+            if (std::strcmp(a, "AIR") == 0) {
+                if (std::strcmp(tok(const_cast<char*>(rest), &rest), "CLEAR") == 0)
+                    out.cal = CalAction::AIR_CLEAR;
+            } else if (std::strcmp(a, "O2") == 0) {
+                out.cal = CalAction::O2;
+            } else { *err = "unknown CAL target"; return false; }
+            return true;
+        }
+        out.kind = Kind::UNKNOWN;
+        *err = "unknown command";
+        return false;
+    """
+    CR = [
+        'void CommandRouter::replyOk(Response& r, const char* note) {',
+        '    if (!note) { r.len = snprintf(r.text, sizeof(r.text), "OK\\n"); return; }',
+        '    r.len = snprintf(r.text, sizeof(r.text), "OK %s\\n", note);',
+        '}',
+        'replyOk(r, "AUTO");',
+        'replyOk(r, safety ? "SAFETY" : nullptr);',
+        'if (std::strcmp(key, "HIST") == 0) { buildHistLine(r); return; }',
+        'if (std::strcmp(cmd.key, "*") == 0) { dumpAll(r); return; }',
+        'if (std::strcmp(cmd.key, "ON") == 0) { applyWifi(r, true); }',
+        'replyErr(r, "predive required");',
+        'replyErr(r, "no histogram");',
+        'replyErr(r, serr ? serr : "bad value");',
+    ]
+    SE = [
+        'const Entry kTable[] = {',
+        '    {"SP2", Type::FLOAT, 0.70f, 0.20f, 1.60f, FL_NONE, nullptr},',
+        '};',
+        '*err = "out of range";',
+    ]
+    UL = 'const size_t n = proto::formatErr("no such dive", buf, sizeof(buf));'
+    EL = 'if (diveActive) return Decision{true, "export locked in dive", 409};'
+
+    def wsrc(cr_extra="", se_extra="", up_extra=""):
+        return {"src/comms/uart_proto.cpp": UP + up_extra,
+                "src/comms/cmd_router.cpp": "\n".join(CR + cr_extra.splitlines()),
+                "src/comms/settings.cpp": "\n".join(SE + se_extra.splitlines()),
+                "src/comms/uart_link.cpp": UL,
+                "src/comms/export_lock.h": EL}
+
+    DOC = """## 3. Commands
+Replies: `OK`, `OK <NOTE>`, or `ERR <reason>`.
+| `AUTO` | `OK AUTO` / `ERR predive required` |
+| `CAL AIR CLEAR` | `OK` |
+| `CAL O2` | `OK` |
+| `GET SP2` | `SP2=0.700` |
+| `GET *` | every data line |
+| `GET HIST` | one `HIST,` line / `ERR no histogram` |
+| `<code>` | meaning |
+### refusals
+| `ERR predive required` | router | AUTO before pre-dive |
+| `ERR unknown command` | parser | no verb |
+| `ERR unknown CAL target` | parser | bad target |
+| `ERR out of range` | registry | beyond bounds |
+| `ERR no such dive` | link | empty slot |
+| `ERR export locked in dive` | gate | mid-dive |
+| `ERR bad value` | router | fallback |
+| `ERR no histogram` | router | before any dive |
+`OK SAFETY`, `OK AUTO` receipts and every verb — `GET` `AUTO` `CAL` `AIR` `CLEAR` `O2` —
+appear above or here.
+## 4. downlink
+"""
+
+    def wfail(**kw):
+        doc = kw.pop("doc", DOC)
+        return audit_wire(doc, wsrc(**kw))[0]
+
+    def kinds(rows):
+        return sorted(r[0] for r in rows)
+
+    fr = wfail()
+    expect("a complete mini-contract passes the wire pass", fr == [], str(fr))
+    v = extract_wire_fw(wsrc())
+    expect("the nested tok() subcommand is extracted", "CLEAR" in v["subs"],
+           "the exact nesting shape that hid CLEAR on the first attempt")
+    expect("a token with a digit (O2) is extracted", "O2" in v["subs"], "O2")
+    expect("the replyOk DEFINITION is not mistaken for a call (no `OK %s\\n` receipt)",
+           all("%s" not in o for o in v["oks"]), str(sorted(v["oks"])))
+    expect("ternary fallbacks are captured (bad value, SAFETY)",
+           "bad value" in v["errs"] and "SAFETY" in v["oks"], "ternary literals")
+    expect("formatErr and Decision{...} literals reach the refusal set",
+           {"no such dive", "export locked in dive"} <= v["errs"], "link + gate")
+    expect("GET * is a key, but WIFI's ON is not harvested as one",
+           "*" in v["gets"] and "ON" not in v["gets"], "cmd.key scoping")
+
+    fr = wfail(doc=DOC.replace("## 4. downlink", "| `SELFTEST NOW` | `OK` |\n## 4. downlink"))
+    expect("a §3 row for a command no parser answers reddens",
+           kinds(fr) == ["ghost-command"], str(fr)[:160])
+    fr = wfail(doc=DOC.replace("`ERR predive required`", "`ERR nobody ever answers`", 1))
+    expect("a reply the doc promises that no code emits reddens",
+           "ghost-reply" in kinds(fr), str(fr)[:160])
+    fr = wfail(doc=DOC.replace("| `GET HIST` |", "| `GET BOGUS` |"))
+    expect("a GET key outside the router and the registry reddens",
+           "ghost-command" in kinds(fr), str(fr)[:160])
+    fr = wfail(up_extra='\n*err = "nobody published me";')
+    expect("an ERR the firmware answers but the doc never quotes reddens",
+           kinds(fr) == ["unpublished-refusal"] and "nobody published me" in fr[0][1],
+           str(fr)[:160])
+    fr = wfail(cr_extra='\nreplyOk(r, "NEWRECEIPT");')
+    expect("an unpublished OK receipt reddens",
+           kinds(fr) == ["unpublished-receipt"], str(fr)[:160])
+    fr = wfail(cr_extra='\nif (std::strcmp(key, "XYZ") == 0) { x(r); return; }')
+    expect("an unpublished GET key reddens", kinds(fr) == ["unpublished-get"],
+           str(fr)[:160])
+    fr = wfail(up_extra='\nif (std::strcmp(verb, "SPLINE") == 0) return true;')
+    expect("a grammar verb the contract never names reddens",
+           kinds(fr) == ["unpublished-grammar"], str(fr)[:160])
+    fr = wfail(doc=DOC + "\n| `GET` | bare |\n")
+    expect("a bare-verb row is fine (GET is a verb)", fr == [], str(fr)[:160])
+    fr = wfail(doc=DOC.replace("| `AUTO` |", "| `AUTO ON` |"))
+    expect("a sub-token no grammar answers reddens the row",
+           kinds(fr) == ["ghost-command"], str(fr)[:160])
+    fr = wfail(doc=DOC.replace("| `GET SP2` |", "| `GET BOGUSKEY` |"))
+    expect("the settings registry counts as GET vocabulary — and a key absent "
+           "from BOTH registry and router still reddens",
+           kinds(fr) == ["ghost-command"], str(fr)[:160])
 
     print(f"--- selftest: {len(fails)} failure(s) ---")
     return 1 if fails else 0

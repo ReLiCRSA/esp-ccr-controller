@@ -3265,8 +3265,11 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
 
 - [x] **`rblind=` published on HB after `rmax=` (§1 P22's field)** — the
       counter `Rail::blind()` (drive windows that closed with no sample inside
-      them) now rides every fire tail, so `pulses >= rfires + rmiss + rblind` is
-      a gradeable identity instead of a gap with no name. Append-only: the
+      them) now rides every fire tail, making the fire counters a gradeable
+      identity instead of a gap with no name. (As written here then: `pulses >=
+      rfires + rmiss + rblind` — the additive form double-counted `rmiss`;
+      corrected 2026-12-06 to `pulses >= rfires + rblind` + `rmiss <= rfires`,
+      §1 P26.) Append-only: the
       field goes after `rmax=` so pre-change captures still parse. Three
       graders took it: `soak_logger.py` (optional group 24, era-aware — a
       pre-`rblind=` line clears rather than carries, `fire_pre_blind_lines`
@@ -3411,21 +3414,23 @@ same day. Ports named first with `tools/port_id.py --listen 4` (console
       cleared.** A pack-side sag (the bench supply leg: `vbat 4.04 → 1.18` with
       `batlow` latched) booted a session the operator pulsed manually from the
       console, scrollback gone. Its beats, captured before any scripted send,
-      read `pulses=3 rfires=3 rmiss=3 rmax=142 railstate=1` — six judged
-      windows for three delivered pulses, an **impossible beat** under the §1
-      P22 identity, beside the starved-rail signature (142 mV = the ADC idle
-      floor inside commanded windows). The scripted retest of the same command
+      read `pulses=3 rfires=3 rmiss=3 rmax=142 railstate=1` — recorded at the
+      time as an **impossible beat** under the §1 P22 identity. It was never
+      impossible: that identity double-counted `rmiss`, which counts **inside**
+      `rfires` (§1 P26, 2026-12-06). Read honestly, it is a starved rail
+      witnessed faithfully — every commanded window judged, every one missed at
+      the ADC idle floor (142 mV). The scripted retest of the same command
       shape — cold boot via the console RTS line, then `TEST CELLS` twice, the
       second mid-first-run (`logs/tcells_x2_freshboot_20261204.log`) — is
       **11/11 green**: 6 pulses, 6 witnessed fires (`d(rfires)=6 ==
       d(pulses)`, `rmiss=0 rblind=0`), identity holding on every one of 16
       beats, peaks 913-1000 mV, `railstate=0` throughout, every beat named
-      `stkslot=hud`. So the double-send itself is innocent and the impossible
-      beat belonged to the sagged boot — most likely a counter skew around a
-      brownout-shaped death, which the lost scrollback makes unrecoverable;
-      it is NOT filed as a firmware finding, but the rule stays: the next
-      soak that catches `rfires+rmiss+rblind > pulses` on a healthy boot opens
-      §1 for it. The healthy-side re-witness also passed over the bridge
+      `stkslot=hud`. So the double-send itself is innocent, and the sagged
+      boot's beat — corrected 2026-12-06 (§1 P26) — was arithmetically honest
+      all along: no counter skew to explain, nothing to file; the lost
+      scrollback cost only the console story. The rule stays, in corrected
+      arithmetic: the next soak that catches `rfires + rblind > pulses` or
+      `rmiss > rfires` on a healthy boot opens §1 for it. The healthy-side re-witness also passed over the bridge
       (`logs/tcells_stkslot_20261204.log`: `d(pulses)=3 == d(rfires)=3`,
       peaks 924→948 mV, 0 shouts). What the sag did leave is the §1 P9
       fault-side shape seen from the counters only — a commanded window over a
@@ -4125,7 +4130,7 @@ Host witnesses, all re-run on this change (exit codes, not prose):
 | `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
 | `pio test -e native -f test_seqlockmodel` | exit 0, **4** cases — new suite, §1 P4's fence counterfactual (see the P4 section below) |
 | `pio run -e esp32` / `pio run -e esp32_cycleprobe` | both **exit 0** — build only, **no upload**: the 24 h soak (`logs/soak_20261205_210353.log`, started 21:03) owns `/dev/ttyUSB0` |
-| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 364 cases** (361 at HEAD: +2 planted counter/console shapes, +1 pass-side pairing assertion) |
+| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 366 cases** — re-measured 2026-12-06 night after §1 P26 (the 2026-12-05 run recorded 364: 361 at HEAD + 2 planted counter/console shapes + 1 pass-side pairing; P26's identity fix added two more) |
 | `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 24 fixtures** (15 at `994025d`, 18 after the cross-task rule) |
 | `tools/bench_cycleprobe.py logs/cycleprobe_20261204_run5.log` | **exit 0, 10 checks, 0 failures** — the pre-split witness still grades green after the grader grew the cross-task rule (9 checks before it) |
 | `cat logs/accept_20261205_205246_console.log logs/accept_20261205_205246_watch.log \| tools/bench_cycleprobe.py` | **exit 0, 10 checks, 0 failures**, and the summary now publishes `foreign tags refused = 0 over 0 iteration(s)` for a pre-split capture |
@@ -4179,6 +4184,12 @@ naming `[(19725, 540), (37053, 593), (63213, 792)]` — yesterday's shape redden
 is the only way tonight's green means anything.
 
 **Still owed, in order, all metal:**
+
+> Ran 2026-12-06 night — items 1 and 2 complete, witnesses in the section
+> "2026-12-06 night — the 24 h soak closes…" below; item 3 metered **thin** on
+> the battery's 24 beats, the release reflash ran, but the release-image
+> battery re-run is still owed.
+
 1. after the soak ends (~21:04) — `soak_replay.py` + `panic_lines` + the path-agnostic `nofile=`
    reading of `logs/soak_20261205_210353.log`; then **read the coredump partition state at
    `0x3f0000` before any flash** (§1 P17), then app-only flash `env:esp32_cycleprobe` and run the
@@ -4594,6 +4605,90 @@ measures the gate (native **568**, native_o2 **568**, 1136 combined) and grades 
 host-gate claim in the docs against it — and on its first `--native` run it reddened two more real
 rot lines this section had not touched: `BENCH.md:43` claimed **988 cases** and `README.md:27`
 claimed **~1010 cases**, both undated, both stale. Both now carry today's measured figures.
+
+## 2026-12-06 night — the 24 h soak closes, the split meets metal, D1 closes, and the grader itself goes on trial (§1 P26 closed)
+
+- [x] **Ports named before anything was trusted**: `tools/port_id.py --listen 4`
+      → console `/dev/ttyUSB0`, handset link LIVE on `/dev/ttyACM1`, no
+      `soak_logger` holding the port (its process had exited with the schedule).
+
+- [x] **The 24 h soak closed as scheduled** — 21:03:54, final stat
+      `6 077 317 B` — and the closed capture graded:
+      `soak_replay.py logs/soak_20261205_210353.log --want-max max_surfskip=0
+      --want-max max_logskip=0 --want-max max_contskip=0 --want-min
+      stk_floor_min=512` → **exit 0**: `boots=0 safe=0 fatal=0 panic=0 gaps=0`,
+      `max_logskip/surfskip/contskip` all 0, `max_worst_ms=740`,
+      `hb_cycle_lines=17 264`, heap floor 181 104 B, `stk floor 588 B (holding
+      task: hud)` — that floor is the **pre-D1** image's reading, the last one
+      it will ever give. `coreerr=12` = radio 8 + `no such static file` 4 +
+      other 0, all named noise (§1 P10 buckets). Rail tallies over all
+      **17 264** railstate-carrying beats: `railstate=0` on every one;
+      `al=0x0010`/`batlow=1` first appear at beat 4 526 (the pack-side sag
+      mid-capture) and never move `railstate` off 0 — §1 P24's invisibility
+      claim now measured across the whole watch.
+
+- [x] **P17's owed pre-flash coredump read — executed before any flash**:
+      `read_flash 0x3f0000 0x10000` → `logs/coredump_20261206_2106.bin`, exit 0,
+      **md5-identical to `logs/coredump_20261130.bin`**
+      (`d8884f4ebf9d126b5d89cc1176545587`). Nothing wrote a dump during the
+      soak; the partition still holds the older probe-build crash, and
+      espcoredump's SHA guard refuses it again, correctly (attempt kept:
+      `logs/coredump_20261206_2106.readable`, exit 1). Full statement in
+      §1 P17.
+
+- [x] **`env:esp32_cycleprobe` flashed at HEAD `2e0c6af` (app-only, upload gate
+      ran `float_audit`) and the dive-creating battery run** —
+      `hw_accept.py --expect-web --handset /dev/ttyACM1 --cal-air --warmup-gate
+      --predive --dive-persist` at 21:14 and again 21:19. **Both runs exited 1
+      on one named row** — `pulses= covers rfires+rmiss+rblind (4 impossible
+      lines)` — 4 beats each beside `railstate=1`, starved rail (vbat 1.18,
+      `rmax=142 mV`). Named before anything else, then investigated: the
+      identity was wrong, not the board (§1 P26, closed below the same night).
+      With the corrected grader, the **same captures replay at 0 failures**.
+
+- [x] **The split's first metal witness**: `bench_cycleprobe.py --expect-split`
+      on the joined capture (`console + watch` — the banner lives in the
+      console half, the battery in the watch half) → **exit 0, 14 checks,
+      0 failures**: `CYCLEPROBE-FOREIGN` sightings present (**16 tags refused
+      over 15 iterations**), no `surf:store-*` in any control attribution, no
+      control iteration above 200 ms (biggest span **26 ms**, against the
+      431–792 ms class the split retired), `surf:post` ≤ 20 ms. The battery's
+      own 24 cycle-tailed beats read `logskip=0 surfskip=0 contskip=0` on every
+      row — first dive-creating capture with its own loss counters green (the
+      pre-split class was `surfskip=1` in **7 of 7** runs). Thin, and named
+      thin: 24 beats, starved-rail boot.
+
+- [x] **D1 closed** (owner's gate: post-flash floor ≥ 2048 B):
+      `soak_replay.py logs/accept_20261206_211957_watch.log --want-min
+      stk_floor_min=2048` → **exit 0**, `stk floor 2220 B (holding task:
+      sensor)`, `floors by slot {'sensor': 2220}` — `hud` never took the global
+      floor once after the change, and since `stk=` is the minimum across the
+      watched tasks, every beat bounds hud's own floor at ≥ 2220 B. The
+      bootstack image names the size directly:
+      `BOOTSTACK-creator name=hud stack=6144 ok=1 heap=219636`.
+
+- [x] **§1 P26 — the grader on trial**: the additive identity
+      `pulses >= rfires+rmiss+rblind` double-counted `rmiss` (a miss is a KIND
+      of judged window — `rail.h fireEnd()`); the honest pair is
+      `pulses >= rfires + rblind` and `rmiss <= rfires`. Fixed in
+      `hw_accept.py` and `bench_airpoint_predive.py` (both directions
+      mutation-checked: `applied=containment-removed` → exit 1,
+      `applied=additive-restored` → exit 1, restores `cmp` byte-identical) and
+      in the firmware's HB field comment; +2 fixtures per tool (the honest
+      relay-open shape passes; `rmiss > rfires` reddens); `hw_accept
+      --selftest` **366 fixtures exit 0**. The 2026-12-04 "impossible beat"
+      verdict corrected in place — that beat was always arithmetically honest.
+      **Still owed:** the corrected rows have met metal only in the PASS
+      direction; no capture in `logs/` shows either real disagreement shape.
+
+- [x] **Release image reflashed clean** (`pio run -e esp32 -t upload`, carrying
+      §1 P26's comment fix) and witnessed by a 3-minute soak:
+      `logs/soak_20261206_213637*` — `boots=1 safe=0 fatal=0 panic=0 gaps=0
+      coreerr=0`, `cycle(lines/no-tail)=35/0`, `stkfloor=2320 B (sensor)`,
+      board heap floor 183 316 B, every beat over the 65 536 B ruler.
+      **Still owed from the owed-list:** the dive-creating battery re-run on
+      the release image itself (tonight's battery legs ran on the cycleprobe
+      build — that is the split's instrumented half, not the dive image).
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

@@ -2056,6 +2056,18 @@ question.**
    its own, and the UART-dump probe is cheap enough that a repeat — if one ever comes —
    should now arrive with bytes attached.
 
+**Re-read before the 2026-12-06 flash — the owed first move, executed 21:06.**
+At the 24-hour soak's close and before any flash, the partition was read again:
+`read_flash 0x3f0000 0x10000` → `logs/coredump_20261206_2106.bin`, exit 0, and
+**md5-identical to `logs/coredump_20261130.bin`** (`d8884f4ebf9d126b5d89cc1176545587`,
+both files). Nothing wrote to the coredump partition between 2026-12-02 17:46 and
+tonight — a full 24-hour soak and app-only reflashes left the older probe crash's
+segment intact. A fresh decode attempt exited 1 on the same SHA guard
+(`coredump SHA256(8ac1bbe42a35f2ee) != app SHA256(5ed607bdf2233285)`) — the
+refusal, not a backtrace, is still all the tool offers (attempt kept:
+`logs/coredump_20261206_2106.readable`). P17's claim that the crash wrote no
+dump stands, re-witnessed four days and several images later.
+
 ---
 
 ### P18 — a calibration write re-scales every cell at once, and the collapse gate reads a scale step as a falling loop — **open, deferred by the owner 2026-12-03 until the rig is on gas; the size of the step is metered, the trip is not**
@@ -2455,7 +2467,9 @@ inside them) is appended on HB after `rmax=`, append-only like every other field
 three graders own the tail: `soak_logger.py` folds it era-aware (a pre-`rblind=` line
 clears the value instead of carrying it forward, and `fire_pre_blind_lines` counts that
 era), `hw_accept.py` grades its presence on every fire tail plus two coherence rules
-(`pulses >= rfires+rmiss+rblind` per beat; `railstate=3` — never sensed — must report
+(`pulses >= rfires+rblind` per beat plus `rmiss <= rfires` — the additive form
+that stood here, `rfires+rmiss+rblind`, double-counted `rmiss`; corrected
+2026-12-06, §1 P26 — and `railstate=3` — never sensed — must report
 `rblind=0`), and `bench_airpoint_predive.py` grades the identity per beat on metal.
 Witnesses: `pio test -e native -e native_o2` **1060/1060** (new: a field-count test that
 walks HB's printf and refuses a format/argument mismatch, plus the append-order guard);
@@ -2805,7 +2819,12 @@ retirement (witnessed today for the first time) also retires a *real* single-win
 eagerly —
 today's retirement followed eight misses from a disturbed supply and five clean windows, which is
 exactly the shape the retire rule is written for, so it behaved; whether it behaves for a
-genuinely dead boost that comes back is untested.
+genuinely dead boost that comes back is untested. **Re-witnessed by the full
+watch that closed 2026-12-06 21:03:54:** the 24 h soak on this rig adds no
+sightings — **17 264 railstate-carrying beats, every one `railstate=0`**, summary
+rail counters (fire/overvolt/unseen/stuck/pre-fire) `0/0/0/0/0`, `boots=0
+panic=0 gaps=0`. The 2026-12-05 t+142.35 s latch remains the only one this rig
+has produced.
 
 ### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open: holder measured, remedies (a) 3-slot queue + (b) commit off ControlTask **ruled 2026-12-06 and implemented host-side**; the metal witness and (c) ring-state publish are still open)
 
@@ -3017,6 +3036,77 @@ along. The gate's `drainAttempts / posted` ratio — the number that says whethe
 the store door on the first pass — is counted in the gate but not yet published on the beat, so
 that ratio has no capture behind it either.
 
+**The split's first metal witness — 2026-12-06 21:19, `env:esp32_cycleprobe` at
+`2e0c6af`.** The owed dive-creating battery ran on the split image; its 24
+cycle-tailed beats carry `logskip=0 surfskip=0 contskip=0` — the first
+dive-creating capture whose own counters report zero lost records (the pre-split
+class: `surfskip=1` in **7 of 7** acceptance runs). The split's attribution
+claim grades green too: `tools/bench_cycleprobe.py --expect-split` on the joined
+console+watch capture exits 0 (14 checks, 0 failures), 16 foreign tags refused
+over 15 iterations, max control span 26 ms against the 431–792 ms class the split
+retired, `surf:post` ≤ 20 ms. Thin witness, named as such: 24 beats on a
+starved-rail boot (vbat 1.18, `batlow` latched, four `railstate=1` beats at the
+142 mV floor), and `logskip=` under real dive-row contention — HudTask holding
+`g_logMtx` while ControlTask's zero-wait retry runs — is metered only by those
+beats so far. The release image got a 3-minute soak witness at 21:36 (boots=1,
+panic=0, cycle 35/0, floor 2320 B), not a second battery.
+
+**And §1 P21's remedy closes under the split image (D1):** the battery's global
+stack floor is **2220 B**, held by `sensor` — `hud` has not taken the global
+floor once since the change, and because `stk=` is the minimum across the
+watched tasks, every beat bounds `hud`'s own floor at ≥ 2220 B, over the owner's
+2048 B closure gate; the bootstack image names the size directly
+(`BOOTSTACK-creator name=hud stack=6144 ok=1`). **D1 closed 2026-12-06 night.**
+
+### P26 — the bench's own rail identity double-counted `rmiss`, and it convicted two honest batteries on metal (2026-12-06, closed the same night)
+
+**What reddened, and why the bench was the defendant.** The owed dive-creating
+battery ran twice, 21:14 and 21:19, and `hw_accept.py` exited 1 both times on
+exactly one named row: `pulses= covers rfires+rmiss+rblind (4 impossible lines)`
+— 4 beats per run shaped `pulses=3 rfires=3 rmiss=3 rmax=142 rblind=0` at
+t≈120–150 s, beside `railstate=1`. The beats were honest and the arithmetic was
+not: `rail.h`'s `fireEnd()` (read at the source) closes every commanded window
+as **blind** (`blind_++`, early return — never counted in `fires_`) or **judged**
+(`fires_++`), and a miss is a *kind* of judged window (`misses_++` only after
+`fires_++`). So `rmiss` counts **inside** `rfires`, and the additive identity
+charged it twice: `3+3+0 > 3` was a double-count, not a counter skew. The honest
+identity is `pulses >= rfires + rblind` — judged and blind are the disjoint
+halves of every commanded window — with the companion `rmiss <= rfires`. The
+board's story was coherent in every other field: `rmax=142 mV` is the ADC idle
+floor, `vbat 1.18` with `batlow` latched — every window judged, every one
+missed: a starved rail witnessed exactly as §1 P9 would predict.
+
+**Where the wrong arithmetic lived, and one older verdict it had already bent.**
+`tools/hw_accept.py` (the live row), `tools/bench_airpoint_predive.py` (the
+per-beat row, whose 2026-12-04 mutation fixture leaned on the double-count), the
+firmware's HB field comment in `src/main.cpp`, and doc claims in BENCH/PLAN/
+REVIEW — all corrected in place, dated. It had also bent one older reading: the
+2026-12-04 sagged-pack boot's `pulses=3 rfires=3 rmiss=3 rmax=142` was recorded
+as an "impossible beat" and attributed to "counter skew around a brownout-shaped
+death" — under the corrected identity that beat is arithmetically honest, and
+the skew hypothesis is withdrawn (the BENCH leg corrected in place).
+
+**The fix, witnessed both directions.** Both graders now compute
+`rfires + rblind > pulses` and `rmiss > rfires` as separate rows; each gained
+two fixtures — tonight's relay-open shape (must PASS: 3 pulses, 3 judged, all
+missed) and `rmiss > rfires` (must REDDEN) — and `hw_accept`'s control-margin
+fixture-count pin moved 18 → 19. Mutations, both tools, both directions:
+containment row removed → selftest exit 1 (`applied=containment-removed`);
+additive identity restored → selftest exit 1 (`applied=additive-restored`);
+restores `cmp` byte-identical. After restore: `hw_accept.py --selftest`
+**366 fixtures, exit 0**; `bench_airpoint_predive.py --selftest` exit 0. The
+fixed grader then replayed **the same captures it had reddened**: 0 failures
+(the counter rows live in the watch half; a watch-only replay still correctly
+names its missing boot banner, which is the grader refusing a vacuous pass, not
+a new fault). The 2026-12-04 rule survives in corrected form: the next soak that
+catches `rfires + rblind > pulses` **or** `rmiss > rfires` on a healthy boot
+opens §1 — tonight's 24-hour soak holds the corrected identity at 0 everywhere.
+
+**Still not proven:** whether the rail counters have ever actually disagreed on
+a healthy boot — the corrected rows have met real metal only in the PASS
+direction; the disagreement-shape fixtures are host-side, and no capture in
+`logs/` (re-checked tonight) shows `rfires+rblind > pulses` or `rmiss > rfires`.
+
 ## 2. The finding index
 
 One row per finding. The review's own labels are **M-2, M-3, m-1, m-2, m-4 and N1**; the
@@ -3072,10 +3162,11 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the harness's own safety claim about `CAL O2 CONFIRM` went stale the day the air point became persistent | `web_probe.py` sent confirm unconditionally on the recorded reasoning "the arm is always refused on a cold board"; with a point on flash the arm succeeds and confirm starts enrichment, driving the valve on a bench with no chamber | **closed in the harness (2026-12-04)** | the phase asks the arm's real verdict (`CALO2,1` = armed) and holds the row back, reporting that pair NOT EVALUATED; `coverage_check` counts a deliberate skip as a hole rather than a pass; 4 new `--selftest` cases and 3 mutations reddening 7/8/2 cases, file restored byte-identical | §1 P19 |
 | **P20** (2026-12-04) | the solenoid pre-dive step answered "did the valve move" and "did ppO2 rise" with one verdict, so a bench with no chamber FAILed a provably healthy coil — metered: 3 pulses, 3 witnessed rail windows, `rmiss=0`, peaks 918-931 mV, still FAIL | **split shipped + host-graded; both fault sides owed on metal (§1 P20)** | FIRE step = pulses delivered + the rail's window arithmetic; the rise becomes a 6th step (`S_INJECT`) appended at `PRE,` field 7 with fields 1-5 and the passed bit untouched; the schedule (`predive::kOrder`) is separated from the addresses; planted `PRE,` answer lines in `hw_accept.py --selftest`, mutation-checked in both directions; the reordered run and the 8-field line witnessed on metal (`PRE,2,2,2,2,2,0,3`, fire tail 3/3/0/0) | §1 P20 |
 | **P21** (2026-12-04) | the control task boots with **384 B / 592 B** free on two of four captures and **1908 B** on two others — 384 B is under the firmware's own 512 B shout line (`hw_accept`'s `stk=` row fails that boot) | **closed 2026-12-04: attributed, remedy shipped (owner: raise the stack), metal-witnessed; the floor now carries its holder's name on the beat (`stkslot=`).** Owed: the deepest callee inside the named branches | `tools/bench_bootstack.py` + `env:esp32_bootstack` (watermark-only-falls probe): idle boot floors at 1520 B with no drop after the first 0.4 s, and the deep-boot shape crosses **592 B tagged `aircal:gate`** (0.5 s after the CAL AIR refusal print) and **384 B tagged `predive:record+console`** — a twin run put the same crossing 6 ms after `cal air: saved to flash`. The 1908-vs-384 spread is which command branches a boot ran. Fix: `TASK_STACK_CONTROL_BYTES 6144` in `defaults.h` (one define, reddens a literal at the create site and an undersized value); same driver, same shape, shipping image → **0 shouts, control floor 2440 B** (`logs/airpoint_predive_20261204_stack6144.log`, `logs/bootstack_cmds3_20261204_stack6144.log`). Residual closed the same evening: `stkslot=` appended to HB names the minimum's owner — metal answer **`hud` at 2084 B** beside control's 2440 B (`logs/bootstack_cmds4_20261204_stkslot.log`, name join graded live, 12 checks 0 failures) | §1 P21 |
-| **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04, and the period stretch now attributed to named calls the same day; the lost-window shape stays unobserved** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`). **The stretch half, same evening:** `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` time P21's region tags per control iteration (`span` == HB's `worst=`, `attr` inside named brackets, `unattr` = not running), graded by `tools/bench_cycleprobe.py`; the probe first went **blind** (24-byte name width truncated `cycle:fuse-check+sensorcopy`, 1983 violation lines, zero attribution) and then printed a **false** line (`attr=508ms` over four `=0ms` names, the printer reading a table `step()` had cleared) — both fixed with host tests, 6 mutants reddened (`logs/cycleprobe_fixes_mutation_20261204.log`, exit 0). Metal `logs/cycleprobe_20261204_run5.log`, grade **exit 0**: 524 ms = `predive:record+console=508ms` + `predive:announce=11ms`, 522 ms = `aircal:sample+flash=521ms`, `unattr=0ms` on both, probe max span == HB max `worst=` — the stretch is ControlTask's own LittleFS commits, and the console `printf` every earlier leg suspected is the 11 ms term | §1 P22 |
+| **P22** (2026-12-04) | the rail fire witness brackets the pin **once per control cycle**, and control cycles of **445-662 ms** were metered beside a **300 ms** pulse; one capture ended `pulses=9 rfires=6 rmiss=0` — three drives with no window — and the beat had no field that could say so | **half closed: `rblind=` published on HB and metal-witnessed 2026-12-04, and the period stretch now attributed to named calls the same day; the lost-window shape stays unobserved** | `rblind=` appended after `rmax=`; three graders own the tail (soak era-aware, hw_accept presence + `pulses >= rfires+rmiss+rblind` (since corrected to `rfires+rblind` + `rmiss <= rfires`, §1 P26) + `railstate=3⇒rblind=0`, bench_airpoint per-beat identity); 1060/1060 native, 12 mutations both directions, metal run shows the field present and the identity holding at `rblind=0` (`logs/airpoint_predive_20261204_rblind.log`). **The stretch half, same evening:** `src/util/cycleprobe.{h,cpp}` + `env:esp32_cycleprobe` time P21's region tags per control iteration (`span` == HB's `worst=`, `attr` inside named brackets, `unattr` = not running), graded by `tools/bench_cycleprobe.py`; the probe first went **blind** (24-byte name width truncated `cycle:fuse-check+sensorcopy`, 1983 violation lines, zero attribution) and then printed a **false** line (`attr=508ms` over four `=0ms` names, the printer reading a table `step()` had cleared) — both fixed with host tests, 6 mutants reddened (`logs/cycleprobe_fixes_mutation_20261204.log`, exit 0). Metal `logs/cycleprobe_20261204_run5.log`, grade **exit 0**: 524 ms = `predive:record+console=508ms` + `predive:announce=11ms`, 522 ms = `aircal:sample+flash=521ms`, `unattr=0ms` on both, probe max span == HB max `worst=` — the stretch is ControlTask's own LittleFS commits, and the console `printf` every earlier leg suspected is the 11 ms term | §1 P22 |
 | **P23** (2026-12-04) | the bench's `CELL DRIFT` (handset FLAGS bit 2) was lighting on a board whose cells agree to 0.003 bar calibrated: the collapse gate measured each ppO2 step over the **100 ms control cycle** while one ADS channel converts every ~200-450 ms, so a −0.021 bar step (150 counts, a third of the drift band) read as 0.21 bar/s against a 0.15 line and **one sample** took the cell's seat | **closed 2026-12-04: fixed on the owner's option A and metal-witnessed; the "a real collapse still excludes" half is host-witnessed only (§1 P23 owed list)** | rates are now measured on **each cell's own sample boundary** (`Ads1115Bus::lastSampleMs` → `SensorData::cellSampleMs` → `loop.cpp`'s `freshMask` → `voting::update(..., freshMask)`), and a collapse must be **confirmed by 2 consecutive falling fresh samples** (`dropoutSamples = 2`, ~0.4 s); "all cells fell" (hypoxia, an alarm not an exclusion) is judged across `hypoxiaWindowMs = 1200` because round-robin edges never share a cycle. Host **1110/1110**, 8-mutant battery exit 0 byte-identical (`logs/voting_sampling_mutation_20261204.log`) — including the original mis-scale, which the battery's **first version missed** (it matched a case name in a passing run; graders now read only `[FAILED]` lines). Metal: `tools/celldrift_probe.py` (quiet → tighten `CELL_DRIFT_BAR` → restore, one exit code) refuses the pre-fix capture at exit 1 (16/41 `T,` rows with bit 2, 10 exclusions) and passes the new image at exit 0 — 300 s of quiet window, **0 exclusions, 0 bit-2 rows**, spread 0.013/0.014 bar, and exactly one exclusion per run inside the deliberately tightened leg, each answered by a rejoin (`logs/celldrift_postfix_20261204_run{2,3}.log`); 15 fixtures + 11 mutants exit 0 (`logs/celldrift_probe_mutation_20261204.log`), the probe's own first run having reddened on two of its own attribution bugs | §1 P23 |
 | **P24** (2026-12-05) | `Rail::kStuckHigh` latched on metal for the first time (console `the node has sat above 800 mV with NOTHING commanded for 2 samples`, beat `railstate=1 → 4`), and **nothing clears it**: `stuck_` is write-once (`src/sensors/rail.h:124`) and `predive.cpp:148` fails the solenoid step on any non-zero `railState`, so two ≥800 mV undriven samples lock pre-dive for the rest of the boot — while the two readings that tripped it are unpublished (`vrail=` removed 2026-12-03), so no capture can witness the verdict it announces | **open**: both named causes are now **witnessed against** — the standing-rail leg (fresh boot, nothing commanded: **`railstate=0` in all 72 beats over 358 s**, `logs/railidle_20261205_console.log` — the ~355 `noteUndriven()` samples is the documented 1 Hz cadence inferred from the window, not a line count in that capture), and the post-drive-decay leg at both widths (probe-image node meter at 5 Hz: floor by the first undriven look, zero ≥800 mV reads in 727+740 sweeps, `stuckRun_` never rose, `logs/p24_decay_probe_20261205_193107.log` / `..._202956.log`, wide-fire width witnessed by 700 ms in-window sample spans) — leaving the one latch itself unexplained: its two tripping readings were never published | filed; both separating legs run and reddened their hypotheses; what remains is the PLAN.md verdict decision on retiring `stuck_`, the append-only HB field that would let a future latch witness its own inputs, and the one unexplained sighting | §1 P24 |
-| **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open, ruled 2026-12-06**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | owner ruled (a) a 2–3 slot queue and (b) the LittleFS commit off ControlTask; **implemented host-side 2026-12-06**: `src/log/surfgate.h` (post on ControlTask, drain on HudTask, `SURFACE_PENDING_SLOTS=3`, oldest dies and is **named**, `BUSY` requeues uncounted, `FAILED` drops and counts), `SURFACE_DRAIN_BUDGET_MS=100`, the ControlTask retry deleted, the dive closer draining on the command task, and `hw_accept` grading the counter↔named-loss **pairing**. Witnessed so far: native+native_o2 **1284 exit 0**, `hw_accept --selftest` **364 exit 0**, `bench_cycleprobe --selftest` **24 exit 0** (incl. the `--expect-split` bounds mode), both device builds exit 0, eight mutants reddened with byte-identical restores. **Not yet on metal** (the 24 h soak owns the console), and the split's own new risk — `logskip=` while HudTask holds the log lock — has never been metered. (c) publish ring fill/`seq`-range/compactions: still unruled. The `surfskip= == 0` row stays the witness | §1 P25 |
+| **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open, ruled 2026-12-06**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | owner ruled (a) a 2–3 slot queue and (b) the LittleFS commit off ControlTask; **implemented host-side 2026-12-06**: `src/log/surfgate.h` (post on ControlTask, drain on HudTask, `SURFACE_PENDING_SLOTS=3`, oldest dies and is **named**, `BUSY` requeues uncounted, `FAILED` drops and counts), `SURFACE_DRAIN_BUDGET_MS=100`, the ControlTask retry deleted, the dive closer draining on the command task, and `hw_accept` grading the counter↔named-loss **pairing**. Witnessed so far: native+native_o2 **1284 exit 0**, `hw_accept --selftest` **364 exit 0**, `bench_cycleprobe --selftest` **24 exit 0** (incl. the `--expect-split` bounds mode), both device builds exit 0, eight mutants reddened with byte-identical restores. **Not yet on metal** (the 24 h soak owns the console), and the split's own new risk — `logskip=` while HudTask holds the log lock — was metered **thin** 2026-12-06 night: the split battery's 24 beats all read `logskip=surfskip=contskip=0` (first green on a dive-creating capture); full dive-row-contention metering stays owed. (c) publish ring fill/`seq`-range/compactions: still unruled | §1 P25 |
+| **P26** (2026-12-06) | the bench's rail identity `pulses >= rfires+rmiss+rblind` double-counted `rmiss` — `rail.h fireEnd()` counts a miss *inside* `rfires` — and reddened 4 honest beats in each of two starved-rail batteries | **closed same night:** identity corrected to `pulses >= rfires+rblind` + `rmiss <= rfires` in both graders and the firmware comment; +2 fixtures each, mutations both directions (`applied=` lines), restores byte-identical; `hw_accept --selftest` 366 fixtures exit 0; the same captures replay 0 failures; the 2026-12-04 "impossible beat" verdict corrected — that beat was always honest | §1 P26 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

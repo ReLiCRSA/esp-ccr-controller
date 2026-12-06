@@ -4339,7 +4339,7 @@ reported as unparsed for a human, never silently passed.
 First live run (`logs/docs_audit_20261206.log`, **exit 0**): **345 citations resolve, 0 missing, 0
 empty**; 6 command-context (`--log <path>` output examples, reported not graded); selftest counts 5
 match / 0 stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0
-(364/46/143/62/71/7/9/21/30/21/24/15/43 — the last is `docs_audit`'s own fixture count, which grew
+(364/46/143/62/71/7/9/21/30/21/24/15/16/43 — the last is `docs_audit`'s own fixture count, which grew
 with every mode added below). It found three real rot lines on the way and they were fixed,
 not waived: C2's command list cited `soak_logger --selftest` at 25 fixtures — a 2026-11-30-era
 figure, today 41 — the storm section cited `web_storm` at 56 (62 today), and the C3-c 2026-12-03
@@ -4412,6 +4412,68 @@ say what it excuses, and the summary counts the marked lines so the exemption ca
 Witnessed in both directions: marker loosened to match any HTML comment → the fixture suite reddens
 (an empty comment must not become a get-out); marker deleted from the evidence line → the live audit
 reddens naming the flag again. Restores byte-identical.
+
+### C3-e — the heartbeat's field ORDER goes on an exit code: `tools/hb_contract.py`
+
+**The hazard is a silent mis-fold, not a crash.** `HB st=…` is one `Serial.printf` in
+`src/main.cpp` and fourteen hand-built regexes across `soak_logger` (4) and `hw_accept` (10).
+"HB is append-only" is the rule that keeps them in agreement, and it has already broken once: the
+2026-12-04 beat fields drifted the three copies of the counter vocabulary and replay died with
+`KeyError: max_rblind` (§5). The dangerous edit is not the append — appends are what the readers are
+built to swallow. It is inserting a field **inside a run the regex spells out literally**, e.g.
+between `worst=` and `logskip=` in today's `HB_CYCLE_RE`
+(`\bworst=(\d+) logskip=(\d+) surfskip=(\d+) contskip=(\d+)\b`, added this same morning): the
+regex stops matching, the fold silently stops counting, and `hb_cycle_pre_lines` then reports those
+beats as *"lines from an older image"* — the capture reads as explained. `HB_RE`'s head, anchored
+through `batlow=`, has the same property with worse consequences.
+
+The tool grades three things and puts them on an exit code:
+
+1. every contiguous run a reader's regex spells out is still contiguous, in order, in the
+   firmware's own printf — a mid-line **insert** reddens, naming both fields and the regex;
+2. every field a regex names is still printed — a rename/removal reddens;
+3. every printed field is folded by some reader or sits in an explicit `UNREAD` row **with a
+   reason** (**11 rows** today: `st c0 c1 c2 fresh vote sp al mode sol ctrl`), and every optional
+   `(?:…)?` group names a field in `ERAS` **with a reason** (**1 row**: `vrail=`, batch E's pair
+   removed by the 2026-12-03 fire-witness re-spec).
+
+Live run today: **exit 0**, 36 firmware fields, 14 regexes graded; `tools/hb_contract.py --selftest` **16 fixtures, 0 failures, exit 0** (the count sits on the same line as the tool because the grader of these claims is line-scoped).
+
+Plants on the **real sources**, each `applied=` printed, each restore `cmp` byte-identical, nothing
+built or flashed (the soak still owns the console):
+
+| plant | exit | what it says |
+|---|---|---|
+| `surfbacklog=%u` inserted between `worst=%u` and `logskip=%u` in the printf | **1** | `soak_logger.HB_CYCLE_RE` **and** `hw_accept.HB_CYCLE_RE` each name the broken run — two graders, one hazard |
+| `ringfill=%u` appended at the tail, no reader | **1** | `HB fields no reader folds and no UNREAD row explains: ['ringfill']` |
+| the same append **plus** `HB_RING_RE` in the reader | **0** | the honest change stays green — a guard that reddens every firmware change gets worked around |
+| `heapbig=` renamed to `biggest=` | **1** | `names ['heapbig'] but the firmware no longer prints it` |
+| reader gains `(?: ringfill=(\d+))?` for a field nobody prints | **1** | `no ERAS row explains the era — an optional group is how a stale field hides silently` |
+
+That last one **escaped the first version of the tool**: an optional group is exactly where a dead
+field hides, and `vrail=` is legitimately absent, so the checker could not tell an era field from an
+invented one. `ERAS` (declared, reasoned, and reddening when its field comes back) is what closes it;
+the fixture that pins it is `an OPTIONAL group naming a field the firmware never prints reddens`.
+
+Four more mutants on the checker itself, all reddening, restores byte-identical: contiguity check
+neutered → the insert fixture reddens; optional groups treated as required → the `vrail=` era
+tolerance reddens; the unread-field rule removed → the append-without-a-reader fixture reddens; the
+split-name guard removed → its fixture reddens. **One mutant escaped and it is worth recording,
+because the honest answer is not "the suite missed a bug":** deleting the token scanner's
+word-boundary rule left the suite green — so its equivalence was measured rather than assumed, by
+loading the clean module and the mutant side by side and comparing the token lists each extracts
+from all 14 real reader patterns: **0 disagreements**. For the pattern shapes this repo writes today
+the rule changes nothing; what it protects against is a regex that spells a field name through
+syntax, and that property is now enforced instead of lucky — `(?:log|surf)skip=` used to invent a
+field called `skip`, and the tool now refuses with `spells a field name across regex syntax`. The
+mirror hazard, `(?:vrail|railstate)=`, hides the other way (a branch never read at all) and no
+checker can see a field its own regex never names: that half stays the reader's own `--selftest`
+witness, said here rather than claimed as covered.
+
+Not proven by this, and said plainly: it pins **text shapes**, not runtime behaviour — a rename
+carried through the firmware *and* every reader stays green even if the wire's meaning changed; and
+it reads the one `HB ` printer in `src/main.cpp`, so a second heartbeat-style printer would be
+invisible until this tool is taught about it.
 
 ## 2026-12-06 — the seqlock fence counterfactual gets a model harness, and the host
 ## gate's quoted case count turns out never to have been metered (§1 P4 half closed)

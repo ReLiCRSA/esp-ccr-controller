@@ -71,7 +71,7 @@ python3 tools/<tool>.py --selftest    # for every tool that has one: hw_accept, 
                                       # pulse_witness, bench_blindhalf_episode,
                                       # bench_bootstack, bench_airpoint_predive,
                                       # bench_cairclear, bench_cycleprobe, celldrift_probe,
-                                      # docs_audit
+                                      # hb_contract, docs_audit
 python3 tools/soak_replay.py <log> --want k=v ...   # soak_replay has no --selftest:
                                       # its witness is grading a REAL capture's counters with
                                       # --want (exact), --want-min, --want-max (bounds)

@@ -59,6 +59,24 @@ SEG = r"(?:[A-Za-z0-9_.*…-]+|\{[^{}]*\})"
 CITE_RE = re.compile(rf"logs/{SEG}+")
 USAGE_TOKEN = "--log "          # a line carrying it: the path is an OUTPUT example
 
+# The docs are also a runbook: they name the exact commands a bench day runs. So
+# every `--flag` written next to a `tools/<name>.py` has to be a flag that tool
+# takes — a rotted flag costs a fumbled step inside the one metal window a day
+# allows. Flags of OTHER programs quoted on the same line are foreign and are
+# listed here with the reason, never silently ignored.
+TOOL_CITE_RE = re.compile(r"tools/([a-z0-9_]+)\.py")
+FLAG_RE = re.compile(r"(?<![\w-])--([a-z][a-z0-9-]*)")
+# A line marked `<!-- audit-quoted: … -->` QUOTES a broken command as mutation
+# evidence rather than prescribing it. The marker has to say why, is counted in the
+# summary so it cannot quietly multiply, and excuses only this pass — citations and
+# counts are still graded on a marked line. (2026-12-06: the tool reddened on its
+# own section, which describes the planted typo flag it exists to catch.)
+QUOTED_RE = re.compile(r"<!--\s*audit-quoted:\s*[^>]+-->")
+
+FOREIGN_FLAGS = {              # another program's flag, quoted by the docs
+    "upload-port",             # `pio run -t upload --upload-port …`
+}
+
 # Section provenance (docs/REVIEW.md's own style): §3 carries the rounds
 # "verbatim ... gate counts as they stood that day" and §5 lists retired claims —
 # counts there belong to the day that measured them, per the section preambles.
@@ -406,6 +424,82 @@ def audit_native_claims(text_by_doc: dict, per_env: dict) -> list:
     return rows
 
 
+MISSING = object()
+
+
+def measure_tool_helps(python: str, tools_cited: set, root: Path) -> dict:
+    """{tool: help_text | MISSING | None}. MISSING = the docs name a tool that is
+    not on disk; None = the tool exists but does not answer --help with exit 0
+    (two bench tools here parse argv by hand), so its flags are REPORTED, never
+    graded. Cheap: ~0.2 s each, host-only, no port."""
+    out = {}
+    for t in sorted(tools_cited):
+        p = root / "tools" / f"{t}.py"
+        if not p.is_file():
+            out[t] = MISSING
+            continue
+        try:
+            r = subprocess.run([python, str(p), "--help"], capture_output=True,
+                               text=True, cwd=str(root), timeout=120)
+        except Exception:
+            out[t] = None
+            continue
+        out[t] = (r.stdout + r.stderr) if r.returncode == 0 else None
+    return out
+
+
+def audit_tool_flags(text_by_doc: dict, helps: dict) -> list:
+    """Rows: (doc, line, tool, flag, status, detail). The docs are a bench day's
+    runbook, so a flag they name must be one the tool takes: a rotted flag costs a
+    fumbled step inside the one metal window the day allows. Attribution is per
+    LINE: a flag passes if ANY tool named on that line documents it, deliberately
+    the lenient direction, because prose names several tools per line."""
+    rows = []
+    for doc, text in text_by_doc.items():
+        for ln, line in enumerate(text.splitlines(), 1):
+            cited = sorted(set(TOOL_CITE_RE.findall(line)))
+            flags = sorted(set(FLAG_RE.findall(line)))
+            if not cited or not flags:
+                continue
+            if QUOTED_RE.search(line):
+                rows.append((doc, ln, ",".join(cited), "(line)", "quoted",
+                             "marked as a quoted plant: reported, not graded"))
+                continue
+            for t in cited:
+                if helps.get(t) is MISSING:
+                    rows.append((doc, ln, t, "(tool)", "missing-tool",
+                                 "the docs name a tool that is not on disk"))
+            # isinstance, not truthiness: the MISSING sentinel is an object() and
+            # an object() is truthy — the first version of this line fed the
+            # sentinel to `in` and died with a TypeError.
+            have = [t for t in cited if isinstance(helps.get(t), str)]
+            silent = [t for t in cited if helps.get(t) is None]
+            for f in flags:
+                if f in FOREIGN_FLAGS:
+                    rows.append((doc, ln, ",".join(cited), f"--{f}", "foreign",
+                                 "another program's flag, reported not graded"))
+                    continue
+                hit = next((t for t in have if f"--{f}" in helps[t]), None)
+                if hit:
+                    rows.append((doc, ln, hit, f"--{f}", "ok", ""))
+                elif silent:
+                    rows.append((doc, ln, ",".join(silent), f"--{f}", "ungradeable",
+                                 "that tool answers no --help: reported for a human"))
+                else:
+                    rows.append((doc, ln, ",".join(cited), f"--{f}", "unknown-flag",
+                                 "no tool named on this line documents that flag"))
+    return rows
+
+
+def flag_failures(rows: list) -> list:
+    """The scoring decision, split out so a fixture can pin it: the first mutation
+    battery found a weakening of THIS loop escaped the suite entirely, because the
+    fixtures graded the rows and the run graded the statuses."""
+    return [f"[FAIL] doc command {st}: {doc}:{ln}: {tool} {flag} — {detail}"
+            for doc, ln, tool, flag, st, detail in rows
+            if st in ("unknown-flag", "missing-tool")]
+
+
 def run_audit(root: Path, docs: list, python: str, native: bool = False,
               pio: str = "pio") -> int:
     text_by_doc = {}
@@ -459,6 +553,31 @@ def run_audit(root: Path, docs: list, python: str, native: bool = False,
           f"(reported), {cstat['unparsed']} unparsed, {cstat['no-measure']} unmeasured")
     for t in TOOLS:
         print(f"           {t:26s} exit {measured[t][0]:>2}  measured {measured[t][1]}")
+
+    cited_tools = set()
+    for text in text_by_doc.values():
+        for line in text.splitlines():
+            if QUOTED_RE.search(line):
+                continue      # a quoted plant names nothing real: not a tool citation
+            cited_tools |= set(TOOL_CITE_RE.findall(line))
+    helps = measure_tool_helps(python, cited_tools, root)
+    frows = audit_tool_flags(text_by_doc, helps)
+    fstat = {k: 0 for k in ("ok", "unknown-flag", "missing-tool", "ungradeable",
+                            "foreign", "quoted")}
+    for doc, ln, tool, flag, status, detail in frows:
+        fstat[status] += 1
+    ffails = flag_failures(frows)
+    fails += len(ffails)
+    for line in ffails:
+        print(line)
+    for doc, ln, tool, flag, status, detail in frows:
+        if status == "ungradeable":
+            print(f"[note] flag not gradeable: {doc}:{ln}: {tool} {flag} — {detail}")
+    print(f"[docs_audit] doc commands: {len(cited_tools)} tools cited, flags "
+          f"{fstat['ok']} resolve, {fstat['unknown-flag']} unknown, "
+          f"{fstat['missing-tool']} missing tools, {fstat['ungradeable']} "
+          f"ungradeable (no --help), {fstat['foreign']} another program's, "
+          f"{fstat['quoted']} quoted plants (marked)")
 
     if native:
         per = measure_native_gate(pio, root)
@@ -662,6 +781,56 @@ def selftest() -> int:
         c = grows(f"`pio test -e native -e native_o2` 1284 cases (re-measured {date.today().isoformat()})")
         expect("a gate count dated TODAY is a live claim: it must match today's gate",
               c == [(1284, "fresh-stale")], str(c))
+
+        def frows6(text, helps):
+            return audit_tool_flags({"BENCH.md": text}, helps)
+
+        def frows(text, helps):
+            return [(r[3], r[4]) for r in frows6(text, helps)]
+
+        c = frows("`tools/hw_accept.py --dive-persist --expect-web`",
+                  {"hw_accept": "… --dive-persist … --expect-web …"})
+        expect("a flag the named tool documents is fine",
+               c == [("--dive-persist", "ok"), ("--expect-web", "ok")], str(c))
+
+        c = frows("`tools/hw_accept.py --dive-persist2`",
+                  {"hw_accept": "… --dive-persist …"})
+        expect("a planted flag the tool does NOT take reddens: the runbook lies "
+               "and the operator finds out in the one metal window",
+               c == [("--dive-persist2", "unknown-flag")], str(c))
+
+        c = frows("`tools/hw_accept.py --dive-persist`", {"hw_accept": None})
+        expect("a tool that answers no --help: reported, not graded (never a "
+               "silent pass and never a false red)",
+               c == [("--dive-persist", "ungradeable")], str(c))
+
+        c = frows("`tools/gone_tool.py --x`", {"gone_tool": MISSING})
+        expect("the docs naming a tool that is not on disk reddens, twice over: "
+               "the tool row and the flag it cannot document",
+               c == [("(tool)", "missing-tool"), ("--x", "unknown-flag")], str(c))
+
+        c = frows("`pio run -e esp32 -t upload --upload-port /dev/ttyUSB0` "
+                  "then `tools/port_id.py`", {"port_id": "… --listen …"})
+        expect("another program's flag on the same line is reported as foreign, "
+               "not scored against our tool's help",
+               c == [("--upload-port", "foreign")], str(c))
+
+        c = frows("`tools/hw_accept.py --expext-web` <!-- audit-quoted: planted "                  "typo, mutation witness -->", {"hw_accept": "--dive-persist"})
+        expect("a line MARKED as quoting a broken command is reported, not graded "               "(the alternative is the tool reddening on its own evidence log)",
+               c == [("(line)", "quoted")], str(c))
+
+        c = frows("`tools/hw_accept.py --expext-web` <!-- -->", {"hw_accept": "--x"})
+        expect("a marker that does not say what it is excusing does NOT exempt the "               "line: an empty comment must not become a get-out",
+               c == [("--expext-web", "unknown-flag")], str(c))
+
+        bad = frows6("`tools/hw_accept.py --expext-web`", {"hw_accept": "--dive-persist"})
+        expect("the STATUS becomes a FAIL: a typo'd flag in the runbook reddens "
+               "the run, not just the row (this loop was once untested and a "
+               "weakening of it escaped)", flag_failures(bad) != [], str(bad))
+        good = frows6("`tools/hw_accept.py --dive-persist`",
+                      {"hw_accept": "--dive-persist"})
+        expect("a correct runbook line produces no failure",
+               flag_failures(good) == [], str(good))
 
         c = grows("`pio test -e native -f test_cycleprobe` | exit 0, 16 cases |")
         expect("per-suite claims are not graded by the whole-gate measurement "

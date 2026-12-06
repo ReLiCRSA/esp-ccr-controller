@@ -78,7 +78,11 @@ python3 tools/soak_replay.py <log> --want k=v ...   # soak_replay has no --selft
 python3 tools/docs_audit.py --native  # the docs' own claims on an exit code: every logs/
                                       # citation resolves, every undated --selftest and
                                       # host-gate count is re-measured today (a date only
-                                      # grandfathers if it is older than today)
+                                      # grandfathers if it is older than today), and every
+                                      # --flag the runbook names exists in that tool's --help.
+                                      # A line that QUOTES a deliberately broken command (a
+                                      # mutation witness) needs `<!-- audit-quoted: why -->`
+                                      # or the tool reddens on its own evidence
 pio run -d handset/<name>             # handset/ sketches are their own projects, on purpose
 ```
 

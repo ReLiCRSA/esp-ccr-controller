@@ -4253,8 +4253,8 @@ reported as unparsed for a human, never silently passed.
 First live run (`logs/docs_audit_20261206.log`, **exit 0**): **345 citations resolve, 0 missing, 0
 empty**; 6 command-context (`--log <path>` output examples, reported not graded); selftest counts 5
 match / 0 stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0
-(364/41/143/62/71/7/9/21/30/21/24/15/34 — the last is `docs_audit`'s own fixture count, which grew
-as the mode described next was added). It found three real rot lines on the way and they were fixed,
+(364/41/143/62/71/7/9/21/30/21/24/15/43 — the last is `docs_audit`'s own fixture count, which grew
+with every mode added below). It found three real rot lines on the way and they were fixed,
 not waived: C2's command list cited `soak_logger --selftest` at 25 fixtures — a 2026-11-30-era
 figure, today 41 — the storm section cited `web_storm` at 56 (62 today), and the C3-c 2026-12-03
 fire-witness block's "26 fixtures" is dated as metered that day rather than rewritten. (The same
@@ -4288,7 +4288,44 @@ so the mutant escaped on a vacuous fixture — the same class of hole the anti-v
 in the P4 model). All restores `cmp` byte-identical, selftest 0 failures after each.
 The 23-vs-24 plant caught a blindness the first version had: it let a section dated *today*
 grandfather its own counts — "date the old figure" protects OLD figures, so a date equal to today is
-now a live claim, and that fixture is in the suite. `--selftest`: **34 fixtures, 0 failures, exit 0**.
+now a live claim, and that fixture is in the suite. `--selftest`: **43 fixtures, 0 failures, exit 0**.
+
+**A third graded class: the docs are a runbook, so their command lines have to run.** Every `--flag`
+written next to a `tools/<name>.py` is looked up in that tool's own `--help` (attribution is per line:
+a flag passes if any tool named on that line documents it — deliberately the lenient direction, since
+prose names several tools per line), and every `tools/<name>.py` the docs name has to be on disk.
+Today: **20 tools cited, all present; 111 flags resolve, 0 unknown, 0 ungradeable, 1 foreign, 2
+quoted plants** — the foreign one is pio's own `--upload-port` in an upload line, named as foreign
+rather than skipped silently. This is the pass that says tonight's owed-metal battery is executable as written: every flag
+in it resolves against the tools as they stand now.
+
+It changed one tool on the way. `pulse_witness.py` parses argv by hand and answered `--help` with exit
+2, which left three doc lines that name its flag ungradeable — a hole in the grader, not in the docs —
+so it gained a `--help` block (**exit 0**, usage text, ported before any port is opened), and its
+witness is unchanged: **7 power-gate captures, 4 refused, 3 accepted, 0 failures, exit 0**.
+`upload_gate.py` also answers no `--help` (exit 1); no doc line pairs it with a flag today, so nothing
+went ungradeable, and if one ever does the audit prints that row rather than passing it quietly.
+
+Mutation-checked like the rest. Plants into the REAL tree: the runbook re-typed to
+`tools/hw_accept.py --dive-persist --expext-web` <!-- audit-quoted: planted typo, the mutation witness this section describes --> → **exit 1** naming the line and the flag; the runbook
+naming `tools/bench_divepreview.py --trace` <!-- audit-quoted: planted ghost tool, same witness -->, a tool that is not on disk → **exit 1**, twice over (the
+tool row and the flag it can never document). Grader weakenings, each reddening: unknown flags made
+report-only → exit 1; help text presumed present → the fixture suite dies on the sentinel; the
+missing-tool check ignored → exit 1. All restores `cmp` byte-identical. Two of those were lessons: the
+first battery's unknown-flag weakening **escaped** — the fixtures graded the rows while only the run's
+scoring loop turned a status into a failure, so `flag_failures()` was split out and given its own
+fixture. And building the pass hit a real bug the fixtures now pin: the MISSING sentinel is an
+`object()`, and `object()` is truthy, so the naive "does this tool have help?" filter fed the sentinel
+to `in` and died with a `TypeError`.
+
+The pass then reddened **on its own evidence**: the section describing the planted typo flag names the
+planted typo flag, so the runbook checker scored a quote as a prescription. The fix is an explicit,
+greppable marker — a line carrying `<!-- audit-quoted: <why> -->` is reported as a quoted plant and
+skipped **by this pass only** (citations and counts on that line are still graded), the marker has to
+say what it excuses, and the summary counts the marked lines so the exemption cannot multiply.
+Witnessed in both directions: marker loosened to match any HTML comment → the fixture suite reddens
+(an empty comment must not become a get-out); marker deleted from the evidence line → the live audit
+reddens naming the flag again. Restores byte-identical.
 
 ## 2026-12-06 — the seqlock fence counterfactual gets a model harness, and the host
 ## gate's quoted case count turns out never to have been metered (§1 P4 half closed)

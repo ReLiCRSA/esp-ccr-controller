@@ -244,7 +244,23 @@ def main() -> int:
     return 0 if ok else 1
 
 
+USAGE = """usage: pulse_witness.py [--selftest] [PORT]
+
+  PORT           handset-bridge serial port to witness live (default /dev/ttyACM1;
+                 the S3 bridge answered ACM1 on 2026-11-28, the classic one ttyUSB1)
+  --selftest     no board and no port: grade this tool's own power gate against
+                 captured pre-dive/dive pairs — 7 captures, 4 must refuse and 3
+                 must pass — so a one-sided gate reddens (docs/REVIEW.md §1 P1)
+
+Exits 0 only when a capture pair is witnessed: the pre-dive battery floor and the
+dive's pulse count both hold. A gate that refuses everything exits 2 rather than
+printing a vacuous PASS."""
+
+
 if __name__ == "__main__":
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print(USAGE)
+        sys.exit(0)
     if "--selftest" in sys.argv:
         sys.exit(1 if selftest_power_gate() else 0)
     sys.exit(main())

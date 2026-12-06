@@ -181,8 +181,20 @@ def firmware_fields(main_cpp: str) -> list:
     k = main_cpp.index('"', i + len("Serial.printf(") - 1)
     parts = []
     while True:
-        while k < len(main_cpp) and main_cpp[k] in " \t\r\n":
-            k += 1
+        # whitespace AND comments: an HB format string is written across lines with prose
+        # between the literals (the `stkslot=` tail carries six comment lines). A walker
+        # that stops at the first `/` silently truncates the field list — which is not a
+        # hypothetical: the D3 ring-state patch, which puts a comment right before its
+        # three new fields, walked straight past them on the first version of this tool.
+        while k < len(main_cpp):
+            if main_cpp[k] in " \t\r\n":
+                k += 1
+            elif main_cpp.startswith("//", k):
+                k = main_cpp.index("\n", k)
+            elif main_cpp.startswith("/*", k):
+                k = main_cpp.index("*/", k) + 2
+            else:
+                break
         if k >= len(main_cpp) or main_cpp[k] != '"':
             break
         e = k + 1
@@ -200,9 +212,13 @@ def firmware_fields(main_cpp: str) -> list:
         parts.append("".join(buf))
         k = e + 1
         # the format string ends at the first comma after the last literal
-        rest = main_cpp[k:k + 40]
-        if rest.lstrip().startswith(","):
-            break
+        # NOTE there is no comma between adjacent literals — C concatenates them — so the
+        # chain simply continues while the next non-whitespace, non-comment token is another
+        # quote, and the loop's own `!= '"'` test ends it at the `,`. A first attempt here
+        # looked for that comma and truncated the HB line at its fourth literal; the
+        # fixture below is what makes that visible instead of quiet. (An earlier attempt
+        # also HUNG: a `rest[nl:]` window where nl==0 is the same string, and an auditor
+        # that hangs is worse than one that reports wrong.)
     fmt = "".join(parts)
     order = []
     for m in re.finditer(r"([a-z][a-z0-9]*)=", fmt):
@@ -458,6 +474,17 @@ def selftest() -> int:
     c = check(base, {"x.HB_SPLIT": r"(?:log|surf)skip=(\d+)"})
     expect("and the refusal reaches the exit code",
            any("spells a field name across regex syntax" in f for f in c), str(c)[:200])
+
+    # (8c) the printf walker must not stop at a comment. This is a bug the D3 patch
+    # caught in the tool on the day it was written: with prose between the literals, the
+    # field list silently ended early and the patch's three new fields looked read.
+    fake = ('Serial.printf("HB st=%d a=%u b=%u "' + "\n"
+            '                          // appended later, per the HB rule' + "\n"
+            '                          " c=%u d=%u\\n",' + "\n"
+            '                          1, 2, 3, 4);' + "\n")
+    got = firmware_fields(fake)
+    expect("the printf chain is walked across comment lines, not truncated by them",
+           got == ["st", "a", "b", "c", "d"], str(got))
 
     # (9) optional-group detection, both directions: a field inside `(?:…)?` reads as optional,
     # one outside it does not.

@@ -4339,7 +4339,7 @@ reported as unparsed for a human, never silently passed.
 First live run (`logs/docs_audit_20261206.log`, **exit 0**): **345 citations resolve, 0 missing, 0
 empty**; 6 command-context (`--log <path>` output examples, reported not graded); selftest counts 5
 match / 0 stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0
-(364/46/143/62/71/7/9/21/30/21/24/15/16/43 — the last is `docs_audit`'s own fixture count, which grew
+(364/46/143/62/71/7/9/21/30/21/24/15/17/43 — the last is `docs_audit`'s own fixture count, which grew
 with every mode added below). It found three real rot lines on the way and they were fixed,
 not waived: C2's command list cited `soak_logger --selftest` at 25 fixtures — a 2026-11-30-era
 figure, today 41 — the storm section cited `web_storm` at 56 (62 today), and the C3-c 2026-12-03
@@ -4437,7 +4437,7 @@ The tool grades three things and puts them on an exit code:
    `(?:…)?` group names a field in `ERAS` **with a reason** (**1 row**: `vrail=`, batch E's pair
    removed by the 2026-12-03 fire-witness re-spec).
 
-Live run today: **exit 0**, 36 firmware fields, 14 regexes graded; `tools/hb_contract.py --selftest` **16 fixtures, 0 failures, exit 0** (the count sits on the same line as the tool because the grader of these claims is line-scoped).
+Live run today: **exit 0**, 36 firmware fields, 14 regexes graded; `tools/hb_contract.py --selftest` **17 fixtures, 0 failures, exit 0** (the count sits on the same line as the tool because the grader of these claims is line-scoped).
 
 Plants on the **real sources**, each `applied=` printed, each restore `cmp` byte-identical, nothing
 built or flashed (the soak still owns the console):
@@ -4469,6 +4469,17 @@ field called `skip`, and the tool now refuses with `spells a field name across r
 mirror hazard, `(?:vrail|railstate)=`, hides the other way (a branch never read at all) and no
 checker can see a field its own regex never names: that half stays the reader's own `--selftest`
 witness, said here rather than claimed as covered.
+
+**The checker then caught a bug in itself, on the day the D3 patch came to exist.** The D3 candidate
+appends `surfpend= surfill= surfcomp=` to the HB printf **behind a comment block** — exactly how the
+`stkslot=` tail is already written — and the tool's printf walker stopped at the first `/`, so the
+three new fields were invisible to it and the patch looked clean. Fixed: the walker now skips
+whitespace, `//` and `/* */` between format literals, and a fixture builds that exact shape
+(comment between literals) and requires all four fields back. A first attempt at the fix **hung**:
+the separator handling re-sliced a window where `rest[nl:]` with `nl == 0` is the same string, and an
+auditor that hangs is worse than one that reports wrong, so the loop is written over offsets and the
+fixture that caught the hang stays in the suite. Suite is now 17 fixtures exit 0; the live run is
+unchanged (exit 0, 36 fields).
 
 Not proven by this, and said plainly: it pins **text shapes**, not runtime behaviour — a rename
 carried through the firmware *and* every reader stays green even if the wire's meaning changed; and

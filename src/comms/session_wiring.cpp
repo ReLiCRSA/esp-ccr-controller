@@ -804,6 +804,11 @@ void exportStreamClose(int handle) {
 }
 
 uint32_t surfaceLogCompactions() { return g_surfaceStore.compactions(); }
+// D3's two companions. `pending()` takes the gate's own mutex (held for a copy, never
+// across a store call), and `fillCached()` is a plain read of the cached count — the
+// beat must never be the thing that decides to scan the log.
+uint32_t surfacePendingRecords() { return g_surfGate.pending(); }
+int surfaceRecordsCached() { return g_surfaceStore.fillCached(); }
 
 // ---- dive continuity (H1): the wiring, and nothing else --------------------
 // The record format, the two-slot store logic, the surface-interval rule and the

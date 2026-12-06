@@ -292,6 +292,26 @@ void test_rail_high_with_nothing_commanded_is_a_fault() {
                               "the stuck-high run must restart on any low sample");
 }
 
+// §1 P24 option (iii): the latch's inputs on the wire. The field is the peak of the
+// UNDRIVEN path only — a drive-window peak is normal and would make it useless — and
+// the latch case can now be read off the publish instead of inferred.
+void test_undriven_peak_is_published_and_undriven_only() {
+    Rail r;
+    r.noteUndriven(VRAIL_ADC_FLOOR_MV);
+    TEST_ASSERT_EQUAL_UINT16(VRAIL_ADC_FLOOR_MV, r.undrivenMaxMv());
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);        // this latches stuck-high
+    TEST_ASSERT_TRUE(r.stuckHigh());
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(
+        VRAIL_FIRE_MIN_MV + 10, r.undrivenMaxMv(),
+        "the latch must be able to name the readings behind it");
+    // A drive window at full coil voltage must NOT move it.
+    fireWindow(r, 3000);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(
+        VRAIL_FIRE_MIN_MV + 10, r.undrivenMaxMv(),
+        "the field is the undriven-path peak; drive-window samples stay out of it");
+}
+
 // Above the coil's rating is not "a strong rail": it is a divider that has fallen
 // open, or a supply outside the coil's rating. Derived from the same rated number
 // as the diagnostic band — if anyone hardcodes a ceiling, this reddens.
@@ -575,6 +595,7 @@ int main() {
     RUN_TEST(test_window_with_no_sample_is_blind_not_a_pass);
     RUN_TEST(test_fire_miss_retires_only_after_a_clean_run);
     RUN_TEST(test_rail_high_with_nothing_commanded_is_a_fault);
+    RUN_TEST(test_undriven_peak_is_published_and_undriven_only);
     RUN_TEST(test_overvolt_window_is_a_divider_fault);
     RUN_TEST(test_idle_zero_is_not_a_fault);
     RUN_TEST(test_never_read_refuses_pre_dive_without_alarming_the_diver);

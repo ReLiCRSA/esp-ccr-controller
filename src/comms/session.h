@@ -280,6 +280,8 @@ void exportStreamClose(int handle);
 /// moves records, and a download that spans one would send rows from two
 /// generations of the same file.
 uint32_t surfaceLogCompactions();
+uint32_t surfacePendingRecords();                 // the HB `surfpend=` field: gate depth
+int surfaceRecordsCached();                       // the HB `surfill=` field: -1 = unknown
 
 // ---- dive continuity: carrying a diver's tissues across a power cycle (H1) --
 // Every startDive() used to reset the tissues, so dive 2 an hour after dive 1

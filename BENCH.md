@@ -40,7 +40,7 @@ pio test -e native            # host gate, currently 500 cases (re-measured 2026
                                  # reads of the two Arduino-only call sites. The number
                                  # here had drifted to 448 once — a count copied forward
                                  # instead of re-run, the same failure §1 warns about)
-pio test -e native -e native_o2   # both levels: 1136 cases as re-measured 2026-12-06
+pio test -e native -e native_o2   # both levels: 1146 cases as re-measured 2026-12-06 evening
                                  # (native 568 + native_o2 568). The -O2 env is the
                                  # optimizer gate (platformio.ini's comment carries
                                  # what it has and has not been shown to catch)
@@ -252,7 +252,7 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # a third concurrent stream on purpose and the firmware
                                  # does not count it, so a pairing that reddens it would
                                  # punish the honest answer
-tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 46 fixtures, re-counted 2026-12-06 (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic)
+tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 51 fixtures, re-counted 2026-12-06 evening (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic; the last five are the D3/D4(iii) combo: a ring-state tail folds `surfpend/surfill/surfcomp` to their maxima, a tail-less beat is era — never an invented zero —, the `surfill=-1` sentinel must parse, a `railumax=` tail folds to `max_railumax`, and its own era branch counts pre-field beats)
  tools/.../python tools/soak_replay.py <log> --want k=v …  # grade soak_logger's counters against a REAL capture instead of hand-built fixtures — reads the file as bytes through the tool's own `capture_line`/`classify_line`, prints every counter, exits 1 if a `--want` disagrees. Witnessed both ways: the 2026-11-30 crashed soak replays to boots=1, panic_lines=1, safe_boots=2, 4 attributable I²C faults + 1 core line, `lossy_lines=0` (exit 0 — that zero is §1 P17's finding, the bytes were gone before the file was written), and a wrong `--want safe_boots=1` reddens it (exit 1). No port opened.
 tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation leg, no port:
                                    # the phase table (beats per phase, the block RANGE not
@@ -4125,7 +4125,7 @@ Host witnesses, all re-run on this change (exit codes, not prose):
 
 | check | result |
 |---|---|
-| `pio test -e native -e native_o2` | **exit 0, 1136 cases PASSED** — re-measured 2026-12-06: **native 568, native_o2 568**, 4 of them the new `test_seqlockmodel`. The row's previous figure is a finding of its own, so it stays here dated: as written on 2026-12-05 it claimed **1284 cases PASSED** (1266 at `994025d`; +7 gate cases, +1 probe, +2 rewritten), and neither total reproduces — `pio test -e native` alone measures **564** at `7869755` and **555** at `994025d` in throwaway worktrees, so that chain of quoted totals was arithmetic, never metered |
+| `pio test -e native -e native_o2` | **exit 0, 1146 cases PASSED** — re-measured 2026-12-06 evening, combo aboard: **native 573, native_o2 573** (the day's 568 each + 10 from D2/D3/D4: D2 +2, D4(iii) +2, D4(i) +6), 4 of them the new `test_seqlockmodel`. The row's previous figure is a finding of its own, so it stays here dated: as written on 2026-12-05 it claimed **1284 cases PASSED** (1266 at `994025d`; +7 gate cases, +1 probe, +2 rewritten), and neither total reproduces — `pio test -e native` alone measures **564** at `7869755` and **555** at `994025d` in throwaway worktrees, so that chain of quoted totals was arithmetic, never metered |
 | `pio test -e native -f test_controlplane` | exit 0, **28** cases |
 | `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
 | `pio test -e native -f test_seqlockmodel` | exit 0, **4** cases — new suite, §1 P4's fence counterfactual (see the P4 section below) |
@@ -4218,9 +4218,10 @@ captures**, not fixtures: key removed from `new_stats()` → replay exit 1 with 
 restored → replay **exit 0**. Pass side across eras: the live 2026-12-06 log and the pre-`rblind`
 `logs/soak_20261130_204214.log` both replay exit 0, and the old one still reports the exact shape its
 docstring names (`boots=1 safe_boots=2 panic_lines=1 i2c_fault_lines=4 core_i2c_lines=1 lossy_lines=0`).
-`soak_logger.py --selftest`: **46 fixtures, 0 failures, exit 0** — the five added on 2026-12-06 are
-the CYCLE-tail and cross-slot stack-floor fixtures below, and the gate they pin now includes record
-loss.
+`soak_logger.py --selftest`: **51 fixtures, 0 failures, exit 0** — 46 through that day's five, the
+CYCLE-tail and cross-slot stack-floor fixtures below (and the gate they pin now includes record
+loss); re-counted that same evening at 51 with the D3/D4(iii) combo's surf/railumax folds and era
+branches.
 
 **The soak can now grade record loss (2026-12-06).** Building tonight's grading command exposed a
 hole in the 24 h witness: `HB_CYCLE_RE` (`worst= logskip= surfskip= contskip=`) lived in `hw_accept`

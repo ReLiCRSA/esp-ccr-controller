@@ -24,8 +24,8 @@ those measurements lives in:
 
 ```
 pio run  -e esp32                 # the shipping image (board: esp32dev, espressif32@6.12.0)
-pio test -e native -e native_o2   # host suite, 1136 cases (re-measured 2026-12-06:
-                                 # native 568 + native_o2 568), same sources at -O0 and -O2
+pio test -e native -e native_o2   # host suite, 1146 cases (re-measured 2026-12-06 evening:
+                                 # native 573 + native_o2 573), same sources at -O0 and -O2
 ```
 
 Do **not** run `uploadfs`: the `spiffs` partition holds the dive logs and the

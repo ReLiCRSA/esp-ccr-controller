@@ -763,7 +763,21 @@ static void hudTask(void*) {
                           " cfggen=%u/%u"
                           " railstate=%d"
                           " heap=%lu heapmin=%lu heapbig=%lu expref=%lu expab=%lu"
-                          " rfires=%u rmiss=%u rmax=%u rblind=%u stkslot=%s\n",
+                          " rfires=%u rmiss=%u rmax=%u rblind=%u stkslot=%s"
+                          // D3: the surface ring's state, appended after stkslot= per
+                          // the append-only rule. `surfpend=` is how many verdict
+                          // records are waiting on HudTask, `surfill=` how many readable
+                          // records are on flash (cached: never a scan on the beat),
+                          // `surfcomp=` how many full-ring rewrites this boot has done.
+                          // Together they let a capture witness the condition behind
+                          // section 1 P25 instead of inferring it from a VFS complaint.
+                          " surfpend=%u surfill=%d surfcomp=%u"
+                          // §1 P24 option (iii): the stuck latch's own witness,
+                          // appended per the HB rule. A capture that ever shows
+                          // railstate=4 can now read railumax= and see the readings
+                          // that latched it (or prove they were < 800 mV, which would
+                          // be a firmware bug in the latch itself).
+                          " railumax=%u\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -799,7 +813,10 @@ static void hudTask(void*) {
                           // the HB rule. "none" while nothing has sampled yet
                           // (worstOf leaves the index at 0 with a 0 reading —
                           // printing "sensor" there would be a lie).
-                          (stackFree ? stackwatch::name(stackSlot) : "none"));
+                          (stackFree ? stackwatch::name(stackSlot) : "none"),
+                          comms::surfacePendingRecords(), comms::surfaceRecordsCached(),
+                          comms::surfaceLogCompactions(),
+                          (unsigned)g_rail.undrivenMaxMv());
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {

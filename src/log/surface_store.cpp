@@ -37,6 +37,7 @@ int SurfaceStore::records(uint32_t* seqLo, uint32_t* seqHi) const {
     f.close();
     if (seqLo) *seqLo = a;
     if (seqHi) *seqHi = b;
+    fill_ = n;      // the cache rides this pass: HB's `surfill=` never scans the file
     return n;
 }
 
@@ -107,11 +108,18 @@ bool SurfaceStore::append(logfmt::SurfaceRecord& r) {
     // These brackets separate the three costs on the probe image only; the
     // shipping build compiles them to nothing.
     CYCLEPROBE_ACT("surf:store-count");
+    // D2 (2026-12-06): compactSurface now evicts a BATCH, so at ring-full this
+    // branch runs 1 time in 8 instead of every append; count() still runs every
+    // append. The closure witness is the surf:store-compaction bracket totals
+    // dropping ~8x per append on the same dive battery.
     const int held = count();
     const int drop = logfmt::compactSurface(held, kMaxRecords);
     if (drop > 0) {
         CYCLEPROBE_ACT("surf:store-compaction");
-        if (compact(drop)) compactions_++;
+        if (compact(drop)) {
+            compactions_++;
+            if (fill_ >= 0) fill_ -= drop;   // the rewrite dropped `drop` records
+        }
         else
             Serial.printf("surface: compaction failed, log grows past %d for now\n",
                           kMaxRecords);
@@ -128,6 +136,7 @@ bool SurfaceStore::append(logfmt::SurfaceRecord& r) {
     const bool ok = f.write(buf, sizeof(buf)) == (int)sizeof(buf);
     f.flush();      // per record, as for the dive files: a reset costs this row only
     f.close();
+    if (ok && fill_ >= 0) fill_++;          // and this record is now in it
     CYCLEPROBE_ACT("surf:store-return");
     return ok;
 }

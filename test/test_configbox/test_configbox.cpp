@@ -348,7 +348,10 @@ void test_the_heartbeat_states_the_generation_pair() {
     // vrail=/railstate= were appended after it (append-only, as always) — so
     // this has to reach past one more format segment and two more arguments.
     // If HB grows again and this reddens, grow the window; do not reorder HB.
-    const std::string tail = mainCpp.substr(at, 1700);
+    // Grown again 2026-12-06 for the P24(iii) railumax tail riding past the ring fields.
+    // Grown on 2026-12-06 for the D3 ring-state tail (three fields plus their comment):
+    // the window had to reach three more format segments and three more arguments.
+    const std::string tail = mainCpp.substr(at, 2600);
     TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(tail.c_str(), "ctrl::configGeneration()"),
                                  "HB's published half is not the box's count");
     TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(tail.c_str(), "g_chainCfgGen"),

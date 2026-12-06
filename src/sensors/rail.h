@@ -119,6 +119,8 @@ public:
     void noteUndriven(int adcMilliVolts) {
         if (reads_ < 65535u) ++reads_;
         addSample(adcMilliVolts);
+        if (adcMilliVolts > undrivenMaxMv_)
+            undrivenMaxMv_ = static_cast<uint16_t>(adcMilliVolts);
         if (adcMilliVolts >= VRAIL_FIRE_MIN_MV) {
             if (stuckRun_ < 255) ++stuckRun_;
             if (stuckRun_ >= VRAIL_STUCK_SAMPLES) stuck_ = true;
@@ -141,6 +143,14 @@ public:
     /// published so a probe run can watch the latch APPROACH (P24's decay half
     /// is metered against the sample interval, not the verdict). Read-only.
     uint8_t stuckRuns() const { return stuckRun_; }
+    /// Peak node mV on the UNDRIVEN path since boot — the input that WOULD be
+    /// evidence if stuck_ latches. §1 P24's latch has never been able to witness
+    /// its own cause (the readings that tripped it were never published); this is
+    /// published on HB as `railumax=` so the next latch names itself. Deliberately
+    /// undriven-path only: a drive-window peak of 3000 mV is normal and would make
+    /// the field useless. Reads never go negative on this ADC; the initial 0 means
+    /// "nothing read yet", which witnessed()/state() already report honestly.
+    uint16_t undrivenMaxMv() const { return undrivenMaxMv_; }
     bool overVolts() const { return overVolt_; }
     uint16_t fires() const { return fires_; }      // windows actually judged
     uint16_t fireMisses() const { return misses_; }
@@ -173,6 +183,7 @@ private:
 
     bool windowOpen_ = false;
     uint16_t winMaxMv_ = 0;
+    uint16_t undrivenMaxMv_ = 0;   // HB `railumax=`: peak of noteUndriven() only
     uint8_t winSamples_ = 0;
     uint16_t reads_ = 0;     // any pin read that reached this object, either path
 

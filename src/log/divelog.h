@@ -415,6 +415,18 @@ constexpr size_t SURFACE_RECORD_SIZE = 24;
 // oldest goes first. Full is not an error — see compactSurface.
 constexpr int SURFACE_MAX_RECORDS = 256;
 
+// Records EVICTED per compaction beyond the one that makes room. Owner's D2
+// ruling 2026-12-06 (P25): at ring-full every append rewrote the whole file —
+// a 305-530 ms hold inside the log lock (P25's metal brackets, 2026-12-05) —
+// and the split moved that hold onto HudTask, where it delays the HUD, the
+// web service and ControlTask's zero-wait dive-row retry. Evicting 8 at a
+// time cuts the rewrite to 1-per-8 appends. What batching changes is
+// FREQUENCY, never burst size: each rewrite still rewrites the whole file,
+// so the 300-530 ms class of hold still exists, just 8x less often. Crash
+// safety is unchanged (staging tmp + rename; an interrupted rewrite leaves
+// the old file whole).
+constexpr int SURFACE_COMPACT_SLACK = 8;
+
 // The queue that parks verdict records between "ControlTask decided" and "the
 // store wrote it" (log/surfgate.h). Owner ruling 2026-12-06, on the numbers
 // §1 P25 measured the day before: dive-edge records arrive ~30 ms apart while a
@@ -504,10 +516,12 @@ size_t surfaceCsvLine(char* out, size_t cap, const SurfaceRecord& r);
 bool countsFromFloat(double v, int16_t& out);
 
 // ---- capacity policy (pure, so the host can test the whole of it) ----------
-// Records to drop from the FRONT of the log to make room for one more: 0 while
-// there is space, n - capacity + 1 when full. Oldest-first is the whole policy —
-// the newest record must always survive, because it is the one just measured —
-// and dropping never renumbers anything, so a reader can still see the gap.
+// Records to drop from the FRONT of the log when a new append arrives: 0 while
+// there is space; n - capacity + SURFACE_COMPACT_SLACK when full — the batched
+// eviction the owner ruled (D2) — clamped so at least one record always
+// survives the rewrite. Oldest-first is the whole policy: the newest record
+// must always survive, because it is the one just measured, and dropping never
+// renumbers anything, so a reader can still see the gap.
 int compactSurface(int n, int capacity);
 
 } // namespace logfmt

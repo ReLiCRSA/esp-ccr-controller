@@ -205,6 +205,66 @@ void test_fire_step_refuses_every_way_the_witness_falls_short() {
     }
 }
 
+// ---- §1 P24 option (i), if the owner rules it: the stuck-high HISTORY code (4)
+// alone must not refuse, and the live witness still must. The history latch is the
+// one P24 could not explain; the counters are the part that means something now.
+static void fireStepWithRail(Sequencer& s, Inputs& in, uint8_t railState,
+                             uint16_t pulses, uint16_t windows, uint16_t misses,
+                             uint16_t blind, uint32_t& t) {
+    in.railState = railState;
+    for (int i = 0; i < 15 && s.current() != Step::S_SOLENOID; ++i) s.update(in, t += 100);
+    s.reportFireTest(pulses, windows, misses, blind);
+    s.update(in, t += 100);
+}
+
+void test_stuck_high_history_alone_does_not_refuse() {
+    // The exact P24 shape: the write-once code says the rail was once found at drive
+    // level undriven, and every live reading since has been clean (railstate=0 on all
+    // 10 088 beats of the 2026-12-06 soak). With the fire witness closed, the machine
+    // must be able to dive — a false lock must not outlive its boot.
+    Config c; c.warmupMs = 0; c.vrailSensed = 1;
+    Sequencer s{c};
+    Inputs in = airGood();
+    uint32_t t = 0;
+    s.start(t);
+    fireStepWithRail(s, in, /*railState=*/4, 3, 3, 0, 0, t);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(Status::PASS, s.status(Step::S_SOLENOID),
+                                    "the stuck-high history latch refused a dive whose "
+                                    "live fire witness closed");
+    TEST_ASSERT_FALSE(s.failed());
+}
+
+void test_stuck_high_with_an_unclosed_witness_still_refuses() {
+    // The counter half: a rail that is genuinely wrong NOW shows up as a missed
+    // window in the arithmetic, and the step refuses through THAT, with the history
+    // code present or not.
+    Config c; c.warmupMs = 0; c.vrailSensed = 1;
+    Sequencer s{c};
+    Inputs in = airGood();
+    uint32_t t = 0;
+    s.start(t);
+    fireStepWithRail(s, in, /*railState=*/4, 3, 3, /*misses=*/1, 0, t);
+    TEST_ASSERT_TRUE(s.failed());
+    TEST_ASSERT_EQUAL_UINT8(Status::FAIL, s.status(Step::S_SOLENOID));
+}
+
+void test_the_other_rail_verdict_codes_still_refuse() {
+    // option (i) retires ONE code. Not-sensed (3), fire-miss (1) and over-volt (2)
+    // keep refusing even with a closed pulse/window count — hw_accept grades those
+    // codes and this patch must not move them.
+    const uint8_t codes[] = {1, 2, 3};   // a plain array: the suite does not include <initializer_list>
+    for (uint8_t code : codes) {
+        Config c; c.warmupMs = 0; c.vrailSensed = 1;
+        Sequencer s{c};
+        Inputs in = airGood();
+        uint32_t t = 0;
+        s.start(t);
+        fireStepWithRail(s, in, code, 3, 3, 0, 0, t);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(Status::FAIL, s.status(Step::S_SOLENOID),
+                                        "this rail verdict must keep refusing");
+    }
+}
+
 // A build with the divider not fitted (VRAIL_SENSE=0) cannot ask the rail half at
 // all. It still has to gate on the valve actually firing, and the PASS must be
 // labelled unwitnessed — a PASS that silently means "not measured" is how P9
@@ -810,10 +870,16 @@ void test_sensed_build_refuses_a_rail_that_was_never_measured() {
 // sentences are the console's and the diver's: a fire check that can fail on the
 // valve, the rail or the witness has to name which kind of wrong it found.
 void test_each_rail_fault_refuses_and_names_itself() {
+    // §1 P24 option (i): code 4 (the write-once stuck-high HISTORY latch) is not in
+    // this table any more — with the option ruled, a closed live witness must not be
+    // refused by an unwitnessed history code. Its replacement graded in the three
+    // tests below that word: history alone PASSes, history + an unclosed witness
+    // FAILs, and codes 1/2/3 keep refusing here. Without the ruling this amendment
+    // is exactly the safety-skeleton change that belongs to PLAN.md, not a patch —
+    // which is why this whole change ships as a labelled candidate.
     struct { uint8_t code; const char* sentence; } cases[] = {
         { 1, "coil rail stayed below its pull-in line while the valve was driven" },
         { 2, "coil rail read above this coil's rating: check the divider" },
-        { 4, "coil rail was at drive level with nothing commanded: relay or drive path" },
     };
     for (auto& k : cases) {
         Config c; c.warmupMs = 0; c.vrailSensed = 1;
@@ -875,6 +941,9 @@ int main() {
     RUN_TEST(test_fire_step_passes_on_pulses_plus_the_witness);
     RUN_TEST(test_fire_step_refuses_every_way_the_witness_falls_short);
     RUN_TEST(test_unsensed_build_gates_on_pulses_and_calls_the_pass_unwitnessed);
+    RUN_TEST(test_stuck_high_history_alone_does_not_refuse);
+    RUN_TEST(test_stuck_high_with_an_unclosed_witness_still_refuses);
+    RUN_TEST(test_the_other_rail_verdict_codes_still_refuse);
     RUN_TEST(test_inject_step_verdict_and_its_own_step_number);
     RUN_TEST(test_solenoid_failure_aborts);
     RUN_TEST(test_low_battery_fails_depth_gate_blocks);

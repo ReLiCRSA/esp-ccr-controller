@@ -83,8 +83,20 @@ public:
     /// (web_server.cpp, docs/REVIEW.md §1 P15).
     uint32_t compactions() const { return compactions_; }
 
+    /// Records the last pass over the file counted, maintained through appends and
+    /// compactions so the heartbeat can state the ring's fill WITHOUT a second pass.
+    /// This is deliberately not `count()`: that opens the file and CRCs every record,
+    /// 63-96 ms on a full ring (docs/REVIEW.md section 1 P25's brackets), and the beat
+    /// runs every 5 s. `append()` already calls `count()` for its own overflow decision,
+    /// and the boot banner calls `records()`, so the cache is seeded by passes that
+    /// happen anyway. -1 means "no pass yet" and the heartbeat says nothing rather than
+    /// printing a zero that never was measured. If cache and file ever disagree, the
+    /// boot banner's `surface: N records` line remains the authority.
+    int fillCached() const { return fill_; }
+
 private:
     uint32_t compactions_ = 0;   // successful rewrites, for the streamed reader
+    mutable int fill_ = -1;      // cached readable-record count; -1 = never counted
     static constexpr const char* kPath = "/surface.bin";
     static constexpr const char* kTmpPath = "/surface.tmp";
 

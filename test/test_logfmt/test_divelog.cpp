@@ -841,31 +841,48 @@ void test_surface_counts_refuse_what_they_cannot_hold() {
     TEST_ASSERT_FALSE(logfmt::countsFromFloat(1.0 / 0.0, got));  // inf
 }
 
+void test_compaction_batch_never_empties_the_file() {
+    // The clamp: a small-capacity call must not ask compact() to rewrite the
+    // log down to zero survivors — compact() reads an empty rewrite as
+    // failure (moved == 0) and would let the file grow unbounded. At the real
+    // capacity (256 > SLACK) the clamp never bites; this pins the edge.
+    // At capacity < SLACK the batch over-prunes — it keeps capacity-SLACK
+    // survivors, floored at ONE, whatever the overflow count.
+    TEST_ASSERT_EQUAL(11, compactSurface(12, 4));  // clamped: n-1, one survivor
+    TEST_ASSERT_EQUAL(3, compactSurface(4, 4));    // batch 8 clamped to n-1
+    TEST_ASSERT_EQUAL(0, compactSurface(1, 1));    // nothing to drop: keeps newest
+    TEST_ASSERT_EQUAL(1, compactSurface(2, 2));    // one survivor, never zero
+}
+
 void test_surface_capacity_keeps_the_newest_and_never_renumbers() {
     // Room: rewrite nothing. Rewriting a whole file to add one record is how a
     // log ends up lost when the rewrite is interrupted.
     TEST_ASSERT_EQUAL(0, compactSurface(0, SURFACE_MAX_RECORDS));
     TEST_ASSERT_EQUAL(0, compactSurface(SURFACE_MAX_RECORDS - 1, SURFACE_MAX_RECORDS));
-    // Full: exactly one goes, the oldest.
-    TEST_ASSERT_EQUAL(1, compactSurface(SURFACE_MAX_RECORDS, SURFACE_MAX_RECORDS));
-    // Overflow by k (records written while the rewrite failed): k + 1.
-    TEST_ASSERT_EQUAL(11, compactSurface(SURFACE_MAX_RECORDS + 10, SURFACE_MAX_RECORDS));
+    // Full: the batch goes — SLACK beyond the record that makes room
+    // (owner's D2 ruling 2026-12-06; the previous drop-1 policy is superseded).
+    TEST_ASSERT_EQUAL(SURFACE_COMPACT_SLACK,
+                      compactSurface(SURFACE_MAX_RECORDS, SURFACE_MAX_RECORDS));
+    // Overflow by k (records written while the rewrite failed): k + the batch.
+    TEST_ASSERT_EQUAL(10 + SURFACE_COMPACT_SLACK,
+                      compactSurface(SURFACE_MAX_RECORDS + 10, SURFACE_MAX_RECORDS));
     // A nonsense capacity sheds nothing rather than everything: losing the whole
     // history is worse than one oversized file.
     TEST_ASSERT_EQUAL(0, compactSurface(50, 0));
     TEST_ASSERT_EQUAL(0, compactSurface(50, -1));
 
-    // Applied to a real sequence: the newest survives, the oldest goes, and no
+    // Applied to a real-regime sequence (capacity above the batch, the only
+    // regime the board can reach): the newest survives, the oldest go, and no
     // record is renumbered — a reader can still see the gap in the seq range.
-    constexpr int kN = 10, kCap = 4;
+    constexpr int kN = 20, kCap = 12;             // kCap > SLACK: the real shape
     uint32_t seq[kN];
     for (int i = 0; i < kN; ++i) seq[i] = static_cast<uint32_t>(i + 1);
     const int drop = compactSurface(kN, kCap);
-    TEST_ASSERT_EQUAL(7, drop);
+    TEST_ASSERT_EQUAL(16, drop);                 // kN-kCap + SLACK: the batch
     const int kept = kN - drop;
-    TEST_ASSERT_EQUAL(kCap - 1, kept);          // room for the record being written
-    TEST_ASSERT_EQUAL(8u, seq[drop]);           // oldest kept
-    TEST_ASSERT_EQUAL(10u, seq[kN - 1]);        // newest kept, same number it was born with
+    TEST_ASSERT_EQUAL(kCap - SURFACE_COMPACT_SLACK, kept);  // headroom for 8 more appends
+    TEST_ASSERT_EQUAL(17u, seq[drop]);           // oldest kept
+    TEST_ASSERT_EQUAL(20u, seq[kN - 1]);         // newest kept, same number it was born with
 }
 
 
@@ -1797,6 +1814,7 @@ int main() {
     RUN_TEST(test_surface_counts_round_the_way_the_wire_prints_them);
     RUN_TEST(test_surface_counts_refuse_what_they_cannot_hold);
     RUN_TEST(test_surface_capacity_keeps_the_newest_and_never_renumbers);
+    RUN_TEST(test_compaction_batch_never_empties_the_file);
     RUN_TEST(test_a_row_holds_the_digits_the_wire_gave_for_the_same_sample);
     RUN_TEST(test_the_fill_stores_the_count_the_renderer_prints);
     RUN_TEST(test_the_fill_stores_the_digits_the_wire_prints);

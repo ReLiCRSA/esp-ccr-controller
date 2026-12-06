@@ -111,6 +111,16 @@ HB_STKSLOT_RE = re.compile(r"\bstkslot=(\S+)")
 # soak-gradable on that fact. Cumulative since boot, so the honest fold is the
 # MAXIMUM per boot-window, exactly like `expref=` (the note there).
 HB_CYCLE_RE = re.compile(r"\bworst=(\d+) logskip=(\d+) surfskip=(\d+) contskip=(\d+)\b")
+# The ring-state tail D3 appends after `stkslot=`: how many verdict records are waiting on
+# HudTask, how many readable records are on flash (the store's cached count, so `-1` means
+# "no pass yet"), and how many full-ring compactions this boot has done. Read off the line
+# like the cycle tail, never as an HB_RE group. `hb_surf_lines`/`hb_surf_pre_lines` keep the
+# era split: a beat from an image without the tail is absence, not a zero-queue claim.
+HB_SURF_RE = re.compile(r"\bsurfpend=(\d+) surfill=(-?\d+) surfcomp=(\d+)\b")
+# The P24(iii) rail-input witness at the HB tail: peak node mV on the undriven
+# path since boot. Paired with `railstate=` — a capture showing railstate=4 can
+# read railumax= and judge whether the latch had real evidence.
+HB_RAILU_RE = re.compile(r"\brailumax=(\d+)\b")
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
 
@@ -218,6 +228,18 @@ def new_stats() -> dict:
         # appended the tail yet — a zero read from those is absence, not health.
         "hb_cycle_lines": 0,
         "hb_cycle_pre_lines": 0,
+        # The D3 ring-state tail: queue depth and compactions are the numbers that tell a
+        # soak WHY a record landed late, which until now could only be inferred from a
+        # `surface.tmp` VFS complaint. Maxima, because "how deep did the queue ever get"
+        # and "how many rewrites did this boot need" are the questions asked of them.
+        "hb_surf_lines": 0,
+        "hb_surf_pre_lines": 0,
+        "max_surfpend": 0,
+        "max_surfill": -1,
+        "max_surfcomp": 0,
+        "hb_railu_lines": 0,
+        "hb_railu_pre_lines": 0,
+        "max_railumax": 0,
         "max_worst_ms": 0,        # worst control iteration on the beat
         "max_logskip": 0,         # dive-log rows dropped
         "max_surfskip": 0,        # surface verdict records dropped (§1 P25)
@@ -389,6 +411,26 @@ def apply_hb(m, stats) -> dict:
             stats[key] = max(stats[key], val)
     else:
         stats["hb_cycle_pre_lines"] += 1
+    # Ring state (D3), same era discipline as the two pairs above.
+    surf = HB_SURF_RE.search(m.string)
+    if surf:
+        stats["hb_surf_lines"] += 1
+        pend, fill, comp = (int(surf.group(1)), int(surf.group(2)),
+                            int(surf.group(3)))
+        last["surfpend"], last["surfill"], last["surfcomp"] = pend, fill, comp
+        stats["max_surfpend"] = max(stats["max_surfpend"], pend)
+        stats["max_surfill"] = max(stats["max_surfill"], fill)
+        stats["max_surfcomp"] = max(stats["max_surfcomp"], comp)
+    else:
+        stats["hb_surf_pre_lines"] += 1
+    # Rail-input witness (P24 iii): era split again — beats from an image without
+    # the tail are absence, never a claim that the undriven path was quiet.
+    railu = HB_RAILU_RE.search(m.string)
+    if railu:
+        stats["hb_railu_lines"] += 1
+        stats["max_railumax"] = max(stats["max_railumax"], int(railu.group(1)))
+    else:
+        stats["hb_railu_pre_lines"] += 1
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -628,6 +670,64 @@ def selftest() -> int:
                 fails.append("era line invented a loss counter")
             if st3["stk_floor_min"] is not None or st3["stk_floor_slot"]:
                 fails.append("a beat that never named a holder invented a stack floor")
+
+    # --- the D3 ring-state tail, graded in both directions ----------------------
+    ring_hb = cyc_hb + " surfpend=2 surfill=256 surfcomp=41"
+    st4 = copy.deepcopy(base_stats)
+    fixtures += 1
+    m = HB_RE.match(ring_hb)
+    if not m:
+        fails.append("ring-state tail line did not match HB_RE")
+    else:
+        st4["hb_lines"] += 1
+        apply_hb(m, st4)
+        got = (st4["hb_surf_lines"], st4["max_surfpend"], st4["max_surfill"],
+               st4["max_surfcomp"])
+        if got != (1, 2, 256, 41):
+            fails.append(f"ring tail folded wrong: {got} != (1, 2, 256, 41)")
+        if st4["hb_cycle_lines"] != 1:
+            fails.append("the ring tail broke the cycle fold on the same line")
+    st5 = copy.deepcopy(base_stats)
+    fixtures += 1
+    st5["hb_lines"] += 1
+    apply_hb(HB_RE.match(cyc_hb), st5)
+    if st5["hb_surf_lines"] != 0 or st5["hb_surf_pre_lines"] != 1:
+        fails.append(f"pre-ring-tail line scored as a ring line: "
+                     f"{st5['hb_surf_lines']}/{st5['hb_surf_pre_lines']}")
+    st6 = copy.deepcopy(base_stats)
+    fixtures += 1
+    m = HB_RE.match(cyc_hb + " surfpend=0 surfill=-1 surfcomp=0")
+    if not m:
+        fails.append("surfill=-1 line did not match HB_RE (the sentinel must parse)")
+    else:
+        st6["hb_lines"] += 1
+        apply_hb(m, st6)
+        if st6["max_surfill"] != -1:
+            fails.append(f"the unknown-fill sentinel read as a measurement: "
+                         f"{st6['max_surfill']}")
+
+    # --- the P24(iii) railumax tail, graded in both directions ------------------
+    railu_hb = cyc_hb + " railumax=810"
+    st4 = copy.deepcopy(base_stats)
+    fixtures += 1
+    m = HB_RE.match(railu_hb)
+    if not m:
+        fails.append("railumax tail line did not match HB_RE")
+    else:
+        st4["hb_lines"] += 1
+        apply_hb(m, st4)
+        if (st4["hb_railu_lines"], st4["max_railumax"]) != (1, 810):
+            fails.append(f"railumax folded wrong: {st4['hb_railu_lines']}/"
+                         f"{st4['max_railumax']} != (1, 810)")
+        if st4["hb_cycle_lines"] != 1:
+            fails.append("the railumax tail broke the cycle fold on the same line")
+    st5 = copy.deepcopy(base_stats)
+    fixtures += 1
+    st5["hb_lines"] += 1
+    apply_hb(HB_RE.match(cyc_hb), st5)
+    if st5["hb_railu_lines"] != 0 or st5["hb_railu_pre_lines"] != 1:
+        fails.append(f"pre-railumax line scored as a railumax line: "
+                     f"{st5['hb_railu_lines']}/{st5['hb_railu_pre_lines']}")
 
     # The gate DECISION, graded as a decision: dropping a record is not clean,
     # and a pre-tail capture (no counters at all) still is, because absence is
@@ -1284,6 +1384,13 @@ def main() -> int:
           f"worstmax={stats['max_worst_ms']}ms "
           f"cycle(lines/no-tail)={stats['hb_cycle_lines']}/"
           f"{stats['hb_cycle_pre_lines']} "
+          f"railumax(max)={stats['max_railumax']} "
+          f"railu(lines/no-tail)={stats['hb_railu_lines']}/"
+          f"{stats['hb_railu_pre_lines']} "
+          f"ring(pendingmax/fillmax/compactions)={stats['max_surfpend']}/"
+          f"{stats['max_surfill']}/{stats['max_surfcomp']} "
+          f"ring(lines/no-tail)={stats['hb_surf_lines']}/"
+          f"{stats['hb_surf_pre_lines']} "
           f"stkfloor={stats['stk_floor_min'] if stats['stk_floor_min'] is not None else 'none'}"
           f"{'' if stats['stk_floor_min'] is None else ' B (' + stats['stk_floor_slot'] + ')'} "
           f"bySlot={stats['stk_floor_by_slot']} -> {sum_path}")

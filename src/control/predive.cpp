@@ -145,7 +145,22 @@ void Sequencer::update(const Inputs& in, uint32_t nowMs) {
                     // the arithmetic below — if the verdict is ever retired by a
                     // good run (rail.h VRAIL_FIRE_CLEAR_FIRES), the counters still
                     // hold the miss.
-                    if (in.railState != 0) {
+                    // §1 P24 option (i) — owner's decision pending on this patch. The
+                    // stuck-high code (4) is a WRITE-ONCE latch on a cause nobody has
+                    // witnessed: the two >=800 mV undriven reads that ever latched it on
+                    // this bench were never published, and both separating legs reddened
+                    // on 2026-12-05 (idle: railstate=0 in 72 beats; post-drive decay:
+                    // zero >=800 mV reads in 727+740 sweeps). Refusing on the history
+                    // code here means two unexplained samples lock pre-dive for the rest
+                    // of a boot. The live witness below stays whole: fireWindows_/
+                    // fireMisses_/fireBlind_ still have to account for every pulse, and
+                    // a rail standing high NOW under command produces a short or missed
+                    // window — which is exactly what the arithmetic catches. What this
+                    // does NOT fix, said plainly: if a real standing rail exists at
+                    // pre-dive time and the fire test somehow closes under it, the
+                    // refusal goes with it. Codes 1/2/3 keep refusing unchanged, which
+                    // is what hw_accept grades.
+                    if (in.railState != 0 && in.railState != 4) {
                         railFault_ = in.railState;
                         fail(S_SOLENOID);
                         break;

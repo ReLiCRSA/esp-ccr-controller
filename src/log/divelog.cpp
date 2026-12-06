@@ -833,7 +833,14 @@ size_t surfaceCsvLine(char* out, size_t cap, const SurfaceRecord& r) {
 
 int compactSurface(int n, int capacity) {
     if (capacity <= 0 || n < capacity) return 0;   // room: rewrite nothing
-    return n - capacity + 1;                      // oldest goes first, newest stays
+    // Batched eviction (owner's D2, 2026-12-06): evict SLACK beyond the record
+    // that makes room, so the next SLACK appends ride the cheap no-compaction
+    // path. At the real capacity (256) the clamp below can never bite; it
+    // exists so a small-capacity unit test cannot ask compact() to rewrite the
+    // file down to zero survivors — compact() treats an empty rewrite as a
+    // failure and would then grow the file unbounded.
+    const int drop = n - capacity + SURFACE_COMPACT_SLACK;
+    return drop > n - 1 ? n - 1 : drop;           // oldest go first, newest stays
 }
 
 bool countsFromFloat(double v, int16_t& out) {

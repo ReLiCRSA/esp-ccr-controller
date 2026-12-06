@@ -852,6 +852,23 @@ expab=<aborts>`) so a bench log that never opens a socket still records them. Th
 line stays a debug line per §7
 rule 5 — a handset reads `HEAP,`, a bench reads both, and both come from the one owner.
 
+The surface ring's own state rides the same tail, appended after `stkslot=`:
+`surfpend=<queued>` verdict records waiting for the writer task, `surfill=<records>` readable
+records on the surface file (the store's **cached** count — `-1` until the first pass over the
+file, and never a re-scan on the beat, because a full-ring scan costs 63–96 ms), and
+`surfcomp=<rewrites>` full-ring compactions since boot. They exist so a capture can witness the
+condition behind a late or lost verdict record — a full ring and the rewrite it forces — instead
+of inferring it from a `surface.tmp` VFS complaint. Append-only as always: a client that does not
+know these three ignores them, and `tools/hb_contract.py` refuses a firmware field that no reader
+folds.
+
+The coil rail's latch inputs ride the heartbeat tail too, appended after the surface
+ring fields: `railumax=<mV>` is the highest node reading the controller has ever taken
+while it had **nothing commanded** (drive-window samples never enter it). It exists
+because the write-once stuck-rail latch could never witness its own cause — the readings
+that trip it were never published. Append-only as always: a client that does not know it
+ignores it, and `tools/hb_contract.py` refuses a firmware field that no reader folds.
+
 ## 5. Dive export rows (`LOG EXPORT n`)
 
 One formatter produces these rows in the firmware (`logfmt::snapshotCsvLine` and

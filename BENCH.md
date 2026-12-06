@@ -251,7 +251,7 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # a third concurrent stream on purpose and the firmware
                                  # does not count it, so a pairing that reddens it would
                                  # punish the honest answer
-tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 25 fixtures (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic)
+tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 41 fixtures, re-counted 2026-12-06 (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic)
  tools/.../python tools/soak_replay.py <log> --want k=v …  # grade soak_logger's counters against a REAL capture instead of hand-built fixtures — reads the file as bytes through the tool's own `capture_line`/`classify_line`, prints every counter, exits 1 if a `--want` disagrees. Witnessed both ways: the 2026-11-30 crashed soak replays to boots=1, panic_lines=1, safe_boots=2, 4 attributable I²C faults + 1 core line, `lossy_lines=0` (exit 0 — that zero is §1 P17's finding, the bytes were gone before the file was written), and a wrong `--want safe_boots=1` reddens it (exit 1). No port opened.
 tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation leg, no port:
                                    # the phase table (beats per phase, the block RANGE not
@@ -635,7 +635,7 @@ grade, both tools — the review's §2 row "the stall warning and the stall rebo
 the same number written three times" was closed in `hw_accept.py` on 2026-11-27 and
 `web_storm.py` was found still carrying its own copies a day later (`--max-worst
 default=800` and a hand-typed "measured watchdog expiry 3011..3061 ms" in its own
-failure text). `tools/web_storm.py --selftest` (56 cases, no board) pins that join and
+failure text). `tools/web_storm.py --selftest` (62 cases today, no board) pins that join and
 the request counting; `logs/stormgrade_mutation_20261128.log` names the 34 mutations
 and the case each reddened.
 
@@ -2985,7 +2985,7 @@ now keeps.
       reddened both directions (tail edited out, `railstate=3` beside
       `rfires>0`, `railstate=1` beside `rmiss=0`, `rfires>0` beside `rmax=0`,
       out-of-range 9; `railstate=4` and witnessed-good lines pass);
-      `soak_logger.py --selftest` 26 fixtures 0 failures across BOTH wire
+      `soak_logger.py --selftest` 26 fixtures (as metered 2026-12-03) 0 failures across BOTH wire
       shapes (batch-E pair, no-`vrail=` line with fire tail);
       `soak_replay.py` on the old 24 h capture exit 0 including
       `rail_unseen_lines=17270` — counter keys renamed (`rail_low/high_lines` →
@@ -4234,6 +4234,42 @@ define: the fields that answer it are `stk=` and `stkslot=hud`, third thing to w
 `worst=` and `logskip=`. If it comes back under 512 B, the fix is the same shape as the control-task
 row (raise the stack, one define — and `hud` deserves one, since it now owns store work), not a
 restructuring of the drain.
+
+**The docs' own claims are now graded, not hand-audited: `tools/docs_audit.py`.** The rule "a doc line
+citing `logs/<file>` means that file exists and holds what the line says" had been enforced only by
+the 2026-12-05 hand audit (`logs/docs_audit_20261205.log`); the same day's work then began rotting the
+other half of the rule — a fixture count moved 15 → 18 → 24 across three commits and doc lines kept
+their afternoon's number. The tool grades both halves with an exit code: every `logs/…` citation
+resolves (exact, glued sentence-period, `*` globs, `{2,3}` brace families — every named member must
+exist — `a…i` ranges, bare run stems), and every `--selftest` count **anchored to its tool and not
+dated** equals the number measured today, with each tool's `--selftest` re-run host-side (no port
+opened). A figure earns the grandfather only from a strictly OLDER date (next to the number, or on
+its section heading) or a commit pin — a figure dated *today* is a live claim; REVIEW §3 rounds and
+§5 corrections are snapshot zones by their own preambles. Counts with no unit word ("364 exit 0") are
+reported as unparsed for a human, never silently passed.
+
+First live run (`logs/docs_audit_20261206.log`, **exit 0**): **345 citations resolve, 0 missing, 0
+empty**; 6 command-context (`--log <path>` output examples, reported not graded); counts 5 match / 0
+stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0 (364/41/143/62/71/7/9/21/30/21/24/15/27).
+It found three real rot lines on the way and they were fixed, not waived: C2's command list cited
+`soak_logger --selftest` at 25 fixtures — a 2026-11-30-era figure, today 41 — the storm section cited
+`web_storm` at 56 (62 today), and the C3-c 2026-12-03 fire-witness block's "26 fixtures" is dated as
+metered that day rather than rewritten. (The same list's `hw_accept` 361 survived untouched because
+its own "(re-counted 2026-12-05)" is a dated figure by the rule.) It also surfaced six EMPTY artifacts
+under `logs/` as a hygiene note (the `soak_*_capture.bin` sidecars are empty by design until a panic
+writes bytes; `soak_20261129_200808.log` / `twdt_measure_2.log` / `soak_start_20261205.out` are
+failed-or-superseded starts a human should decide on).
+
+Mutation-checked both directions. Plants into the REAL tree: a citation to a nonexistent artifact —
+named under `logs/` as `docs_audit_planted_ghost_20261206.log` for the plant → **exit 1** naming line
+4078; the day's own gate-table
+row re-cited 24 → 23 fixtures → **exit 1** "cited 23 fixtures — measured 24 today". Grader weakenings:
+exact-named empty accepted → selftest exit 1 (the empty-witness fixture reddens); brace family
+requiring ANY member instead of ALL → exit 1; the same-day rule made unconditional → exit 1 naming
+both today-dated fixtures. All restores `cmp` byte-identical, selftest 0 failures after each.
+The 23-vs-24 plant caught a blindness the first version had: it let a section dated *today*
+grandfather its own counts — "date the old figure" protects OLD figures, so a date equal to today is
+now a live claim, and that fixture is in the suite. `--selftest`: **27 fixtures, 0 failures, exit 0**.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

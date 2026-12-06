@@ -67,10 +67,14 @@ pio run  -e esp32                     # shipping image; upload runs float_audit 
 pio test -e native -e native_o2       # host gate, both optimization levels (case count
                                       # is stated in BENCH.md C2 — re-run it, don't quote it)
 python3 tools/<tool>.py --selftest    # for every tool that has one: hw_accept, soak_logger,
-                                      # soak_replay, web_probe, web_storm, heap_fragment,
+                                      # web_probe, web_storm, heap_fragment,
                                       # pulse_witness, bench_blindhalf_episode,
                                       # bench_bootstack, bench_airpoint_predive,
-                                      # bench_cairclear, bench_cycleprobe
+                                      # bench_cairclear, bench_cycleprobe, celldrift_probe,
+                                      # docs_audit
+python3 tools/soak_replay.py <log> --want k=v ...   # soak_replay has no --selftest:
+                                      # its witness is grading a REAL capture's counters
+                                      # with --want (BENCH.md, 2026-12-06)
 pio run -d handset/<name>             # handset/ sketches are their own projects, on purpose
 ```
 

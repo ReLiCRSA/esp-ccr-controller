@@ -4251,27 +4251,44 @@ its section heading) or a commit pin — a figure dated *today* is a live claim;
 reported as unparsed for a human, never silently passed.
 
 First live run (`logs/docs_audit_20261206.log`, **exit 0**): **345 citations resolve, 0 missing, 0
-empty**; 6 command-context (`--log <path>` output examples, reported not graded); counts 5 match / 0
-stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0 (364/41/143/62/71/7/9/21/30/21/24/15/27).
-It found three real rot lines on the way and they were fixed, not waived: C2's command list cited
-`soak_logger --selftest` at 25 fixtures — a 2026-11-30-era figure, today 41 — the storm section cited
-`web_storm` at 56 (62 today), and the C3-c 2026-12-03 fire-witness block's "26 fixtures" is dated as
-metered that day rather than rewritten. (The same list's `hw_accept` 361 survived untouched because
-its own "(re-counted 2026-12-05)" is a dated figure by the rule.) It also surfaced six EMPTY artifacts
-under `logs/` as a hygiene note (the `soak_*_capture.bin` sidecars are empty by design until a panic
-writes bytes; `soak_20261129_200808.log` / `twdt_measure_2.log` / `soak_start_20261205.out` are
+empty**; 6 command-context (`--log <path>` output examples, reported not graded); selftest counts 5
+match / 0 stale / 25 dated-pinned / 3 unparsed; all thirteen graded tools exit 0
+(364/41/143/62/71/7/9/21/30/21/24/15/34 — the last is `docs_audit`'s own fixture count, which grew
+as the mode described next was added). It found three real rot lines on the way and they were fixed,
+not waived: C2's command list cited `soak_logger --selftest` at 25 fixtures — a 2026-11-30-era
+figure, today 41 — the storm section cited `web_storm` at 56 (62 today), and the C3-c 2026-12-03
+fire-witness block's "26 fixtures" is dated as metered that day rather than rewritten. (The same
+list's `hw_accept` 361 survived untouched because its own "(re-counted 2026-12-05)" is a dated figure
+by the rule.) It also surfaced six EMPTY artifacts under `logs/` as a hygiene note (the
+`soak_*_capture.bin` sidecars are empty by design until a panic writes bytes;
+`soak_20261129_200808.log` / `twdt_measure_2.log` / `soak_start_20261205.out` are
 failed-or-superseded starts a human should decide on).
 
-Mutation-checked both directions. Plants into the REAL tree: a citation to a nonexistent artifact —
-named under `logs/` as `docs_audit_planted_ghost_20261206.log` for the plant → **exit 1** naming line
-4078; the day's own gate-table
-row re-cited 24 → 23 fixtures → **exit 1** "cited 23 fixtures — measured 24 today". Grader weakenings:
-exact-named empty accepted → selftest exit 1 (the empty-witness fixture reddens); brace family
-requiring ANY member instead of ALL → exit 1; the same-day rule made unconditional → exit 1 naming
-both today-dated fixtures. All restores `cmp` byte-identical, selftest 0 failures after each.
+**Added the same day: `--native`.** The count class this first version could not see was the host
+gate's own case count — so the tool now measures `pio test -e native` and `-e native_o2`
+(host-only, exit-graded, ~55 s) and grades every undated host-gate claim beside them, with the same
+provenance rules. Its first `--native` run reddened two more rot lines this section had not touched:
+the BENCH command list claimed 988 cases (a figure written at `2b218f7`) and README's claimed ~1010
+(at `c15a099`), both stale, both carried forward without a re-run
+(measured today: **native 568, native_o2 568**). The log's own rows read **3 match / 0 stale / 5
+dated-pinned**, and the two `pio test` measurements print with exit codes alongside the tools'.
+That pass is what surfaced the P4-section finding that the quoted 1284/1266 totals never reproduced.
+
+Mutation-checked both directions, for both modes. Plants into the REAL tree: a citation to a
+nonexistent artifact — named under `logs/` as `docs_audit_planted_ghost_20261206.log` for the plant →
+**exit 1** naming the line it was planted on; the day's own gate-table row re-cited 24 → 23 fixtures →
+**exit 1** "cited 23 fixtures — measured 24 today"; README's gate claim re-cited 1136 → 1010 →
+**exit 1** "cited 1010 host gate — today: native=568 + native_o2=568, combined 1136 — no match".
+Grader weakenings, each reddening the fixture suite: exact-named empty accepted → exit 1; brace
+family requiring ANY member instead of ALL → exit 1; the same-day rule made unconditional → exit 1
+naming both today-dated fixtures; the gate-count match dropped → exit 1; the gate pass made to
+absorb per-suite `-f` lines → exit 1 (a fixture had to be rewritten for this one to bite: the
+original named `**16** cases`, and the bold markers put the number out of reach of the count pattern,
+so the mutant escaped on a vacuous fixture — the same class of hole the anti-vacuity assertions close
+in the P4 model). All restores `cmp` byte-identical, selftest 0 failures after each.
 The 23-vs-24 plant caught a blindness the first version had: it let a section dated *today*
 grandfather its own counts — "date the old figure" protects OLD figures, so a date equal to today is
-now a live claim, and that fixture is in the suite. `--selftest`: **27 fixtures, 0 failures, exit 0**.
+now a live claim, and that fixture is in the suite. `--selftest`: **34 fixtures, 0 failures, exit 0**.
 
 ## 2026-12-06 — the seqlock fence counterfactual gets a model harness, and the host
 ## gate's quoted case count turns out never to have been metered (§1 P4 half closed)

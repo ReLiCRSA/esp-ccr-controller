@@ -3533,15 +3533,31 @@ def grade_watch(lines, boot_lines=None, cal_lines=None):
                        "the fire tail stops at rmax=: drives the witness never "
                        "looked at are unaccounted again, and the beat cannot "
                        "explain its own pulses/rfires gap (§1 P22)"))
+        # The honest identity, settled by rail.h fireEnd() on 2026-12-06 and
+        # reddened honestly on a REAL capture the same night (the first with
+        # rmiss>0 ever: a relay-open battery, all windows judged, none reaching
+        # the pull-in line): every commanded pulse opens ONE window, which is
+        # either judged (rfires) or blind (rblind) — disjoint halves — while a
+        # miss is a KIND of judged window (rmiss counts INSIDE rfires). The
+        # pre-fix additive form rfires+rmiss+rblind double-counted misses and
+        # charged the bench with a fault its own field table disowns.
         over = [i for i in fire
                 if fire[i][4] is not None
-                and fire[i][0] + fire[i][1] + (fire[i][3] or 0) > fire[i][4]]
-        checks.append((f"pulses= covers rfires+rmiss+rblind "
+                and fire[i][0] + (fire[i][3] or 0) > fire[i][4]]
+        checks.append((f"pulses= covers rfires+rblind "
                        f"({len(over)} impossible lines)",
                        not over,
                        "the rail witnessed more drive windows than the chain ever "
                        "commanded on the same beat: two counters of one event are "
                        "counting different machines"))
+        miss_over = [i for i in fire if fire[i][1] > fire[i][0]]
+        checks.append((f"misses stay inside the judged windows "
+                       f"({len(miss_over)} impossible lines)",
+                       not miss_over,
+                       "rmiss= counts misses AMONG judged windows (rail.h fireEnd: "
+                       "a miss is a judged window that never reached the pull-in "
+                       "line): rmiss above rfires means the two halves of one "
+                       "field disagree about what a window is"))
         blind_unseen = [(rs, i) for rs, i in rail
                         if rs == 3 and i in fire and (fire[i][3] or 0) > 0]
         checks.append((f"not-sensed rail reports no blind windows "
@@ -3676,7 +3692,7 @@ def selftest_control_margin():
         ("the witnessed windows outnumber the commands: 9 windows beside pulses=4",
          [hb(45, 0, 0, rail="railstate=0",
              fire="rfires=9 rmiss=1 rmax=927 rblind=0", pulses=4)],
-         "pulses= covers rfires+rmiss+rblind"),
+         "pulses= covers rfires+rblind"),
         ("blind windows under railstate=3: 'never read' and 'never sampled' cannot both hold",
          [hb(45, 0, 0, rail="railstate=3",
              fire="rfires=0 rmiss=0 rmax=0 rblind=4", pulses=8)],
@@ -3684,6 +3700,17 @@ def selftest_control_margin():
         ("blind windows WITHIN the pulse count: the P22 shape, and it passes",
          [hb(45, 0, 0, rail="railstate=0",
              fire="rfires=6 rmiss=0 rmax=913 rblind=3", pulses=9)], None),
+        # The 2026-12-06 relay-open battery, the shape that exposed the
+        # double-count: every pulse judged, every window a miss, no blind.
+        # Honest arithmetic (pulses >= rfires+rblind, rmiss <= rfires) passes;
+        # the old additive identity reddened it — twice, on real metal.
+        ("relay-open battery: 3 pulses, 3 judged, all missed — honest, passes",
+         [hb(45, 0, 0, rail="railstate=0",
+             fire="rfires=3 rmiss=3 rmax=142 rblind=0", pulses=3)], None),
+        ("more misses than judged windows: rmiss escaping the set it counts",
+         [hb(45, 0, 0, rail="railstate=2",
+             fire="rfires=3 rmiss=5 rmax=142 rblind=0", pulses=4)],
+         "misses stay inside the judged"),
         # §1 P21's residual: stk= is the minimum over all six tasks, so a beat
         # that publishes the number without the holder leaves the floor nameless.
         ("the beat names no holder: stkslot= edited out of the tail",
@@ -3709,8 +3736,8 @@ def selftest_control_margin():
             # (stkslot= presence, its vocabulary join, its arithmetic coherence
             # with u2stk=) and the §1 P25 counter/console pairing row; the "HB
             # reports ... (field=)" checks only appear when a field is missing.
-            checks.append((f"control margin: {name}", len(got) == 18 and not failed,
-                           f"expected the eighteen threshold checks, none failed: "
+            checks.append((f"control margin: {name}", len(got) == 19 and not failed,
+                           f"expected the nineteen threshold checks, none failed: "
                            f"{len(got)} seen, {failed}"))
         else:
             checks.append((f"control margin: {name}",

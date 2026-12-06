@@ -708,9 +708,14 @@ static void hudTask(void*) {
             //             Without this field the beat cannot explain its own
             //             arithmetic — a capture ending `pulses=9 rfires=6 rmiss=0`
             //             has three drives no field accounts for. With it,
-            //             `pulses >= rfires + rmiss + rblind` is an identity a
-            //             bench can grade, and a gap becomes a named quantity
-            //             instead of a discrepancy. Usefulness is an open question
+            //             `pulses >= rfires + rblind` is an identity a bench can
+            //             grade — judged and blind are disjoint halves of every
+            //             commanded window — and `rmiss <= rfires` its companion,
+            //             because a miss is a KIND of judged window (rail.h
+            //             fireEnd). The additive `+rmiss` wording that stood here
+            //             double-counted; it reddened a real relay-open battery
+            //             on 2026-12-06, the first capture ever with rmiss>0, and
+            //             the fault was this comment, not the board. Usefulness is an open question
             //             (owner, 2026-12-04); the accounting is not.
             //
             // docs/REVIEW.md §1 P12, appended after railstate= on 2026-11-29:

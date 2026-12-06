@@ -279,16 +279,28 @@ def grade(ev):
       ev.hb and not no_blind,
       f"{len(no_blind)} beat(s) with rfires= and no rblind=: "
       f"{no_blind[:1]}")
+    # Honest accounting, settled by rail.h fireEnd() and reddened honestly on
+    # REAL metal on 2026-12-06 (the first capture ever with rmiss>0: a
+    # relay-open battery, every window judged, none reaching the pull-in
+    # line). Every commanded pulse opens ONE window: judged (rfires) or blind
+    # (rblind), disjoint halves — so pulses >= rfires + rblind. A miss is a
+    # KIND of judged window (rmiss counts inside rfires), so its companion is
+    # rmiss <= rfires. The pre-fix additive form double-counted misses.
     bad_acct = []
+    miss_over = []
     for l in ev.hb:
         hm = HB_RAIL.search(l)
         if hm and hm.group(6) is not None:
             p, f_, mi, bl = (int(hm.group(1)), int(hm.group(3)),
                              int(hm.group(4)), int(hm.group(6)))
-            if f_ + mi + bl > p:
+            if f_ + bl > p:
                 bad_acct.append((p, f_, mi, bl))
-    g("E and pulses >= rfires + rmiss + rblind on every beat",
+            if mi > f_:
+                miss_over.append((p, f_, mi, bl))
+    g("E and pulses >= rfires + rblind on every beat",
       not bad_acct, f"impossible accounting: {bad_acct[:3]}")
+    g("E and misses stay inside the judged windows on every beat",
+      not miss_over, f"rmiss above rfires: {miss_over[:3]}")
     # Two things the rail witness quietly depends on, metered on this bench on
     # 2026-12-04: the witness brackets the pin level ONCE PER CONTROL CYCLE, so a
     # cycle longer than the pulse can close no window at all (471 ms and 660 ms
@@ -678,7 +690,28 @@ def selftest():
                                   "rfires=9 rmiss=0 rmax=925 rblind=3")
     n = _names(grade(ev))
     expect("more witnessed windows than commanded pulses reddens the accounting row",
-           not n["E and pulses >= rfires + rmiss + rblind on every beat"])
+           not n["E and pulses >= rfires + rblind on every beat"])
+
+    ev = _fixture()
+    # a miss is a KIND of judged window (rail.h fireEnd), so rmiss above rfires
+    # is two halves of one field disagreeing; the honest containment row owns it.
+    ev.hb[16] = ev.hb[16].replace("rfires=4 rmiss=0 rmax=925 rblind=0",
+                                  "rfires=3 rmiss=5 rmax=925 rblind=0")
+    n = _names(grade(ev))
+    expect("more misses than judged windows reddens the containment row",
+           not n["E and misses stay inside the judged windows on every beat"])
+
+    ev = _fixture()
+    # the shape the double-count used to redden on real metal (2026-12-06,
+    # relay-open battery): every pulse judged, all missed, none blind. Honest
+    # arithmetic passes it; the additive identity failed it. Pinned so the
+    # mistake cannot come back through this grader.
+    ev.hb[16] = ev.hb[16].replace("rfires=4 rmiss=0 rmax=925 rblind=0",
+                                  "rfires=4 rmiss=4 rmax=142 rblind=0")
+    n = _names(grade(ev))
+    expect("relay-open honesty (4 pulses, 4 judged, all missed) passes both rows",
+           n["E and pulses >= rfires + rblind on every beat"]
+           and n["E and misses stay inside the judged windows on every beat"])
 
     ev = _fixture()
     # the exact harness bug this leg found: HB's rail tail is the LAST field, so a

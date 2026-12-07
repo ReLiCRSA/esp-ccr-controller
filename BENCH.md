@@ -4905,7 +4905,9 @@ is the first combo soak whose whole window is pack-fed at the moment it starts.
   rblind-nonzero witness stays host-fixture-only; making it non-zero on metal
   is an owner decision (probe-bracket work), not a gap to grind on.
 - **Battery-fed soak RUNNING:** started 17:57:36 from the verify round's fresh
-  boot, soak python **PID 504132** (the wrapper PID lesson re-noted), log
+  boot, soak python **PID 504108** (the recorded 504132 was a wrapper — the
+  lesson bit the same evening it was re-noted; `lsof /dev/ttyUSB0` names the
+  holder), log
   `logs/soak_20261207_175736.log`, first beats clean on pack power (vbat 4.04,
   `batlow=0`), closes ~Dec-08 17:57. Era shape expected: all beats
   `hb_surflo_pre_lines` until `surflo=` is flashed.

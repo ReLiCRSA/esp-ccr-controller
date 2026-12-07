@@ -38,6 +38,11 @@ int SurfaceStore::records(uint32_t* seqLo, uint32_t* seqHi) const {
     if (seqLo) *seqLo = a;
     if (seqHi) *seqHi = b;
     fill_ = n;      // the cache rides this pass: HB's `surfill=` never scans the file
+    // P25 (c): the seq-range cache rides the SAME pass, so no beat ever pays a
+    // second scan for it, and the two caches cannot disagree about which pass
+    // they describe. Empty file clears the knowledge: there is no lowest seq.
+    seqLoKnown_ = (n > 0);
+    if (n > 0) seqLo_ = a;
     return n;
 }
 
@@ -119,6 +124,12 @@ bool SurfaceStore::append(logfmt::SurfaceRecord& r) {
         if (compact(drop)) {
             compactions_++;
             if (fill_ >= 0) fill_ -= drop;   // the rewrite dropped `drop` records
+            // The front of the live range moved up by exactly what was shed:
+            // the file is append-ordered with increasing seq, so the dropped
+            // records are the drop lowest. A failed compaction leaves the file
+            // (and the cache) alone, which is why this sits inside the success
+            // branch next to the fill_ update.
+            if (seqLoKnown_) seqLo_ += static_cast<uint32_t>(drop);
         }
         else
             Serial.printf("surface: compaction failed, log grows past %d for now\n",

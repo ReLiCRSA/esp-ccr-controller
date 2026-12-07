@@ -121,6 +121,12 @@ HB_SURF_RE = re.compile(r"\bsurfpend=(\d+) surfill=(-?\d+) surfcomp=(\d+)\b")
 # path since boot. Paired with `railstate=` — a capture showing railstate=4 can
 # read railumax= and judge whether the latch had real evidence.
 HB_RAILU_RE = re.compile(r"\brailumax=(\d+)\b")
+# P25 (c)'s seq-range half, ruled 2026-12-07: the lowest sequence still readable
+# on flash. Paired with surfill= (the count) it states the live seq range on
+# every beat — the file is append-ordered and contiguous, so hi = lo + fill - 1.
+# -1 = "no pass over the file yet": the tail is PRESENT, the measurement is not,
+# and the fold keeps those facts apart.
+HB_SURFLO_RE = re.compile(r"\bsurflo=(-?\d+)\b")
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
 
@@ -240,6 +246,13 @@ def new_stats() -> dict:
         "hb_railu_lines": 0,
         "hb_railu_pre_lines": 0,
         "max_railumax": 0,
+        # surflo= (P25 c): min/max of the live range's bottom across the capture.
+        # min = oldest seq still readable anywhere in the window; max = how far
+        # the floor was pushed (batches evict, reboots keep the file's counter).
+        "hb_surflo_lines": 0,
+        "hb_surflo_pre_lines": 0,
+        "min_surflo": None,
+        "max_surflo": None,
         "max_worst_ms": 0,        # worst control iteration on the beat
         "max_logskip": 0,         # dive-log rows dropped
         "max_surfskip": 0,        # surface verdict records dropped (§1 P25)
@@ -431,6 +444,21 @@ def apply_hb(m, stats) -> dict:
         stats["max_railumax"] = max(stats["max_railumax"], int(railu.group(1)))
     else:
         stats["hb_railu_pre_lines"] += 1
+    # surflo= (P25 c): era discipline identical to the two tails above. The
+    # sentinel -1 scores the line as HAS the tail but contributes no range —
+    # counting it as seq -1 would invent a bottom that was never measured.
+    surflo = HB_SURFLO_RE.search(m.string)
+    if surflo:
+        stats["hb_surflo_lines"] += 1
+        lo = int(surflo.group(1))
+        last["surflo"] = lo
+        if lo >= 0:
+            stats["min_surflo"] = lo if stats["min_surflo"] is None else min(
+                stats["min_surflo"], lo)
+            stats["max_surflo"] = lo if stats["max_surflo"] is None else max(
+                stats["max_surflo"], lo)
+    else:
+        stats["hb_surflo_pre_lines"] += 1
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -728,6 +756,50 @@ def selftest() -> int:
     if st5["hb_railu_lines"] != 0 or st5["hb_railu_pre_lines"] != 1:
         fails.append(f"pre-railumax line scored as a railumax line: "
                      f"{st5['hb_railu_lines']}/{st5['hb_railu_pre_lines']}")
+
+    # --- the P25(c) surflo tail, graded in both directions ----------------------
+    # The full current tail in one line, because that is the shape the 2026-12-07
+    # firmware actually prints: the ring fields, then railumax, then surflo.
+    surflo_hb = (cyc_hb + " surfpend=2 surfill=256 surfcomp=41 railumax=810"
+                 " surflo=1042")
+    st4 = copy.deepcopy(base_stats)
+    fixtures += 1
+    m = HB_RE.match(surflo_hb)
+    if not m:
+        fails.append("surflo tail line did not match HB_RE")
+    else:
+        st4["hb_lines"] += 1
+        apply_hb(m, st4)
+        got = (st4["hb_surflo_lines"], st4["min_surflo"], st4["max_surflo"])
+        if got != (1, 1042, 1042):
+            fails.append(f"surflo folded wrong: {got} != (1, 1042, 1042)")
+        if (st4["hb_railu_lines"], st4["max_railumax"]) != (1, 810):
+            fails.append("the surflo tail broke the railumax fold on the same line")
+    # era: a line with the ring tail but no surflo is an OLDER image, not a
+    # controller whose ring bottom is unknown — absence and sentinel differ.
+    st5 = copy.deepcopy(base_stats)
+    fixtures += 1
+    st5["hb_lines"] += 1
+    apply_hb(HB_RE.match(cyc_hb + " surfpend=2 surfill=256 surfcomp=41"), st5)
+    if st5["hb_surflo_lines"] != 0 or st5["hb_surflo_pre_lines"] != 1:
+        fails.append(f"pre-surflo line scored as a surflo line: "
+                     f"{st5['hb_surflo_lines']}/{st5['hb_surflo_pre_lines']}")
+    if st5["min_surflo"] is not None or st5["max_surflo"] is not None:
+        fails.append("a beat that never had the tail invented a seq floor")
+    # sentinel: the tail is present but unmeasured — a line, never a range.
+    st6 = copy.deepcopy(base_stats)
+    fixtures += 1
+    m = HB_RE.match(cyc_hb + " railumax=0 surflo=-1")
+    if not m:
+        fails.append("surflo=-1 line did not match HB_RE (the sentinel must parse)")
+    else:
+        st6["hb_lines"] += 1
+        apply_hb(m, st6)
+        if st6["hb_surflo_lines"] != 1:
+            fails.append("the sentinel line did not count as having the tail")
+        if st6["min_surflo"] is not None or st6["max_surflo"] is not None:
+            fails.append(f"the unknown-seq sentinel read as a measurement: "
+                         f"{st6['min_surflo']}/{st6['max_surflo']}")
 
     # The gate DECISION, graded as a decision: dropping a record is not clean,
     # and a pre-tail capture (no counters at all) still is, because absence is
@@ -1391,6 +1463,9 @@ def main() -> int:
           f"{stats['max_surfill']}/{stats['max_surfcomp']} "
           f"ring(lines/no-tail)={stats['hb_surf_lines']}/"
           f"{stats['hb_surf_pre_lines']} "
+          f"surflo(min/max)={stats['min_surflo']}/{stats['max_surflo']} "
+          f"surflo(lines/no-tail)={stats['hb_surflo_lines']}/"
+          f"{stats['hb_surflo_pre_lines']} "
           f"stkfloor={stats['stk_floor_min'] if stats['stk_floor_min'] is not None else 'none'}"
           f"{'' if stats['stk_floor_min'] is None else ' B (' + stats['stk_floor_slot'] + ')'} "
           f"bySlot={stats['stk_floor_by_slot']} -> {sum_path}")

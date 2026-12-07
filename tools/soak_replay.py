@@ -134,7 +134,9 @@ def main() -> int:
             # as a zero-claim — same rule as the cycle tail above.
             "max_railumax", "hb_railu_lines", "hb_railu_pre_lines",
             "max_surfpend", "max_surfill", "max_surfcomp",
-            "hb_surf_lines", "hb_surf_pre_lines")
+            "hb_surf_lines", "hb_surf_pre_lines",
+            "hb_surflo_lines", "hb_surflo_pre_lines",
+            "min_surflo", "max_surflo")
     for k in keys:
         print(f"  {k:16s} {stats[k]}")
     print(f"  i2c keys         {stats['i2c_faults']}")

@@ -94,9 +94,21 @@ public:
     /// boot banner's `surface: N records` line remains the authority.
     int fillCached() const { return fill_; }
 
+    /// Lowest live sequence among the readable records, riding the same passes
+    /// as fillCached() and maintained the same way (records() seeds it, a
+    /// successful compaction advances it by the batch it dropped, appends leave
+    /// it alone). This is the seq-range half of section 1 P25's closure item
+    /// (c), ruled 2026-12-07: the boot banner states the shed at boot, but only
+    /// a live beat can say what the ring holds RIGHT NOW. -1 means "no pass
+    /// yet" — same honesty rule as fillCached(). SEQ_MAX is 24-bit, so the
+    /// int32 return carries any real value.
+    int seqLoCached() const { return seqLoKnown_ ? static_cast<int>(seqLo_) : -1; }
+
 private:
     uint32_t compactions_ = 0;   // successful rewrites, for the streamed reader
     mutable int fill_ = -1;      // cached readable-record count; -1 = never counted
+    mutable uint32_t seqLo_ = 0;         // cached lowest live seq, once seeded
+    mutable bool seqLoKnown_ = false;    // seed state, mirrors fill_ >= 0
     static constexpr const char* kPath = "/surface.bin";
     static constexpr const char* kTmpPath = "/surface.tmp";
 

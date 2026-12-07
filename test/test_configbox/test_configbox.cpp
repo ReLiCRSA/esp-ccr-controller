@@ -373,6 +373,32 @@ void test_the_heartbeat_states_the_generation_pair() {
                              "cfggen= is not appended after contskip=: HB fields are append-only");
 }
 
+void test_the_ring_state_tail_is_appended_in_order() {
+    // HB's ring/rail tail is the append-only rule in its purest form: each field
+    // was added by a separate ruling (D3 2026-12-06, P24(iii) 2026-12-06, P25(c)
+    // 2026-12-07) and the readers anchor on the runs between them. If anyone
+    // reorders this tail, soak_logger's era splits start calling new images
+    // "pre-tail" and the capture reads as explained instead of as broken.
+    const std::string mainCpp = stripComments(readFile("src/main.cpp"));
+    const size_t hb = mainCpp.find("HB st=");
+    TEST_ASSERT_TRUE(hb != std::string::npos);
+    const std::string fmt = mainCpp.substr(hb, mainCpp.find("\\n", hb) - hb);
+    const size_t stkslot = fmt.find("stkslot="), pend = fmt.find("surfpend=");
+    const size_t fill = fmt.find("surfill="), comp = fmt.find("surfcomp=");
+    const size_t railu = fmt.find("railumax="), lo = fmt.find("surflo=");
+    TEST_ASSERT_TRUE_MESSAGE(
+        stkslot != std::string::npos && pend > stkslot && fill > pend &&
+        comp > fill && railu > comp && lo > railu,
+        "the HB ring/rail tail was reordered: stkslot=..surfpend=..surfill=.."
+        "surfcomp=..railumax=..surflo= is the published order");
+    // The published order is only honest if the beat actually fills surflo= from
+    // the store's cached low seq — not from a fresh scan (the beat must never
+    // scan the log: that is P25's whole cost story) and not from hi or fill.
+    const size_t arg = mainCpp.find("surfaceSeqLoCached()");
+    TEST_ASSERT_TRUE_MESSAGE(arg != std::string::npos,
+                             "HB's surflo= is no longer fed by the store's cache");
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_nothing_published_leaves_the_callers_value_alone);
@@ -384,5 +410,6 @@ int main() {
     RUN_TEST(test_a_reader_can_say_which_generation_it_holds);
     RUN_TEST(test_only_the_boot_and_the_settings_path_publish);
     RUN_TEST(test_the_heartbeat_states_the_generation_pair);
+    RUN_TEST(test_the_ring_state_tail_is_appended_in_order);
     return UNITY_END();
 }

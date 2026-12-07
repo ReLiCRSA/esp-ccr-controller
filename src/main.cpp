@@ -777,7 +777,14 @@ static void hudTask(void*) {
                           // railstate=4 can now read railumax= and see the readings
                           // that latched it (or prove they were < 800 mV, which would
                           // be a firmware bug in the latch itself).
-                          " railumax=%u\n",
+                          " railumax=%u"
+                          // §1 P25 closure item (c), seq-range half, ruled 2026-12-07:
+                          // `surflo=` is the lowest sequence still readable on flash,
+                          // so a live capture sees the ring's seq range beat by beat
+                          // instead of only at boot. -1 = no pass over the file yet;
+                          // the cache rides passes the firmware already makes (see
+                          // SurfaceStore::seqLoCached). Appended last, per the rule.
+                          " surflo=%d\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -816,7 +823,8 @@ static void hudTask(void*) {
                           (stackFree ? stackwatch::name(stackSlot) : "none"),
                           comms::surfacePendingRecords(), comms::surfaceRecordsCached(),
                           comms::surfaceLogCompactions(),
-                          (unsigned)g_rail.undrivenMaxMv());
+                          (unsigned)g_rail.undrivenMaxMv(),
+                          (int)comms::surfaceSeqLoCached());
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {

@@ -869,6 +869,17 @@ because the write-once stuck-rail latch could never witness its own cause — th
 that trip it were never published. Append-only as always: a client that does not know it
 ignores it, and `tools/hb_contract.py` refuses a firmware field that no reader folds.
 
+The surface ring's sequence range completes the tail, appended after `railumax=`:
+`surflo=<seq>` is the lowest sequence still readable on the surface file, so a live
+capture sees the ring's seq range beat by beat — with `surfill=` (the count) it gives
+the whole live range, since the file is append-ordered and contiguous — instead of
+only at boot, where the boot banner states the shed. `-1` means no pass over the file
+yet: the tail is present, the measurement is not, and readers keep those facts apart.
+The value rides the store's cache, seeded and maintained by passes the firmware already
+makes — never a scan on the beat. Ruled 2026-12-07 as the seq-range half of the P25
+closure item (c); captures from images flashed before that date simply have no tail
+here, and the era counters report that as absence, not as a zero-claim.
+
 ## 5. Dive export rows (`LOG EXPORT n`)
 
 One formatter produces these rows in the firmware (`logfmt::snapshotCsvLine` and

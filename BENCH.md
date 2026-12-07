@@ -40,7 +40,7 @@ pio test -e native            # host gate, currently 500 cases (re-measured 2026
                                  # reads of the two Arduino-only call sites. The number
                                  # here had drifted to 448 once — a count copied forward
                                  # instead of re-run, the same failure §1 warns about)
-pio test -e native -e native_o2   # both levels: 1146 cases as re-measured 2026-12-06 evening
+pio test -e native -e native_o2   # both levels: 1148 cases as re-measured 2026-12-07 morning
                                  # (native 568 + native_o2 568). The -O2 env is the
                                  # optimizer gate (platformio.ini's comment carries
                                  # what it has and has not been shown to catch)
@@ -252,7 +252,7 @@ tools/.../python tools/web_storm.py --selftest  # the storm's own verdicts, no b
                                  # a third concurrent stream on purpose and the firmware
                                  # does not count it, so a pairing that reddens it would
                                  # punish the honest answer
-tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 51 fixtures, re-counted 2026-12-06 evening (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic; the last five are the D3/D4(iii) combo: a ring-state tail folds `surfpend/surfill/surfcomp` to their maxima, a tail-less beat is era — never an invented zero —, the `surfill=-1` sentinel must parse, a `railumax=` tail folds to `max_railumax`, and its own era branch counts pre-field beats)
+tools/.../python tools/soak_logger.py --selftest  # the soak's HB counting — per-railstate counters and the straddled-reflash behaviour — no port opened, safe beside a live bench: 54 fixtures, re-counted 2026-12-07 morning (four are the §1 P12 heap tail: a tail folded into the stats, a lower sample carrying `expref=2`, a line where `heapmin` is momentarily ABOVE `heap` reported as it arrived, and a pre-P12 line that clears the heap keys without resetting the soak's own minimum; three are §1 P15's: a beat carrying `expab=`, a pre-P15 beat that must NOT get an invented zero, and the summary sentence for streams cut after their 200; six are §1 P10's: the two attributable `I2C FAULT bus=… addr=… op=…` lines from the 2026-11-29 metal witness counted to 4 under `bus/op/addr` keys, the core's own `requestFrom(): … Error -1` line matching ONLY its separate counter (a core complaint with no attributable sentence names a Wire user outside the two transports), and three near-misses — lowercase address, stripped field, an HB line — refused; the last eight are §1 P17's: a line with 0xFF/0x80 bytes is reported lossy, already-decoded mojibake is NOT lossy and keeps nothing (which is why re-reading an old soak log for a register dump is hopeless), `sidecar_bytes` hands over the raw bytes verbatim and hands over NOTHING for a clean line, the panic's first line raises `panic_lines` and joins the exit gate, and an intentional `abort()` from the twdt probe builds does NOT count as a panic; five are the D3/D4(iii) combo: a ring-state tail folds `surfpend/surfill/surfcomp` to their maxima, a tail-less beat is era — never an invented zero —, the `surfill=-1` sentinel must parse, a `railumax=` tail folds to `max_railumax`, and its own era branch counts pre-field beats; the last three are P25(c)'s surflo: the full current tail folds the seq floor into `min/max_surflo`, an era line (ring tail, no surflo) must invent no floor, and the `surflo=-1` sentinel counts as a line with the tail but as NO range)
  tools/.../python tools/soak_replay.py <log> --want k=v …  # grade soak_logger's counters against a REAL capture instead of hand-built fixtures — reads the file as bytes through the tool's own `capture_line`/`classify_line`, prints every counter, exits 1 if a `--want` disagrees. Witnessed both ways: the 2026-11-30 crashed soak replays to boots=1, panic_lines=1, safe_boots=2, 4 attributable I²C faults + 1 core line, `lossy_lines=0` (exit 0 — that zero is §1 P17's finding, the bytes were gone before the file was written), and a wrong `--want safe_boots=1` reddens it (exit 1). No port opened.
 tools/.../python tools/heap_fragment.py --selftest  # the §1 P13 fragmentation leg, no port:
                                    # the phase table (beats per phase, the block RANGE not
@@ -4776,6 +4776,57 @@ claimed **~1010 cases**, both undated, both stale. Both now carry today's measur
       (`logs/soak_20261206_225332.log`, 24 h, closes ~Dec-07 22:53), first beats
       already carry the four new fields; `soak_logger`'s 51-fixture fold will
       grade `max_railumax` / surf fills / `railstate` tallies at the close.
+
+## 2026-12-07 morning — P25(c)'s seq-range half gets ruled and lands host-side (`surflo=`), no flash touched
+
+Owner ruled the open menu the night before (full record: `docs/REVIEW.md` §1 P25 row,
+PLAN.md "Decisions locked"): the seq-range half of P25's closure item (c) is approved
+and **queued** — one HB field does not earn its own flash cycle. Landed host-side on
+`a4c6e52` + this commit, console untouched (the 24 h soak holds it):
+
+- **Firmware (source only, NOT flashed)**: `surflo=` — lowest live seq on the surface
+  file — appended after `railumax=`, per the append-only rule. Fed by
+  `SurfaceStore::seqLoCached()`: a cache seeded by `records()` (the SAME pass that
+  seeds `fill_`) and advanced by the compaction success branch (`seqLo_ += drop`,
+  beside the existing `fill_ -= drop`), so the beat never scans the file — P25's whole
+  cost story (63–96 ms full-ring scans) stays respected. `-1` = "no pass yet", the
+  same honesty sentinel as `surfill=`.
+- **Native pin**: `test_the_ring_state_tail_is_appended_in_order` (test_configbox) —
+  pins the published tail order `stkslot= surfpend= surfill= surfcomp= railumax=
+  surflo=` and that `surflo=` is fed by `surfaceSeqLoCached()`, not a fresh scan.
+  Gate re-measured: **`pio test -e native -e native_o2` exit 0, 1148 cases**
+  (574+574, each env +1). `pio run -e esp32` exit 0 (build only — no upload, no flash).
+- **Readers**: `soak_logger.HB_SURFLO_RE` + fold (`hb_surflo_lines` era split,
+  `min_surflo`/`max_surflo`, sentinel `-1` counts as a line but NEVER a range);
+  `soak_replay` prints the new keys. `hb_contract` auto-discovers the regex:
+  **17 reader regexes over 41 firmware fields, exit 0**; `--selftest` 17 fixtures exit 0.
+- **soak_logger `--selftest`: 54 fixtures, exit 0** — the three new ones: full current
+  tail folds `min/max_surflo=(1042,1042)` without breaking the railumax fold on the
+  same line; a ring-tail line WITHOUT `surflo=` is era, and must invent no floor; the
+  `surflo=-1` sentinel parses, counts as a tail line, and yields no range.
+- **Mutation witness, both directions** (snapshot restore, not git — an uncommitted
+  baseline must never be restored with `git checkout`, which reddened this session's
+  own first attempt by reverting the un-landed fold): (A) regex token broken
+  (`surf1o=`) → `applied=A`, selftest **exit 1, 2 failure(s)** — the fold going
+  silently blind reddens; (B) false-pass direction — `min_surflo` default `None`→`0` →
+  `applied=B`, selftest **exit 1** with the named sentences "a beat that never had
+  the tail invented a seq floor" and "the unknown-seq sentinel read as a measurement:
+  0/None"; both restores **byte-identical** (md5 `b0bf9e56…4c95`) and the clean run
+  back at exit 0.
+- **Era regression, live and old**: replaying the RUNNING soak
+  (`logs/soak_20261206_225332.log`, ~9.5 h in) with tonight's close bounds still
+  **exit 0** — every one of its 6507 beats reads `hb_surflo_pre_lines` (absence, not
+  a zero-claim: the flashed image predates the field), `min/max_surflo=None`, and the
+  era capture `logs/soak_20261130_204214.log` still grades exit 0.
+- `docs_audit --native` exit 0 after the count updates (wire: 0 breaks).
+
+**Still not proven**: no metal has ever printed `surflo=` — the flashed image predates
+it, and the flash is the owner's next-batch decision. When it ships, the field's first
+live witness is the same replay path that graded tonight's era shape (the era counters
+are exactly what distinguishes "image without the field" from "field saying unknown").
+Host-side maintenance claims ride that flash too: the `seqLo_ += drop` step assumes the
+file's append order (true by construction in `append()`), and only a post-flash capture
+can show cache and boot banner agreeing on a ring that compacted mid-boot.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

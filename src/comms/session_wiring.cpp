@@ -809,6 +809,10 @@ uint32_t surfaceLogCompactions() { return g_surfaceStore.compactions(); }
 // beat must never be the thing that decides to scan the log.
 uint32_t surfacePendingRecords() { return g_surfGate.pending(); }
 int surfaceRecordsCached() { return g_surfaceStore.fillCached(); }
+// P25 (c) seq-range half, ruled 2026-12-07: the HB `surflo=` field. Plain read
+// of a cache that rides passes which happen anyway — the beat must never be the
+// thing that decides to scan the log, same rule as the two lines above.
+int surfaceSeqLoCached() { return g_surfaceStore.seqLoCached(); }
 
 // ---- dive continuity (H1): the wiring, and nothing else --------------------
 // The record format, the two-slot store logic, the surface-interval rule and the

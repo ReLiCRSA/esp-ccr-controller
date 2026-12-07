@@ -4828,6 +4828,50 @@ Host-side maintenance claims ride that flash too: the `seqLo_ += drop` step assu
 file's append order (true by construction in `append()`), and only a post-flash capture
 can show cache and boot banner agreeing on a ring that compacted mid-boot.
 
+## 2026-12-07 afternoon — the soak is cut for bench work, a plug transient reddens the rail bound, P17 closes at 66.2 clean h and P27 is filed
+
+The owner fitted and then handled the battery pack mid-soak (supply → pack), and
+ruled to stop the 24 h watch, settle the docs, and restart. Order of operations,
+all graded:
+
+- **Stopped clean.** `kill -INT 376074` hit the wrapper; `lsof` showed the real
+  python at **376076** still holding the log and the port — SIGTERM there, logger
+  gone, `lsof /dev/ttyUSB*` empty. Final beat `17:03:24`; run length **18 h 09 min
+  52 s** (started 22:53:32). A kill that "exits" a PID while a child still holds the
+  port is why the lsof check is part of the stop, not optional.
+- **Grades on the cut capture** (`logs/soak_20261206_225332.log`, final file):
+  the full close bounds **exit 1** — the only FAIL named `max_railumax = 834,
+  wanted at most 799` — while the P17-class claims (0 boots / 0 fatal / 0 panic /
+  0 gaps over 13 068 beats) grade **exit 0**. The red is the grader refusing the
+  easy false pass, exactly as designed, and it stays red in any replay of that
+  boot: `railumax=` is a **per-boot peak**, so 834 persists in the counter until
+  the next boot. Only the board rebooting (the legs below start with one) resets it.
+- **The 834 mV sighting, named where it belongs — §1 P24's entry, not P17's.**
+  One undriven sample over the 800 mV pull-in line at beat 16:56:43; the beat
+  neighborhood brackets the cause: pack fitted 16:40:28 (`batlow=0`, vbat 4.05),
+  out again across 16:56:03–48 (vbat 1.18), back at 16:56:53–58 (3.57→3.98 V) —
+  owner handling the connector, confirmed. `VRAIL_STUCK_SAMPLES=2` requires
+  *consecutive* over-line samples, `railstate=0` held across all 13 068 beats:
+  first metal witness that the latch design shrugs off a connector transient.
+- **P17 CLOSED, named non-reproduction (owner's ruling the same afternoon):**
+  clean idle watch re-measured from the captures before citing —
+  `soak_20261201_171147` 24.00 h / 17 270 beats, `soak_20261205_210353` 24.00 h /
+  17 264 beats, `soak_20261206_225332` 18 h 10 (cut by bench work, P17 claims
+  exit 0 the day it stopped) = **66.2 h**, ~7 calendar days, several build
+  lineages, zero repeats; address permanently unknown (three reasons in the
+  entry); the retention defect filed as **P27** (open, per owner ruling — the
+  UART-dump probe env offered and declined). The close text states plainly that
+  it claims no cause and that `panic_lines` re-opens the class on any repeat.
+- **Still to run tonight, on a fresh boot:** release battery re-run on the healthy
+  pack, P24 repro-attempt leg (release image — the shipping build already samples
+  undriven at 1 Hz and publishes `railumax=`), the rblind-nonzero witness, then a
+  fresh 24 h soak **on the battery**, closing tomorrow evening.
+
+**Still not proven after this round:** the repro leg's outcome (the 2026-12-05
+latch stays the only one until the hunt says otherwise), and whether a soak on
+battery power behaves identically to the supply-fed runs — tomorrow's fresh 24 h
+is the first combo soak whose whole window is pack-fed at the moment it starts.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

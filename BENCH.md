@@ -4130,7 +4130,7 @@ Host witnesses, all re-run on this change (exit codes, not prose):
 | `pio test -e native -f test_cycleprobe` | exit 0, **16** cases |
 | `pio test -e native -f test_seqlockmodel` | exit 0, **4** cases — new suite, §1 P4's fence counterfactual (see the P4 section below) |
 | `pio run -e esp32` / `pio run -e esp32_cycleprobe` | both **exit 0** — build only, **no upload**: the 24 h soak (`logs/soak_20261205_210353.log`, started 21:03) owns `/dev/ttyUSB0` |
-| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 372 cases** — re-measured 2026-12-06 late night (366 + 3 batch-floor persistence fixtures + 3 multi-batch fixtures pinning the `k` schedule where one batch cannot reach) |
+| `~/.platformio/penv/bin/python tools/hw_accept.py --selftest` | **exit 0, 372 cases** — re-measured 2026-12-07 evening (count unchanged since 2026-12-06 late night: 366 + 3 batch-floor persistence fixtures + 3 multi-batch fixtures pinning the `k` schedule where one batch cannot reach) |
 | `~/.platformio/penv/bin/python tools/bench_cycleprobe.py --selftest` | **exit 0, 24 fixtures** (15 at `994025d`, 18 after the cross-task rule) |
 | `tools/bench_cycleprobe.py logs/cycleprobe_20261204_run5.log` | **exit 0, 10 checks, 0 failures** — the pre-split witness still grades green after the grader grew the cross-task rule (9 checks before it) |
 | `cat logs/accept_20261205_205246_console.log logs/accept_20261205_205246_watch.log \| tools/bench_cycleprobe.py` | **exit 0, 10 checks, 0 failures**, and the summary now publishes `foreign tags refused = 0 over 0 iteration(s)` for a pre-split capture |

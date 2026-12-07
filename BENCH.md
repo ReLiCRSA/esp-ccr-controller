@@ -4872,6 +4872,44 @@ latch stays the only one until the hunt says otherwise), and whether a soak on
 battery power behaves identically to the supply-fed runs — tomorrow's fresh 24 h
 is the first combo soak whose whole window is pack-fed at the moment it starts.
 
+## 2026-12-07 evening — battery re-check ×2 green, the P24 repro hunt runs bounded, the rblind seed leg lands at zero, and a battery-fed soak takes over
+
+- **Release battery re-check, twice:** the canonical C2 battery
+  (`--expect-web --handset /dev/ttyACM1 --cal-air --warmup-gate --predive
+  --dive-persist`) exit **0, 0 failures**, 1 not witnessed (the named
+  warm-up-refusal half) — at 17:21 and again at ~17:36, both on the fitted pack
+  (vbat 4.04–4.06, `batlow=0`). The D2 batch contract is visible on the wire in
+  the persistence check: ring at its documented floor **249 records**, "1
+  compaction batch(es) of slack=8 evict 8".
+- **P24 repro-attempt, release image (no probe flash): no reproduction, bounded.**
+  Three short predive rounds (`hw_accept --handset … --predive`, each a fresh
+  boot + 6 commanded fires + ~100 s watch; verdicts captured to files):
+  `railstate=0` on every one of 61 beats across the three watches, per round
+  `rfires=6 rmiss=0 rblind=0`, drive peaks 901–916 mV, undriven `railumax`
+  plateau **142 mV** — with the pack healthy, the post-drive ≥800 mV undriven
+  dwell the 2026-12-05 latch requires is not reachable on this bench. The hunt
+  is honest-but-bounded: the rig cannot re-create that sighting's conditions,
+  and the Dec-05 latch remains the only one. The 17:32 round's **10 unnamed
+  failures** did not reproduce in three same-invocation rounds; its verdict
+  names were destroyed by a `tail -2` in my own loop (artifacts kept:
+  `logs/accept_20261207_173238_*`; its handset log shows the matrix's own
+  dive-window ERR burst — the §5 pre-emption shape — as the plausible but
+  unnamed neighborhood).
+- **rblind seed leg, restored after:** `SET INJ_PULSE_MS=50` (read-back
+  confirmed, `OK SAFETY`) → three predive rounds → **`rblind=0` in all three
+  watches, 9/9 windows witnessed** → `SET INJ_PULSE_MS=300` (read-back) → verify
+  round exit 0. The mechanism explains the zero: `rail.h` opens the window at
+  the fused drive level and closes it at the next task pass, sampling on every
+  later pass — a shorter pulse does NOT shorten the window, so blind windows
+  are structurally unreachable through pulse width on the release image. The
+  rblind-nonzero witness stays host-fixture-only; making it non-zero on metal
+  is an owner decision (probe-bracket work), not a gap to grind on.
+- **Battery-fed soak RUNNING:** started 17:57:36 from the verify round's fresh
+  boot, soak python **PID 504132** (the wrapper PID lesson re-noted), log
+  `logs/soak_20261207_175736.log`, first beats clean on pack power (vbat 4.04,
+  `batlow=0`), closes ~Dec-08 17:57. Era shape expected: all beats
+  `hb_surflo_pre_lines` until `surflo=` is flashed.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

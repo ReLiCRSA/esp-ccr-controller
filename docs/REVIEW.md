@@ -2627,6 +2627,19 @@ device-only code (`#ifdef CYCLEPROBE`), so its behavior is witnessed only by the
 `CYCLEPROBE-FOREIGN` lines in a future probe capture — there is no host stand-in for
 `xTaskGetCurrentTaskHandle()`.
 
+**2026-12-07 evening, on metal: the lost-window shape is not merely unobserved —
+it is structurally unreachable through pulse width on the release image.** The
+owner queued a deliberate `rblind>0` leg: `SET INJ_PULSE_MS=50` (read-back
+confirmed), three predive rounds, then restore to 300 and a verify pass — all
+exit 0. Result: `rblind=0` in every watch, 9/9 drive windows witnessed. The
+mechanism in `rail.h` explains it: the window opens at the fused drive level and
+closes only at the next task pass after the pin drops, sampling every pass in
+between — shortening the pulse shortens nothing about the window. So a non-zero
+`rblind` on metal requires a window that closes *between* task passes, which the
+release-image control path does not produce at any SETtable width; the witness
+stays host-fixture-only unless the owner rules a probe-bracket leg to force the
+shape. This narrows what "still unobserved" means; it does not close it.
+
 ### P23 — the `CELL DRIFT` this bench has been showing is a units error: the collapse gate divided by the control cycle, not by the sample interval (2026-12-04, closed on metal)
 
 **What the operator saw.** On STANDBY, depth 0.15 m, loop unmodified, no gas touched: the
@@ -2883,6 +2896,18 @@ claims graded **exit 0**, which is the grader refusing the easy false pass, work
 as designed; and the owed repro-attempt leg now runs on the release image (the
 shipping build already samples undriven at 1 Hz and publishes the field — no probe
 flash needed).
+
+**2026-12-07 evening — the repro-attempt leg ran, on the release image, and the
+latch did not reproduce — within a stated bound.** Three short predive rounds
+(each a fresh boot, 6 commanded fires, ~100 s watch): `railstate=0` on all 61
+beats, per round `rfires=6 rmiss=0 rblind=0`, drive peaks 901–916 mV, undriven
+`railumax` plateau 142 mV. With the pack healthy the post-drive ≥800 mV undriven
+dwell the Dec-05 latch needs is unreachable on this rig — the hunt is honest but
+bench-bounded, and the 2026-12-05 latch remains the only sighting this hardware
+has produced. The battery-fed 24 h soak running from 17:57 extends the passive
+watch on the same field (its close automation names the rule: an over-bound
+`railumax` without owner bench handling is a genuine P24 sighting, named with
+its own beat).
 
 ### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open: holder measured; (a)+(b) ruled 2026-12-06 and **metal-witnessed the same night** — the split's battery rows read loss-green (thin: 24 beats), and D2's drop-8 batch was seen on metal exactly as ruled (one batch for six appends, fill 256→254; the retention cost, a floor of capacity−slack+1, is now encoded in the persistence witness); (c) **partially landed** as D3's `surfpend=/surfill=/surfcomp=` fields — the seq-range half ruled approved 2026-12-07 and landed host-side as `surflo=`; its metal witness rides the next flash)
 

@@ -30,6 +30,7 @@ host suites `test/test_proto/`, `test/test_uartlink/`, `test/test_session/`.
 | Wiring | handset RXD ← GPIO17, handset TXD → GPIO16, **common ground mandatory** |
 | Framing | plain text, one command or one record per line; `\n` or `\r` (or both) terminate |
 | Uplink limit | **max 64 characters** per command line. The 65th answers `ERR line too long` (at most one per 2 s) and the **whole line is then discarded**, terminator included: neither its tail nor its truncated prefix is ever executed. Keep commands ≤64 chars — the library refuses longer ones before they reach the wire |
+| Uplink rate | **max 3 commands/s sustained, burst 10** (token bucket). Over the limit a command is **dropped unexecuted** — it never reaches the command router; the first drop of each 2 s answers `ERR rate limit`, later drops in that window are silent. See the rule block under the line limit |
 | Downlink size | every downlink line fits in **1024 bytes**; clients should buffer ≥1024 |
 | Auth / handshake | none on UART. The link is passive: the controller starts pushing telemetry immediately and forever |
 
@@ -92,6 +93,22 @@ A line longer than `proto::MAX_LINE` (64 characters) is **dropped whole**:
 
 Both transports take that verdict, so an over-long send gets the same answer over
 UART2 and over `/ws` (verified: `web_probe.py` compares them byte for byte).
+
+**Command rate limit (P28, ruled 2026-12-08).** The controller enforces a token
+bucket on the handset link: capacity **10 commands**, refilled at **3 commands/s**.
+
+* A command that arrives with no credit is **dropped without executing** — it
+  never reaches the command router, the dive-log store, or flash.
+* The **first** drop in any 2 s window answers `ERR rate limit`; further drops in
+  the same window are **silent**. As with the line limit, the rate limit gates
+  the *message*, never the verdict: a suppressed refusal is still refused.
+* Ten commands in one instant are legal (key-burst headroom); after that the
+  sustained 3/s applies. Idling banks nothing beyond the burst.
+* The number sits above the handset's real envelope (human cadence, low
+  single-digit Hz at worst) and at the metered jam bracket: a same-day ladder
+  (BENCH.md, 2026-12-08) survived 2 Hz and jammed the bridge task at 4 Hz,
+  twice, ~4 s in. A stream past the limit is out-of-spec **by construction** —
+  the bridge no longer has to survive it.
 
 **What this replaced, and why the rule is now strict.** Until 2026-11-24 the UART
 task handled overflow as it happened rather than at the terminator: it reset the

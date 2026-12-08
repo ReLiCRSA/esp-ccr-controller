@@ -333,4 +333,41 @@ LineReader::Out LineReader::push(int c, uint32_t nowMs) {
     return Out::NOTHING;
 }
 
+// ---- uplink command-rate gate ----------------------------------------------
+//
+// What a broken implementation does differently, kept honest the same way the
+// overflow rule above is: a stream at the limit must ALL execute (a gate that
+// drops in-spec traffic is a new denial of the diver's commands), a sustained
+// over-limit stream must lose exactly the excess (not the whole session), and
+// the notice must not become its own reply storm. The bucket is plain credit
+// arithmetic in ms, unsigned-diff safe across a millis() wrap, and it never
+// banks more than the burst capacity — idling for an hour must not fund a
+// flood.
+CommandRateGate::Verdict CommandRateGate::admit(uint32_t nowMs) {
+    constexpr uint32_t kPeriod = periodMs();          // 333 ms per token at 3/s
+    constexpr uint32_t kCap = kBurst * kPeriod;       // max banked credit
+
+    creditMs_ += (nowMs - lastMs_);                   // wrap-safe refill
+    lastMs_ = nowMs;
+    if (creditMs_ > kCap) creditMs_ = kCap;           // never bank past burst
+
+    if (creditMs_ >= kPeriod) {
+        creditMs_ -= kPeriod;
+        return Verdict::EXECUTE;
+    }
+
+    // Over the limit: the command is dropped UNEXECUTED either way; only the
+    // notice is rate limited (same rule, same reason, as the overflow ERR).
+    if (!haveNoticeAt_ || nowMs - noticeAt_ >= kNoticeGapMs) {
+        haveNoticeAt_ = true;
+        noticeAt_ = nowMs;
+        const size_t n = formatErr("rate limit", notice_, sizeof(notice_));
+        if (n) {
+            notice_[n] = '\0';
+            return Verdict::DROP_NOTICE;
+        }
+    }
+    return Verdict::DROP;
+}
+
 } // namespace proto

@@ -122,6 +122,58 @@ private:
     uint32_t errAt_ = 0;
 };
 
+// ---- uplink command-rate gate (P28, owner ruling 2026-12-08) ---------------
+// The handset bridge task runs every command INLINE (uart2_task.cpp) and feeds
+// its watchdog once per pump, so a command stream faster than the bridge can
+// digest it is not "slow" — it is the shape that starves the task past its
+// TWDT budget. Measured the same night (rate-ladder, logs/p28_ladder_
+// 20261208_*): `LOG LIST` at 2 Hz survived a whole dive; 4 Hz jammed `uart2`
+// twice, ~4 s into the flood, into SAFE. The owner's ruling: publish a
+// sustained command limit and enforce it, so a flood beyond human handset
+// cadence ("low single-digit Hz at worst") is out-of-spec BY CONSTRUCTION —
+// refused before it reaches the router, not survived by the bridge.
+//
+// The rule: a token bucket, capacity kBurst, refilled at one token per
+// 1000/kSustainedPerS ms. Over the limit a command is DROPPED UNEXECUTED;
+// the first drop of each kNoticeGapMs window answers `ERR rate limit`, later
+// drops in the same window are silent — the same gates-the-text-never-the-
+// recovery shape as the line overflow above, and for the same reason: an
+// unlimited error reply stream is itself a load on the task being protected.
+//
+// What the gate does NOT claim: it does not make a single mistimed command
+// cheap. The P28 mechanism (an inline command blocking on the log-store door)
+// stays attributed-not-proven there; the gate removes the sustained-flood
+// side of the story, which is what was ruled out of spec.
+class CommandRateGate {
+public:
+    enum class Verdict : uint8_t { EXECUTE, DROP, DROP_NOTICE };
+
+    /// One call per fully assembled uplink line. `nowMs` is the CALLER's
+    /// clock (millis() on the board); all arithmetic is unsigned-diff, so a
+    /// millis() wrap is a non-event.
+    Verdict admit(uint32_t nowMs);
+
+    /// Valid after DROP_NOTICE; the same `ERR ...\n` shape formatErr gives.
+    const char* notice() const { return notice_; }
+
+    // Judged constants, provenance in the comment above and in the P28 entry:
+    // 3/s sits above the handset's real envelope and below the metered jam
+    // bracket (2 Hz survived, 4 Hz jammed); 10 covers a fast key burst without
+    // letting a burst fund a flood; the notice gap matches the overflow rule's.
+    static constexpr uint32_t kSustainedPerS = 3;
+    static constexpr uint32_t kBurst = 10;
+    static constexpr uint32_t kNoticeGapMs = 2000;
+
+private:
+    static constexpr uint32_t periodMs() { return 1000u / kSustainedPerS; }  // 333
+
+    uint32_t creditMs_ = kBurst * periodMs();   // start with a full bucket
+    uint32_t lastMs_ = 0;                       // first refill is capped anyway
+    bool haveNoticeAt_ = false;
+    uint32_t noticeAt_ = 0;
+    char notice_[32] = {0};
+};
+
 // ---- downlink formatters: return length written, 0 on overflow ----
 struct Telemetry {
     float depthM;

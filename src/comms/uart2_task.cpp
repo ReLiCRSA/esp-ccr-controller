@@ -9,7 +9,9 @@
 //
 // Hang rules for this task: the read never blocks past the stream timeout, an
 // overlong burst gets one ERR and its whole line is dropped (no echo storm, no
-// unbounded buffer, no truncated command executed), and the watchdog is fed
+// unbounded buffer, no truncated command executed), the published command-rate
+// limit (proto::CommandRateGate, P28 ruling 2026-12-08) drops over-limit
+// commands before they reach the router, and the watchdog is fed
 // once per pump. One command does not return from a pump in bounded time:
 // `LOG EXPORT` streams the whole dive through the sink below, so the link feeds
 // from inside that row loop as each row reaches the wire (review M-1,
@@ -56,6 +58,9 @@ void uart2Task(void*) {
     }
 
     proto::LineReader rx;
+    proto::CommandRateGate rxGate;   // P28 ruling 2026-12-08: the published
+                                     // command-rate limit, enforced here before
+                                     // the line can reach the router at all
 
     for (;;) {
         while (Serial2.available()) {
@@ -66,7 +71,21 @@ void uart2Task(void*) {
             // router. See PLAN 16 and test_uart_proto's overflow cases.
             switch (rx.push(c, millis())) {
                 case proto::LineReader::Out::LINE:
-                    session().handleLine(rx.line(), millis(), sinkWrite, nullptr);
+                    // Rate verdict first, host-tested in test_rategate: an
+                    // over-limit command is dropped UNEXECUTED — it never
+                    // reaches the router, the store door, or the flash. The
+                    // notice is the first drop of each 2 s window only.
+                    switch (rxGate.admit(millis())) {
+                        case proto::CommandRateGate::Verdict::EXECUTE:
+                            session().handleLine(rx.line(), millis(), sinkWrite, nullptr);
+                            break;
+                        case proto::CommandRateGate::Verdict::DROP_NOTICE:
+                            Serial2.print(rxGate.notice());
+                            break;
+                        case proto::CommandRateGate::Verdict::DROP:
+                        default:
+                            break;
+                    }
                     break;
                 case proto::LineReader::Out::TOO_LONG:
                     Serial2.print(rx.errText());

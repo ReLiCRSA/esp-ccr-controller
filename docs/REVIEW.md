@@ -3276,7 +3276,7 @@ before the coredump config takes effect at boot.
 
 ---
 
-### P28 — a legal-rate handset command flood starves the `uart2` bridge task's watchdog, and TASK_WDT takes the board down mid-dive into SAFE (2026-12-08, open)
+### P28 — a legal-rate handset command flood starves the `uart2` bridge task's watchdog, and TASK_WDT takes the board down mid-dive into SAFE (2026-12-08, closed same night: owner-ratified feed fix + published rate limit, both metal-witnessed)
 
 **What happened.** During a P25 stress-leg attempt (scratch driver, not a repo
 tool): the leg opened both ports at 20:20:0x, `DIVE START` was accepted
@@ -3429,14 +3429,35 @@ one watchdog budget expressed in `LOG LIST`s.** The gate correctly refuses
 SUSTAINED floods — it simply never got the chance before a burst-sized batch
 ate the budget.
 
-**Open as a decision, not a measurement (owner's call, queued 2026-12-08
-late):** make the bridge feed the WDT **between commands inside the drain
-loop** — the exact pattern review M-1 already approved for `LOG EXPORT`'s row
-loop (`util/wdtfeed.h`) — so intake backlog costs latency, never a life; a
-truly hung single call still dies to the WDT by design. Alternatives on the
-table: shrink the burst to ~3, or move command execution off the WDT task
-entirely. Nothing firmware-side was touched beyond the gate pending that
-call; the 3 cmd/s + notice rule and the published contract stay as landed.
+**Owner ruled the fix the same night ("drain-loop feed") and it landed, and
+the metal re-run closed the loop.** `util::wdtFeed()` now runs in the drain
+loop **after each completed command line** (`uart2_task.cpp`) — M-1's rule:
+a feed after finished work is evidence; a command wedged inside one call
+still never feeds and still dies to the WDT into SAFE. Anchor: `test_rategate`
+grades the feed **positionally on effective (non-comment) lines** — the first
+version of that anchor was itself caught being weak by its own mutation
+(feed commented out, suite stayed green: a substring find matched the
+*comment*), rewritten line-level, then the same mutation reddened it by name.
+Host gate **1168/1168** both levels (counted 2026-12-08). Re-driving the
+**exact leg that had gone red** (`logs/p28_gate_20261208_224648_*`): 320
+`LOG LIST` flood inside a dive — **no WDT, no crash** (the gated-but-unfed
+image died at command ~11–13), `worst=46` ms, `logskip/surfskip/contskip` all
+0 through the flood, dive closed after it, HB `st=0`. That leg still reported
+zero named refusals — which exposed a bench-path fact: **the handset wire is
+through the bridge MCU** (ttyACM1 is an ESP32-S3 relay, not a bare tap), and
+under heavy inline digesting the parsed arrival rate at the controller sits
+near the gate's own ceiling, camouflaging the flood at the gate. Probing the
+gate directly with cheap commands on the same boot (`GET SP2` at 8 Hz, 240 in
+34 s, `logs/p28_gateprobe_20261208_225748_handset.log`, probe exit 0, counts
+identical across two runs minutes apart): **14 named `ERR rate limit`**,
+first refusal ~2–3 s into the flood — burst-10 + 3/s refill arithmetic —
+notice cadence ≈ 1/2 s, the excess answered nothing
+(99 answers + 14 notices of 240 sent). So both rules now hold witnessed on
+metal, each on its own axis: **the per-command feed retires the crash shape;
+the gate retires sustained floods by name before they reach the router** —
+and the heavy-flood zero-refusal is explained, not waved away. P28's crash
+has now been reproduced on the pre-fix image 3× and survived the identical
+drive on the fixed image.
 
 ---
 
@@ -3501,7 +3522,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open, ruled 2026-12-06**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | owner ruled (a) a 2–3 slot queue and (b) the LittleFS commit off ControlTask; **implemented host-side 2026-12-06**: `src/log/surfgate.h` (post on ControlTask, drain on HudTask, `SURFACE_PENDING_SLOTS=3`, oldest dies and is **named**, `BUSY` requeues uncounted, `FAILED` drops and counts), `SURFACE_DRAIN_BUDGET_MS=100`, the ControlTask retry deleted, the dive closer draining on the command task, and `hw_accept` grading the counter↔named-loss **pairing**. Witnessed so far: native+native_o2 **1284 exit 0**, `hw_accept --selftest` **364 exit 0**, `bench_cycleprobe --selftest` **24 exit 0** (incl. the `--expect-split` bounds mode), both device builds exit 0, eight mutants reddened with byte-identical restores. **Not yet on metal** (the 24 h soak owns the console), and the split's own new risk — `logskip=` while HudTask holds the log lock — was metered **thin** 2026-12-06 night: the split battery's 24 beats all read `logskip=surfskip=contskip=0` (first green on a dive-creating capture); full dive-row-contention metering stays owed. (c) publish ring fill/`seq`-range/compactions: fill/pending/compactions landed as D3 2026-12-06; the seq-range half ruled approved 2026-12-07, landed host-side as `surflo=` (HB tail, cached — never a beat scan), metal witness rides the next flash | §1 P25 |
 | **P26** (2026-12-06) | the bench's rail identity `pulses >= rfires+rmiss+rblind` double-counted `rmiss` — `rail.h fireEnd()` counts a miss *inside* `rfires` — and reddened 4 honest beats in each of two starved-rail batteries | **closed same night:** identity corrected to `pulses >= rfires+rblind` + `rmiss <= rfires` in both graders and the firmware comment; +2 fixtures each, mutations both directions (`applied=` lines), restores byte-identical; `hw_accept --selftest` 366 fixtures exit 0; the same captures replay 0 failures; the 2026-12-04 "impossible beat" verdict corrected — that beat was always honest | §1 P26 |
 | **P27** (2026-12-07, corrected 2026-12-08) | retention of a flash coredump across WDT-class resets — **corrected by a pre-upload read:** the class splits. The `task_wdt` **abort** class DOES write: tonight's reproduction crash left an intact core named to the flashed app (`fc661f8536954f94`), decoded **exit 0** with full symbols via same-directory ELF rebuild of `2e92077` (`logs/coredump_preupload_20261208*`) — the first clean decode on this board, and it is what attributes §1 P28 | **open, narrowed:** only the `TG0WDT_SYS_RESET` class (P17's actual 2026-11-30 crash) still leaves no bytes — for that class the declined UART-dump probe env remains the only lever; older reads stand as read (partition held the foreign build `8ac1bbe4…` through 2026-12-06, exit-1 SHA-guard refusals); same-directory-rebuild rule now in BENCH so decodes don't re-derive it | §1 P27 |
-| **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog at dive edges under command load — on the OLD image (6.7 incident, 4 Hz×2) **and on the gated image** (8 Hz flood, jam with zero refusals); the rate-ladder bracketed the old-image threshold at 2–4 cmd/s (6/8 Hz arms VOID, corrected) | **open, mechanism attributed and corrected the same night:** decoded core-dumps (P27's correction) name the flash-cache handshake; probes then showed the shape is the **pump batch** — once-per-pump feeds + an unbounded drain loop; single commands at the dive edge ×3 clean (exit 0); the gate (bucket 10, 3/s, wired, published, host 1166/1166, mutations incl. UNWIRED) refuses sustained floods but the jam landed inside its own burst allowance — 10 heavy cmds ≈ one WDT budget; **owner decision queued:** feed the WDT between commands in the drain loop (the M-1 `wdtfeed` pattern), shrink the burst, or move command exec off the WDT task | §1 P28 |
+| **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog at dive edges under command load — on the OLD image (6.7 incident, 4 Hz×2) **and on the gated image** (8 Hz flood, jam with zero refusals); the rate-ladder bracketed the old-image threshold at 2–4 cmd/s (6/8 Hz arms VOID, corrected) | **closed, owner-ratified fix witnessed on metal:** the crash shape is the **pump batch** (once-per-pump feeds + unbounded drain; the dumps caught a flash handshake mid-batch, not one 3 s call — single commands ×3 clean, exit 0). Fix: `util::wdtFeed()` after each completed command line (M-1 rule, positional anchor on effective lines, mutation-self-caught); the gate (bucket 10, 3/s, notice 1/2 s, published) refuses cheap-command floods by name on metal (14 refusals, arithmetic exact). Identical 320-cmd flood that crashed the pre-fix image: no WDT, logskip 0, session healthy. Host gate 1168/1168. Residual, by design not defect: one genuinely wedged call still dies to the WDT (that is the watchdog's job); store I/O stays inline on the WDT task | §1 P28 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

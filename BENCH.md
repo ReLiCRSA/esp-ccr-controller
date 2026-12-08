@@ -5100,6 +5100,27 @@ WDT task); owner's call, no firmware touched beyond the gate pending it.
 Board ACK-restored after each crash; the single-command probe left it healthy
 (`st=0`).
 
+**The owner-ruled fix, flashed, and the identical drive re-run (2026-12-08,
+closes the loop):** `util::wdtFeed()` after each completed command line in
+the drain loop, anchor positional on effective lines (the anchor's own first
+version was mutation-weak — commenting the feed kept it green by matching the
+COMMENT — caught by its own mutation run and rewritten). Re-drove the exact
+red leg (`logs/p28_gate_20261208_224648_*`): **320-command `LOG LIST` flood
+inside a dive — no WDT, no crash** (pre-fix image died at command ~11–13),
+`worst=46` ms, `logskip/surfskip/contskip` 0, dive closed after, HB `st=0`.
+The leg's remaining red (zero named refusals) exposed a bench-path fact now
+worth recording next to the port rules: **the handset wire goes THROUGH the
+bridge MCU** — `ttyACM1` is an ESP32-S3 relay in pipe mode, not a bare tap —
+and with heavy inline digesting the parsed arrival rate at the controller
+sits near the gate's ceiling, so a heavy flood can pass under the gate.
+Probing the gate with cheap commands instead (`GET SP2` 8 Hz, 240 cmds/34 s,
+`logs/p28_gateprobe_20261208_225748_handset.log`, probe exit 0, counts
+identical across two runs minutes apart):
+**14 `ERR rate limit`**, first refusal ~2–3 s in — burst-10 + 3/s refill
+arithmetic — notice cadence ≈ 1/2 s, only 99 answers to 240
+sent (excess dropped unexecuted, probe exit 0). Both rules metal-witnessed on
+their own axis: feed retires the crash, gate retires the flood.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

@@ -3221,55 +3221,58 @@ a healthy boot — the corrected rows have met real metal only in the PASS
 direction; the disagreement-shape fixtures are host-side, and no capture in
 `logs/` (re-checked tonight) shows `rfires+rblind > pulses` or `rmiss > rfires`.
 
-### P27 — a WDT-class reset cuts the panic path before the flash-coredump writer: this build cannot keep a dump for a crash of exactly the class that panicked on 2026-11-30 (filed 2026-12-07 at P17's close, open)
+### P27 — flash-coredump retention across WDT-class resets: the 2026-12-08 pre-upload read splits the class in two — abort-type WDT panics DO keep their dump (first full-symbol decode on this board); only TG0WDT_SYS_RESET loses it (2026-12-07, corrected 2026-12-08, open narrowed)
 
 Filed by the owner's ruling when P17 closed as named non-reproduction: the
 retention half of that entry is a defect of its own and must stay visible under
 its own heading, not folded into a CLOSED text.
 
-**The fact.** The shipping config carries a flash coredump writer —
+**The fact, as filed 2026-12-07 (corrected below on its class claim).** The
+shipping config carries a flash coredump writer —
 `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`/`_ELF`/`_CHECK_BOOT`, 36
 `esp_core_dump*` symbols, and a `coredump,data,coredump,0x3f0000,64K` row in the
-flashed partition table — yet the 2026-11-30 21:45:27 crash wrote nothing, and by
-the mechanism it always will for this reset class: `rst:0x7 (TG0WDT_SYS_RESET)`
-resets the chip before the panic handler reaches the writer. A WDT-class panic —
-precisely the class this board has actually suffered — therefore arrives with no
-bytes, on every build flashed to date.
+flashed partition table — and the 2026-11-30 21:45:27 crash
+(`rst:0x7 (TG0WDT_SYS_RESET)`) wrote nothing: that reset class resets the chip
+before any panic handler runs. What the entry then generalized — that *any*
+WDT-class panic arrives with no bytes — is what the 12-08 read falsified.
 
 **Witnessed (all reads, exit codes in §1 P17's entry):** the partition is intact
 and outlives app reflashes — `logs/coredump_20261130.bin` and
 `logs/coredump_20261206_2106.bin` are md5-identical (`d8884f4e…5587`); its
 `ESP_CORE_DUMP_INFO` names build `8ac1bbe42a35f2ee` while the flashed app
 descriptors read `07c296f1b8a2f13a` (2026-12-02) and `5ed607bdf2233285`
-(2026-12-06), so the held dump belongs to an older probe build and decode
-attempts exit 1 on espcoredump's SHA guard — the refusal, not a backtrace, is all
-the tool can offer, correctly.
+(2026-12-06), so the held dump belonged to an older probe build and those
+decodes exit 1 on espcoredump's SHA guard — the refusal, not a backtrace, was
+all those reads could offer, correctly.
 
-**Not proven:** the writer has never had a crash to keep — no post-config panic of
-ANY class has occurred on this board, so "configured" is symbol-and-table evidence,
-not a witnessed write; and the negative claim (WDT-class cuts it) rests on reset
-ordering documented in Espressif's own reset/panic flow, not on a captured
-comparison. What is proven is the narrow, decision-relevant part: the one crash
-this bench has seen of this class wrote no dump, four days of reflashes later the
-partition still held only a foreign build's core.
+**2026-12-08 correction — the writer was witnessed writing, and the decode
+finally ran end to end.** The pre-upload read before flashing the command-rate
+image (`logs/coredump_preupload_20261208.bin`, esptool exit 0) found the
+partition now holds an intact core whose `ESP_CORE_DUMP_INFO` names
+**`fc661f8536954f94` — the flashed shipping image itself** — written by the
+21:14:56 §1 P28 reproduction crash: a `task_wdt` **abort** (`rst:0xc
+(SW_CPU_RESET)`). So the class splits: the abort-type path (`task_wdt` →
+`abort()` → panic handler → writer) keeps its dump, and the TG0WDT_SYS_RESET
+class (panic handler never runs) still does not. The decode exited **0** with
+full symbolized per-task stacks
+(`logs/coredump_preupload_20261208_info_full.txt`) — the first clean coredump
+decode this board has produced — because the bench rebuilt the flashed commit
+`2e92077` **in the same checkout directory**, and the image ELF hashes to
+`fc661f8536954f94` byte-for-byte; a git **worktree** rebuild hashes
+`be11c9f9…` instead (embedded paths differ). That same-directory rule is the
+trick and it rides BENCH.md so the next decode does not re-derive it.
 
-**Open lever, declined for now:** a bench env with
-`CONFIG_ESP_COREDUMP_ENABLE_TO_UART=y` (+ `CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y`)
-would let a future crash's base64 dump ride the same byte pipe the sidecar keeps
-verbatim. Offered 2026-12-07 with a rough cost of one bench env, the owner declined;
-the offer stands here so the next round can take it up without re-deriving it.
+**What survives of the original entry:** the TG0WDT_SYS_RESET half — the one
+idle panic this board has actually suffered (P17's class) — still leaves no
+bytes, and for that class the UART-dump bench env (`CONFIG_ESP_COREDUMP_
+ENABLE_TO_UART=y` + `CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y`; offered 2026-12-07,
+owner declined) remains the only lever; the offer stands.
 
-**Consequence while open:** any future idle panic of this class will again be
-witnessed only by the beat stream (`panic_lines`, the last healthy beat, the reset
-reason) — address unknown a second time by construction.
-
-**2026-12-08 follow-up — a second WDT-class reset on metal, and the console copy
-was cut again.** The §1 P28 event (handset-flood TASK_WDT abort, 20:20:11) is the
-same retention story: `Backtrace: 0x40083ae9:0x3ffbfd7c |<-CORRUPTED` on the
-console, `rst:0xc (SW_CPU_RESET)` after a task_wdt abort — a WDT-class path this
-build cannot write a dump from. The coredump partition was NOT re-read that night
-(the bench venv carries no esptool; BENCH's vendor tree rule), so "no new dump" is
-the mechanism's prediction here, not a fresh read.
+**What changes while this stays open:** a future abort-class WDT panic is now
+decodable — read the partition, rebuild the flashed commit in the same
+directory, `info_corefile` with the vendored venv + explicit `-g`. The
+retention complaint narrows to the TG0WDT class and to any crash landing
+before the coredump config takes effect at boot.
 
 ---
 
@@ -3316,6 +3319,9 @@ refusal-to-pass gate did its job).
   path — §1 P25's door) and the dive had just started (continuity seed, surface
   record 492 appended one line before the abort) — plausible that a session
   operation blocked the bridge, but nothing in this capture proves which call.
+  *(Superseded the same night by the decoded coredump of the reproduction
+  crash — see the follow-up below: the stack names the exact call, a LittleFS
+  read's cross-core flash handshake.)*
 - **The rate question:** the protocol rate-limits **error replies** (one/2 s)
   and says nothing about a max legal-command rate; whether "the bridge must
   survive line-rate command streams" is a requirement is a **protocol/safety
@@ -3326,11 +3332,13 @@ refusal-to-pass gate did its job).
 - **Dump retention:** see §1 P27 follow-up above — WDT class, cut copy, no
   partition re-read that night.
 
-**Next moves if chased (owner's call):** the existing `esp32_twdtmeasure` /
-`twdtmask` bench envs put numbers on the task budgets; attribution needs a
-probe-instrumented `uart2` command path (queue depth, blocking call); the
-protocol question above should be answered before any firmware change, because
-the fix differs (bridge queue/priority vs a published command-rate limit).
+**Next moves if chased (owner's call):** attribution is DONE one level down —
+the decoded dump names the call class (cross-core flash handshake inside an
+inline store read). What remains is a decision, not a measurement: whether the
+single-command stall variant deserves a firmware change (store I/O off the
+WDT-supervised task) or stays retired-by-luck-with-no-witness; the existing
+`esp32_twdtmeasure` / `twdtmask` bench envs can put budgets on it first. The
+command-rate limit landed that night (see the follow-up below).
 
 **2026-12-08 late night — the owner ruled a published command-rate limit, and
 the rate-ladder put numbers near it, with one contaminated arm named.** Ladder
@@ -3345,21 +3353,55 @@ repo's tooling rules forbid; corrected here. Usable bracket: **the jam
 threshold sits between 2 and 4 cmd/s** (and both real jams — the incident at
 6.7 and the ladder at 4 — came 3–4 s after a `DIVE START`, with the SAME
 33-min-old boot serving both the 2 Hz pass and the 4 Hz jam, which removes
-boot-freshness as a variable between those two). The architecture names the
-blocking mechanism: `uart2_task.cpp:69` runs **every command inline** in the
-TWDT-supervised task — `LOG LIST`/`LOG EXPORT` do LittleFS I/O under the store
-door, and the dive hooks take `g_logMtx` with `portMAX_DELAY`
-(`session_wiring.cpp`) — so a command can starve its own task while the door
-is held. **Not proven:** who held the door during either jam. The 4 Hz step
-then **reproduced** (`logs/p28_ladder_20261208_211430_*`: JAM after 17 cmds,
-4.3 s into the flood, same `uart2` un-fed) — from a 56 s-fresh boot, and at
-the abort CPU 0 was running **`IDLE0`**, not `ipc0` — so the jam is repeatable
-on a clean boot with nothing else on the other core busy: the simplest reading
-is `uart2` blocking *itself* (LittleFS/flash I/O or a lock hold inside its own
-inline command execution), not another core starving it. Consequence for
-the ruling: the command-rate limit is well aimed (threshold ≈ a few cmd/s),
-and per-operation attribution still needs a probe build with timings on the
-command path.
+boot-freshness as a variable between those two). The 4 Hz step then
+**reproduced** (`logs/p28_ladder_20261208_211430_*`: JAM after 17 cmds, 4.3 s
+into the flood, same `uart2` un-fed) from a 56 s-fresh boot with **`IDLE0`**
+running on CPU 0 at the abort — nothing else on the other core needed to be
+busy.
+
+**Attribution — no longer inferred: the crash itself left a full coredump
+(§1 P27's 12-08 correction), decoded exit 0 with symbols.**
+`logs/coredump_preupload_20261208_info_full.txt`, THREAD 15 `uart2` at the
+abort, read back to the instruction:
+
+```
+DiveStore::list  (src/log/dive_store.cpp:222 — a LOG LIST)
+  → fs::FS::open("/dive4.bin") → VFS stat → lfs_dir_find → lfs_bd_read
+  → esp_partition_read → esp_flash_read → spi1_start → cache_disable
+  → spi_flash_disable_interrupts_caches_and_other_cpu
+  → esp_ipc_call_and_wait(cpu0, spi_flash_op_block_func) → xQueueSemaphoreTake  ← parked here
+```
+
+So the bridge starved on **the cross-core flash-cache handshake**, one level
+below the `g_logMtx` store-door theory: `uart2` already held the session lock
+(`loopTask` was queued behind it at `session_wiring.cpp:163` — visible in the
+same dump) and was parked waiting for CPU 0 to service the flash-operation
+IPC, inside ONE inline `LOG LIST`. The other stacks at the instant: `control`
+/`hud`/`sensor` all in `vTaskDelay`, `ipc0` in its normal wait — nothing was
+visibly hogging a core. **What the dump cannot answer:** why that rendezvous
+took >3 s (lost-wakeup vs slow handoff is one level deeper than one snapshot),
+and which of the three crashes wrote it — the single-slot partition keeps only
+the last, and the `IDLE0` match says the 21:14:56 reproduction.
+
+**Consequence for the ruling:** the command-rate limit is aimed exactly at the
+measured bracket, and the gate refuses over-limit `LOG LIST`s **before** they
+can do this I/O — the flood shape becomes out-of-spec by construction. What it
+cannot retire is the single-command variant: an IN-spec `LOG LIST` still does
+its LittleFS I/O inline on the WDT task, and one >3 s stall starves `uart2` at
+any legal rate. No metal instance of that variant has ever been witnessed (2
+Hz survived a whole dive), so it stays a named residual, not a finding. The
+remaining fix options, if the single-command variant is ever chased: move
+store I/O off the WDT task, or give the bridge a cheaper flash path — owner's
+call, and nothing here forces it tonight.
+
+**Landed the same night, before the metal leg:** the published limit is
+implemented and host-witnessed — `proto::CommandRateGate` (bucket 10, 3 cmd/s,
+notice 1/2 s) wired in `uart2_task.cpp` before the router; the protocol now
+publishes it ("Uplink rate" row + rule block); suite `test/test_rategate`
+9 cases green at both optimization levels (host gate **1166/1166**, counted
+2026-12-08), and the suite is mutation-graded five ways including UNWIRED.
+The metal witness of the flood shape (a refused 4 Hz that used to jam, now
+survives) runs with the next flash, same session as this writing.
 
 ---
 
@@ -3423,8 +3465,8 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P24** (2026-12-05) | `Rail::kStuckHigh` latched on metal for the first time (console `the node has sat above 800 mV with NOTHING commanded for 2 samples`, beat `railstate=1 → 4`), and **nothing clears it**: `stuck_` is write-once (`src/sensors/rail.h:124`) and `predive.cpp:148` fails the solenoid step on any non-zero `railState`, so two ≥800 mV undriven samples lock pre-dive for the rest of the boot — while the two readings that tripped it are unpublished (`vrail=` removed 2026-12-03), so no capture can witness the verdict it announces | **open**: both named causes are now **witnessed against** — the standing-rail leg (fresh boot, nothing commanded: **`railstate=0` in all 72 beats over 358 s**, `logs/railidle_20261205_console.log` — the ~355 `noteUndriven()` samples is the documented 1 Hz cadence inferred from the window, not a line count in that capture), and the post-drive-decay leg at both widths (probe-image node meter at 5 Hz: floor by the first undriven look, zero ≥800 mV reads in 727+740 sweeps, `stuckRun_` never rose, `logs/p24_decay_probe_20261205_193107.log` / `..._202956.log`, wide-fire width witnessed by 700 ms in-window sample spans) — leaving the one latch itself unexplained: its two tripping readings were never published | filed; both separating legs run and reddened their hypotheses; what remains is the PLAN.md verdict decision on retiring `stuck_`, the append-only HB field that would let a future latch witness its own inputs, and the one unexplained sighting. 2026-12-07: a single undriven 834 mV sample crossed the pull-in line during battery-connector handling and did NOT latch — `railstate=0` over all 13 068 beats — the latch's transient tolerance witnessed on metal by the very field D4(iii) published (`railumax=`), and the repro-attempt leg ran on the release image the evening of 2026-12-07 — **bounded-no-repro**: 3 × (fresh boot + 6 fires + ~100 s watch), `railstate=0` on all 61 beats, undriven `railumax` plateau 142 mV; the post-drive ≥800 mV dwell the latch needs is unreachable on this rig with a healthy pack, so the Dec-05 latch stays the only sighting | §1 P24 |
 | **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open, ruled 2026-12-06**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | owner ruled (a) a 2–3 slot queue and (b) the LittleFS commit off ControlTask; **implemented host-side 2026-12-06**: `src/log/surfgate.h` (post on ControlTask, drain on HudTask, `SURFACE_PENDING_SLOTS=3`, oldest dies and is **named**, `BUSY` requeues uncounted, `FAILED` drops and counts), `SURFACE_DRAIN_BUDGET_MS=100`, the ControlTask retry deleted, the dive closer draining on the command task, and `hw_accept` grading the counter↔named-loss **pairing**. Witnessed so far: native+native_o2 **1284 exit 0**, `hw_accept --selftest` **364 exit 0**, `bench_cycleprobe --selftest` **24 exit 0** (incl. the `--expect-split` bounds mode), both device builds exit 0, eight mutants reddened with byte-identical restores. **Not yet on metal** (the 24 h soak owns the console), and the split's own new risk — `logskip=` while HudTask holds the log lock — was metered **thin** 2026-12-06 night: the split battery's 24 beats all read `logskip=surfskip=contskip=0` (first green on a dive-creating capture); full dive-row-contention metering stays owed. (c) publish ring fill/`seq`-range/compactions: fill/pending/compactions landed as D3 2026-12-06; the seq-range half ruled approved 2026-12-07, landed host-side as `surflo=` (HB tail, cached — never a beat scan), metal witness rides the next flash | §1 P25 |
 | **P26** (2026-12-06) | the bench's rail identity `pulses >= rfires+rmiss+rblind` double-counted `rmiss` — `rail.h fireEnd()` counts a miss *inside* `rfires` — and reddened 4 honest beats in each of two starved-rail batteries | **closed same night:** identity corrected to `pulses >= rfires+rblind` + `rmiss <= rfires` in both graders and the firmware comment; +2 fixtures each, mutations both directions (`applied=` lines), restores byte-identical; `hw_accept --selftest` 366 fixtures exit 0; the same captures replay 0 failures; the 2026-12-04 "impossible beat" verdict corrected — that beat was always honest | §1 P26 |
-| **P27** (2026-12-07) | the shipping build carries a flash-coredump writer that can never fire for the one panic class this board has actually suffered: `TG0WDT_SYS_RESET` cuts the panic path before the writer, so a WDT-class crash arrives with no dump by construction | **open, filed at P17's close by owner ruling:** the 2026-11-30 crash's write never started; the partition's only ELF belongs to an older build (digests `8ac1bbe42a35f2ee` vs `07c296f1b8a2f13a`/`5ed607bdf2233285`, re-read md5-identical 2026-12-02/2026-12-06, decode refusals exit 1); the writer has never had any crash to keep (config is symbol+table evidence, not a witnessed write); UART-dump probe env costed, offered, declined 2026-12-07 | §1 P27 |
-| **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog 3–4 s after `DIVE START`, three times (6.7 cmd/s incident, 4 Hz ladder step, 4 Hz reproduction on a fresh boot); the pure-flood framing died on the ladder: **jam bracket 2–4 cmd/s**, with the 6/8 Hz arms VOID (SAFE-mode `ERR safe mode` replies — corrected same night) | **open, mechanism named not proven:** commands run INLINE in the TWDT task (`uart2_task.cpp:69`), `LOG LIST`/`EXPORT` do LittleFS I/O under the store door, hooks take `g_logMtx` with `portMAX_DELAY` — one mistimed read starves the task; the reproduction aborted with `IDLE0` on CPU 0, pointing at `uart2` blocking itself, not core starvation; fail-closed chain witnessed working (SAFE, ACK-only, continuity carried, storm 0/184 honest); owner ruled a published command-rate limit — well aimed at ≈ a few cmd/s, but attribution needs a probe build with per-operation timings, then the fix choice (bounded lock waits vs moving command execution off the WDT task) | §1 P28 |
+| **P27** (2026-12-07, corrected 2026-12-08) | retention of a flash coredump across WDT-class resets — **corrected by a pre-upload read:** the class splits. The `task_wdt` **abort** class DOES write: tonight's reproduction crash left an intact core named to the flashed app (`fc661f8536954f94`), decoded **exit 0** with full symbols via same-directory ELF rebuild of `2e92077` (`logs/coredump_preupload_20261208*`) — the first clean decode on this board, and it is what attributes §1 P28 | **open, narrowed:** only the `TG0WDT_SYS_RESET` class (P17's actual 2026-11-30 crash) still leaves no bytes — for that class the declined UART-dump probe env remains the only lever; older reads stand as read (partition held the foreign build `8ac1bbe4…` through 2026-12-06, exit-1 SHA-guard refusals); same-directory-rebuild rule now in BENCH so decodes don't re-derive it | §1 P27 |
+| **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog 3–4 s after `DIVE START`, three times (6.7 cmd/s incident, 4 Hz ladder step, 4 Hz reproduction on a fresh boot); the pure-flood framing died on the ladder: **jam bracket 2–4 cmd/s**, with the 6/8 Hz arms VOID (SAFE-mode `ERR safe mode` replies — corrected same night) | **open, mechanism attributed by the crash's own coredump** (§1 P27's correction): THREAD 15 `uart2` parked in `esp_ipc_call_and_wait` — the cross-core flash-cache handshake inside a LittleFS read from `DiveStore::list` (one inline `LOG LIST`), session lock already held; **owner ruled a published command-rate limit and it landed the same night** — `proto::CommandRateGate` (bucket 10, 3/s, notice 1/2 s) wired before the router, protocol publishes it, host gate 1166/1166, suite mutation-graded 5 ways incl. UNWIRED; metal witness of the flood shape rides the next flash; residual named, never witnessed: a single IN-spec mistimed read could still stall >3 s (2 Hz survived a whole dive) — fix choice (store I/O off the WDT task) is the owner's call | §1 P28 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 
@@ -5028,7 +5070,8 @@ who has to catch the next one.
 
 
 | "`pio test -e native -e native_o2` → **1284 PASSED** (and **1266 at `994025d`**)", quoted in this document's P25 entry and in BENCH.md's gate table | never metered at any commit: the totals are the arithmetic of deltas (`1266 + 7 + 1 + 2 = 1276`, written as 1284). Re-measured 2026-12-06 in throwaway worktrees: **564** native-only at `7869755`, **555** at `994025d`; today **native 568, `native_o2` 568** (**1136** total, exit 0). The individual cases were always real — only the total was invented | this section's P4 entry, BENCH.md's gate table, and `tools/docs_audit.py --native`, which now re-measures the gate on every run and reddens a stale total
-| `logskip=`/`surfskip=`/`contskip=` are "CUMULATIVE lost-record counters since boot" (`soak_logger.py`'s own comment, and the three fields the review names as the loss signal) — implying the soak watched them | true of the wire and of `hw_accept`, false of the 24 h grader: `soak_logger` never folded the tail, so the soak summary printed no loss figure and the replay had no such key — the one loss class that needs no client to trigger it was invisible to the long-run witness. Now folded (maxima + an era split) and joined the exit-code gate; **46 fixtures exit 0**, three mutations reddened, real-capture passes both eras | this section's P25 entry; BENCH.md's soak section
+| `logskip=`/`surfskip=`/`contskip=` are "CUMULATIVE lost-record counters since boot" (`soak_logger.
+| "a WDT-class panic therefore arrives with no bytes, on every build flashed to date" (§1 P27 as filed 2026-12-07) | the class splits: a `task_wdt` **abort** runs the panic handler and the writer — the 2026-12-08 pre-upload read found the reproduction crash's intact core named to the flashed app (`fc661f85…`), decoded exit 0 with full symbols (same-directory ELF rebuild of `2e92077`); only `TG0WDT_SYS_RESET` (P17's class) truly leaves nothing | §1 P27 (12-08 correction), §1 P28's attribution |py`'s own comment, and the three fields the review names as the loss signal) — implying the soak watched them | true of the wire and of `hw_accept`, false of the 24 h grader: `soak_logger` never folded the tail, so the soak summary printed no loss figure and the replay had no such key — the one loss class that needs no client to trigger it was invisible to the long-run witness. Now folded (maxima + an era split) and joined the exit-code gate; **46 fixtures exit 0**, three mutations reddened, real-capture passes both eras | this section's P25 entry; BENCH.md's soak section
 
 ---
 

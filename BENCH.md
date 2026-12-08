@@ -306,7 +306,16 @@ tools/vendor/venv-coredump/bin/python -m esp_coredump --chip esp32 info_corefile
 ```
 
 The gdb binary is chip-suffixed, `xtensa-esp32-elf-gdb` — not `xtensa-esp-elf-gdb`, and
-none of it is on `PATH`, hence `-g`. **Staging was graded on exit code, in the failure
+none of it is on `PATH`, hence `-g`. **The matching-ELF problem finally closed
+2026-12-08, and the rule is: rebuild the flashed commit IN THE SAME CHECKOUT
+DIRECTORY.** `pio run -e esp32` at commit `2e92077` in `/home/wernervg/espRebController`
+hashes to `fc661f8536954f94` — byte-for-byte the flashed app's `ELF file SHA256`
+the panic banner prints — while the same commit built in a git **worktree**
+hashes `be11c9f957cda2bd` (embedded build paths differ). With the matched ELF,
+`info_corefile` exits **0** and prints full symbolized per-task stacks — the
+first clean decode this board has produced (`logs/coredump_preupload_
+20261208_info_full.txt`; the read that made it necessary is BENCH's 12-08
+section and §1 P27's correction). **Staging was graded on exit code, in the failure
 direction only**: the upstream `tests/esp32/coredump.b64` fixture decoded through this
 venv exits 1 with `Failed to load core dump: Invalid core dump CRC …` (base64 decode,
 core parse and CRC verification all live), and a random 4 KiB blob exits 1 at
@@ -5029,6 +5038,46 @@ mV)`, `rmiss=3`, `railstate=1` for 4 beats, `vbat 4.05` healthy — a real
 fire-miss on metal from the pack-swap settling. Cited and bounded in P9's
 entry; the held-dead-rail refusal half and the low-pack margin stay owed,
 and that half needs the owner's hand on the boost supply.
+
+## 2026-12-08 late night — the command-rate limit lands (host-witnessed), and the pre-flash coredump read attributes P28 and corrects P27
+
+Owner ruled "publish a command-rate limit" and "rate-ladder first". The ladder
+and its VOID-arms correction are in §1 P28's follow-up; the bracket is
+**2 Hz survived / 4 Hz jammed**, twice reproduced.
+
+**The limit, on the tree and host-witnessed (flash follows in-session):**
+`proto::CommandRateGate` — token bucket capacity **10**, sustained **3 cmd/s**,
+first refusal of each 2 s answers `ERR rate limit`, later refusals silent (the
+overflow-ERR shape, same reason). Wired in `uart2_task.cpp` **before**
+`session().handleLine`, so an over-limit line never reaches the router, the
+store door, or flash. Protocol publishes it: an "Uplink rate" row in the
+physical-layer table + a rule block. Constants and provenance ride the class
+comment (`uart_proto.h`). Witnesses, graded today: `test/test_rategate`
+9 cases — in-spec-at-limit all-execute, burst all-execute, 4 Hz loses exactly
+the excess (pinned arithmetic: 200 cmds → 159 exec), no re-execution of drops,
+notice cadence (≥ 2 s spacing, re-notices, never a storm), idle cannot bank
+past burst, `millis()` wrap fair, **wiring scan** asserts the gate's verdict
+gates `handleLine` positionally, and the notice sentence joins to the protocol
+word for word; host gate **1166/1166** across `native`+`native_o2` (1148
+before + 9×2, counted today). Mutation-checked five ways (`no-refill`,
+`no-burst-cap`, `unbounded-notice`, `never-refuses`, **UNWIRED** — gate removed
+from the transport): all five applied=1 and reddened the suite, all restores
+exit 0, source restored byte-identical (`/tmp/opencode/rategate_mutation.log`,
+2026-12-08; scratch-tree log, repo keeps the record not the bytes).
+
+**The pre-flash read (rule 7 — a pending finding sat on that partition), and
+what it found.** Before flashing the new image, `read_flash 0x3f0000 0x10000`
+(vendored venv, exit 0, `logs/coredump_preupload_20261208.bin`) — the
+partition no longer held the foreign build's core: it held an **intact core
+named to the flashed shipping image `fc661f8536954f94`**, written by the 21:14:56
+P28 reproduction crash. Rebuilding `2e92077` **in this same directory** hashed
+to exactly that digest (a worktree rebuild did not — see the coredump section
+above), so `info_corefile` exited **0**: full stacks, and THREAD 15 names
+P28's mechanism — `uart2` parked in `esp_ipc_call_and_wait`, the cross-core
+flash-cache handshake, inside a LittleFS read from `DiveStore::list` (one
+inline `LOG LIST` on `/dive4.bin`), session lock already held (`loopTask`
+queued behind it). The 12-02/12-06 exit-1 SHA-guard refusals and the md5
+chain stay as read. Full write-up: §1 P27 (corrected) and §1 P28 (attributed).
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

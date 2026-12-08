@@ -3332,6 +3332,35 @@ probe-instrumented `uart2` command path (queue depth, blocking call); the
 protocol question above should be answered before any firmware change, because
 the fix differs (bridge queue/priority vs a published command-rate limit).
 
+**2026-12-08 late night — the owner ruled a published command-rate limit, and
+the rate-ladder put numbers near it, with one contaminated arm named.** Ladder
+(same dive shape, flood of `LOG LIST`, 60 s per step, `logs/p28_ladder_
+20261208_*`): **2 Hz survived (122 OK replies); 4 Hz JAMED — `uart2` un-fed —
+after only 16 commands, 4 s into the flood**; the 6 Hz / 8 Hz / 8 Hz-idle
+"survivals" are **VOID**: SAFE mode persists across port-opens, so those steps
+spent their whole window talking to a SAFE-mode board (362/482/481 replies
+were `ERR safe mode`, every captured beat `st=3`) — my scratch tool reported
+"survived" without checking what answered, a lying-PASS exactly the sort the
+repo's tooling rules forbid; corrected here. Usable bracket: **the jam
+threshold sits between 2 and 4 cmd/s** (and both real jams — the incident at
+6.7 and the ladder at 4 — came 3–4 s after a `DIVE START`, with the SAME
+33-min-old boot serving both the 2 Hz pass and the 4 Hz jam, which removes
+boot-freshness as a variable between those two). The architecture names the
+blocking mechanism: `uart2_task.cpp:69` runs **every command inline** in the
+TWDT-supervised task — `LOG LIST`/`LOG EXPORT` do LittleFS I/O under the store
+door, and the dive hooks take `g_logMtx` with `portMAX_DELAY`
+(`session_wiring.cpp`) — so a command can starve its own task while the door
+is held. **Not proven:** who held the door during either jam. The 4 Hz step
+then **reproduced** (`logs/p28_ladder_20261208_211430_*`: JAM after 17 cmds,
+4.3 s into the flood, same `uart2` un-fed) — from a 56 s-fresh boot, and at
+the abort CPU 0 was running **`IDLE0`**, not `ipc0` — so the jam is repeatable
+on a clean boot with nothing else on the other core busy: the simplest reading
+is `uart2` blocking *itself* (LittleFS/flash I/O or a lock hold inside its own
+inline command execution), not another core starving it. Consequence for
+the ruling: the command-rate limit is well aimed (threshold ≈ a few cmd/s),
+and per-operation attribution still needs a probe build with timings on the
+command path.
+
 ---
 
 ## 2. The finding index
@@ -3395,7 +3424,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open, ruled 2026-12-06**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | owner ruled (a) a 2–3 slot queue and (b) the LittleFS commit off ControlTask; **implemented host-side 2026-12-06**: `src/log/surfgate.h` (post on ControlTask, drain on HudTask, `SURFACE_PENDING_SLOTS=3`, oldest dies and is **named**, `BUSY` requeues uncounted, `FAILED` drops and counts), `SURFACE_DRAIN_BUDGET_MS=100`, the ControlTask retry deleted, the dive closer draining on the command task, and `hw_accept` grading the counter↔named-loss **pairing**. Witnessed so far: native+native_o2 **1284 exit 0**, `hw_accept --selftest` **364 exit 0**, `bench_cycleprobe --selftest` **24 exit 0** (incl. the `--expect-split` bounds mode), both device builds exit 0, eight mutants reddened with byte-identical restores. **Not yet on metal** (the 24 h soak owns the console), and the split's own new risk — `logskip=` while HudTask holds the log lock — was metered **thin** 2026-12-06 night: the split battery's 24 beats all read `logskip=surfskip=contskip=0` (first green on a dive-creating capture); full dive-row-contention metering stays owed. (c) publish ring fill/`seq`-range/compactions: fill/pending/compactions landed as D3 2026-12-06; the seq-range half ruled approved 2026-12-07, landed host-side as `surflo=` (HB tail, cached — never a beat scan), metal witness rides the next flash | §1 P25 |
 | **P26** (2026-12-06) | the bench's rail identity `pulses >= rfires+rmiss+rblind` double-counted `rmiss` — `rail.h fireEnd()` counts a miss *inside* `rfires` — and reddened 4 honest beats in each of two starved-rail batteries | **closed same night:** identity corrected to `pulses >= rfires+rblind` + `rmiss <= rfires` in both graders and the firmware comment; +2 fixtures each, mutations both directions (`applied=` lines), restores byte-identical; `hw_accept --selftest` 366 fixtures exit 0; the same captures replay 0 failures; the 2026-12-04 "impossible beat" verdict corrected — that beat was always honest | §1 P26 |
 | **P27** (2026-12-07) | the shipping build carries a flash-coredump writer that can never fire for the one panic class this board has actually suffered: `TG0WDT_SYS_RESET` cuts the panic path before the writer, so a WDT-class crash arrives with no dump by construction | **open, filed at P17's close by owner ruling:** the 2026-11-30 crash's write never started; the partition's only ELF belongs to an older build (digests `8ac1bbe42a35f2ee` vs `07c296f1b8a2f13a`/`5ed607bdf2233285`, re-read md5-identical 2026-12-02/2026-12-06, decode refusals exit 1); the writer has never had any crash to keep (config is symbol+table evidence, not a witnessed write); UART-dump probe env costed, offered, declined 2026-12-07 | §1 P27 |
-| **P28** (2026-12-08) | a legal-rate handset command flood (≈6.7 cmd/s, `LOG LIST` + invalid-key ERRs) starved the `uart2` bridge task's watchdog 3 s into a dive; TASK_WDT aborted the board into SAFE | **open:** fail-closed chain witnessed working (solenoid high-Z, SAFE + ACK-only, web honestly dark to a storm 0/184, continuity carried, `ACK` → `STANDBY`); attribution unproven (backtrace CORRUPTED; `LOG LIST` mid-dive on the store door is a named candidate); one instance, no crash at 1 cmd/s (lower bound, not a spec rate); the open decision is whether "bridge survives line-rate streams" is a protocol requirement — owner's call; retention gap re-witnessed (WDT class, cut console copy → P27 follow-up) | §1 P28 |
+| **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog 3–4 s after `DIVE START`, three times (6.7 cmd/s incident, 4 Hz ladder step, 4 Hz reproduction on a fresh boot); the pure-flood framing died on the ladder: **jam bracket 2–4 cmd/s**, with the 6/8 Hz arms VOID (SAFE-mode `ERR safe mode` replies — corrected same night) | **open, mechanism named not proven:** commands run INLINE in the TWDT task (`uart2_task.cpp:69`), `LOG LIST`/`EXPORT` do LittleFS I/O under the store door, hooks take `g_logMtx` with `portMAX_DELAY` — one mistimed read starves the task; the reproduction aborted with `IDLE0` on CPU 0, pointing at `uart2` blocking itself, not core starvation; fail-closed chain witnessed working (SAFE, ACK-only, continuity carried, storm 0/184 honest); owner ruled a published command-rate limit — well aimed at ≈ a few cmd/s, but attribution needs a probe build with per-operation timings, then the fix choice (bounded lock waits vs moving command execution off the WDT task) | §1 P28 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

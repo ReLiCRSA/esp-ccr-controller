@@ -4981,7 +4981,14 @@ later correctly answered 0/184 (the AP is truly off in SAFE), and `ACK` →
 streams is a **protocol decision now in front of the owner**; attribution
 is open (cut backtrace; P27 retention re-witnessed — WDT class, no dump).
 Evidence: `logs/p25_stress_20261208_201944_console.log` / `_handset.log`,
-storm report `logs/p25_storm_web3.log`.
+storm report `logs/p25_storm_web3.log`. **Same-night follow-up:** the owner
+ruled a published command-rate limit, and the rate-ladder (`logs/p28_ladder_
+20261208_*`) bracketed it: **2 Hz survived, 4 Hz JAMED** after 16 commands;
+the 6/8 Hz "survivals" were **VOID** — SAFE persists across port-opens and
+those arms only got `ERR safe mode` replies (corrected in §1 P28). Both real
+jams came 3–4 s after `DIVE START`, and commands run inline in the TWDT task,
+LittleFS I/O under the store door included. Full ladder + mechanism in §1 P28's
+follow-up.
 
 **The P25 owed leg — "logskip under real dive-row contention, metered only by
 24 beats" — is now widened, exit-graded, on the release image:**

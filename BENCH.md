@@ -5079,6 +5079,27 @@ inline `LOG LIST` on `/dive4.bin`), session lock already held (`loopTask`
 queued behind it). The 12-02/12-06 exit-1 SHA-guard refusals and the md5
 chain stay as read. Full write-up: §1 P27 (corrected) and §1 P28 (attributed).
 
+**The metal leg on the gated image — red, and informative (leg exit 1).**
+Flashed (`pio run -e esp32 -t upload`, exit 0, hashes verified), then
+`logs/p28_gate_20261208_221331_*`: the legal 2 Hz stream inside a dive was
+untouched (all answered); the 8 Hz flood jammed `uart2` again ~5 s in, with
+**zero `ERR rate limit` on the wire** — the refusal path was never reached.
+The crash wrote its own coredump again and it decoded exit 0
+(`logs/coredump_gated_20261208*`, ELF `63cb9d61…` = this build, same-directory
+rule): identical `uart2` stack, `DiveStore::list` → LittleFS open → cross-core
+handshake. Then the volume probe (`logs/p28_single_20261208_221836_*`, exit
+**0**): **one `LOG LIST` at the dive edge, 3 trials, no crash.** Reading that
+pair together: the crash is the **pump batch** — the drain loop processes all
+backlog between the once-per-pump watchdog feeds, so at 4–8 Hz one batch
+crosses 3 s — and on the gated image the jam arrived at command ~11–13,
+inside the gate's **burst-10 allowance: 10 heavy commands ≈ one 3 s watchdog
+budget**. The gate is correct against sustained floods; it does not retire the
+crash by itself. Fix options named in §1 P28 (drain-loop `wdtfeed` between
+commands — the M-1 export pattern — vs shrink burst vs move exec off the
+WDT task); owner's call, no firmware touched beyond the gate pending it.
+Board ACK-restored after each crash; the single-command probe left it healthy
+(`st=0`).
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

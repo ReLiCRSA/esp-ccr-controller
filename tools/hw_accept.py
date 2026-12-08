@@ -5538,6 +5538,42 @@ def _read_line(ser, seen, log, t0):
     return line
 
 
+class _UplinkPacer:
+    """Keep THIS tool's own handset traffic inside the published uplink rate
+    (docs/HANDSET_PROTOCOL.md, row 'Uplink rate' + the 'Command rate limit'
+    block, P28 ruling 2026-12-08): token bucket capacity 10, refill 3 cmd/s —
+    the same numbers the controller enforces, mirrored here so the acceptance
+    run drives the wire the contract allows and never earns `ERR rate limit`
+    for its own commands. A tool that outruns the spec it grades is a lying
+    witness: the metal run of 2026-12-08 23:01 lost exactly one row this way
+    — `CAL DEPTH` was answered `ERR rate limit`, the gate refusing hw_accept
+    itself before the router could call the deleted verb dead (the refusal
+    was correct; the tool was out of spec). Burst-marked checks are exempt:
+    their anchors are VOLUNTEERED downlink rows, not command admission, and
+    malformed payloads never complete a line, so they cost no bucket credit.
+    """
+
+    CAPACITY = 10.0   # mirror of proto::CommandRateGate (uart_proto.h)
+    RATE = 3.0        # cmd/s sustained
+
+    def __init__(self):
+        self.tokens = self.CAPACITY
+        self.t = time.monotonic()
+
+    def wait(self):
+        while True:
+            now = time.monotonic()
+            self.tokens = min(self.CAPACITY, self.tokens + (now - self.t) * self.RATE)
+            self.t = now
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return
+            time.sleep((1.0 - self.tokens) / self.RATE)
+
+
+_uplink = _UplinkPacer()
+
+
 def _await_burst(ser, pat, seen, log, send, t0):
     """True only if the controller ANSWERED, not merely kept streaming.
 
@@ -5740,6 +5776,7 @@ def run_protocol(port, baud, log, settle=1.5, stream=None, pairs=None):
             seen = []
             ok = False
             for attempt in (1, 2):
+                _uplink.wait()   # stay inside the published uplink bucket (P28)
                 log.append(f"[{time.time() - t0:7.2f}s] >> {cmd.strip()}")
                 ser.write((cmd.strip() + "\r\n").encode())
                 ser.flush()
@@ -6005,6 +6042,7 @@ def run_cal_air(console, port, baud, watch, settle=1.5, log=None,
     t0 = T_ORIGIN
 
     def ask(cmd, want=None, window=2.0):
+        _uplink.wait()   # stay inside the published uplink bucket (P28)
         ser.write((cmd + "\r\n").encode())
         ser.flush()
         out, end = [], time.time() + window
@@ -6232,6 +6270,7 @@ def run_predive(port, baud, watch, settle=1.5, log=None, web_host=None, boot_hi=
     t0 = T_ORIGIN
 
     def ask(cmd, window=2.0):
+        _uplink.wait()   # stay inside the published uplink bucket (P28)
         ser.write((cmd + "\r\n").encode())
         ser.flush()
         out, end = [], time.time() + window

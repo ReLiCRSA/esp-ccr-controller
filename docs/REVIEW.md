@@ -3457,7 +3457,14 @@ metal, each on its own axis: **the per-command feed retires the crash shape;
 the gate retires sustained floods by name before they reach the router** —
 and the heavy-flood zero-refusal is explained, not waved away. P28's crash
 has now been reproduced on the pre-fix image 3× and survived the identical
-drive on the fixed image.
+drive on the fixed image. The published rule also bound this repo's own
+tools: the first acceptance run on the fixed image exited **1** because
+`hw_accept`'s protocol matrix outran the published rate and the gate refused
+`CAL DEPTH` with `ERR rate limit` (`logs/accept_20261208_230138_handset.log`
+— correct refusal, out-of-spec witness). `hw_accept` now paces its handset
+writes with `_UplinkPacer`, a mirror of the published bucket; the identical
+re-run is exit **0** with zero refusals on the tool's wire
+(`logs/accept_20261208_230738_handset.log`), `--selftest` exit 0 both arms.
 
 ---
 

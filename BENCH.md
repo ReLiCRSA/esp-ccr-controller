@@ -5119,7 +5119,17 @@ identical across two runs minutes apart):
 **14 `ERR rate limit`**, first refusal ~2–3 s in — burst-10 + 3/s refill
 arithmetic — notice cadence ≈ 1/2 s, only 99 answers to 240
 sent (excess dropped unexecuted, probe exit 0). Both rules metal-witnessed on
-their own axis: feed retires the crash, gate retires the flood.
+their own axis: feed retires the crash, gate retires the flood. The contract
+then caught its own author: the next `hw_accept` run (exit **1**) lost one
+row because **the gate refused hw_accept itself** — its protocol matrix
+sends faster than the published rate, and `CAL DEPTH` came back
+`ERR rate limit` (correct refusal, out-of-spec tool: the deleted verb was
+never reached). `hw_accept` now carries `_UplinkPacer`, a mirror of the
+published bucket (cap 10, 3/s), and the identical re-run is exit **0** with
+**zero** refusals on the tool's own wire (the run captured in
+`logs/accept_20261208_230738_handset.log`); both mutation directions
+witnessed on metal — un-paced arm IS the
+23:01 failure, paced arm the green re-run — `--selftest` exit 0 both times.
 
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 

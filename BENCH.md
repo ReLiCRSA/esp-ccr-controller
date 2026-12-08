@@ -4962,6 +4962,67 @@ check, not `ps` alone, per the wrapper-PID lesson.
 - **P24:** the 24 h passive watch produced **no** `railstate=4` and no over-bound
   `railumax` — plateau 142 mV all day; the Dec-05 latch remains the only sighting.
 
+## 2026-12-08 night — P25 stress legs on the release image, a crash the harness caused (now §1 P28), and a fault-side P9 witness found unnamed since yesterday
+
+Owner ruled (evening): **next soaks run 12 h, not 24 h** — "we learn very
+little from a longer soak". Historic 24 h captures and their bounds stay as
+written; the going-forward soak command is `--hours 12`.
+
+**§1 P28 incident, filed with the full entry — this bench crashed the board
+tonight, deliberately-by-accident.** A scratch stress driver (not a repo tool)
+flooded the handset line at **6.7 cmd/s** (`LOG LIST` + an invalid key, its
+ERRs themselves rate-limited) 3 s into a dive; `task_wdt` caught **`uart2`**
+un-fed (hud running) and aborted: `Backtrace … |<-CORRUPTED`, `rst:0xc
+(SW_CPU_RESET)`, ELF `fc661f8536954f94` = the release image. The fail-closed
+chain is witnessed working end-to-end: solenoid high-Z, `SAFE MODE: handset
+link up, ACK only; web AP offline`, continuity carried, a web storm seconds
+later correctly answered 0/184 (the AP is truly off in SAFE), and `ACK` →
+`OK SAFE RESTART` → `T, STANDBY`. Whether a bridge must survive line-rate
+streams is a **protocol decision now in front of the owner**; attribution
+is open (cut backtrace; P27 retention re-witnessed — WDT class, no dump).
+Evidence: `logs/p25_stress_20261208_201944_console.log` / `_handset.log`,
+storm report `logs/p25_storm_web3.log`.
+
+**The P25 owed leg — "logskip under real dive-row contention, metered only by
+24 beats" — is now widened, exit-graded, on the release image:**
+- **Mid-dive session flood** (runs 4/6, `logs/p25_stress_20261208_202720_*`,
+  `..._203310_*`): 150 s dives with ~150 handset `LOG LIST` grabs at 1 cmd/s
+  (the plausible handset cadence) — `logskip/surfskip/contskip` maxima **0**
+  on every beat (40 beats per run), `worst=` max 10 ms, no `DEFERRED`.
+- **Design bounds named, not worked around:** mid-dive the store door's
+  heaviest clients are **locked out by policy** — `LOG EXPORT` and
+  `/dive/N.csv` refuse with `ERR export locked in dive`/`409` (decision
+  2026-11-27) — and the **web AP is down during a dive by design**
+  (`wifi: radio down (dive in progress)`); run 3 proved that from the client
+  side: a storm launched mid-dive got 0/184 answered, refused-red by the
+  tool's own teeth, while the board sat honestly dark.
+- **Post-close composite (run 7, `logs/p25_run7_*console.log`,
+  `logs/p25_storm_web7.log`):** 20 handset `LOG EXPORT` rounds + 8-client web
+  flood + a looping `GET /surface.csv` streamer, all concurrent over a live
+  console capture — web **764/768 answered, exit 0**, 76 surface streams
+  completed, all 20 exports served, counters still all **0**, `worst=10 ms`.
+  The 12 `HTTP 503` the streamer saw are the documented
+  `export already streaming` single-slot refusals (P15 design), and the
+  console's `style.css/app.js does not exist` lines are the P10 named-noise
+  class — nothing counted moved.
+- **Bench-PC limit, named:** the PC's Wi-Fi keeps un-associating mid-window
+  (runs 4–6 storm reds: 0 answered while the board's AP was demonstrably up —
+  `wifi: radio up` in the same capture; a manual re-join answered HTTP 200
+  seconds later). That is the documented broken-station saga (§1 P14/P16), not
+  a controller behaviour; run 7 gated its storm on a verified HTTP 200 first.
+- **Still open on P25:** the gate's `drainAttempts/posted` ratio is still not
+  published on the beat, so the "100 ms budget wins the first pass" number
+  still has no capture behind it — this leg could bound the counters, not
+  that ratio.
+
+**§1 P9's owed fault-side witness was found already sitting in yesterday's
+acceptance artifacts** (`logs/accept_20261207_172148_*`): the console's named
+`rail: FIRE WITHOUT RAIL … never reached 800 mV (worst window peaked at 142
+mV)`, `rmiss=3`, `railstate=1` for 4 beats, `vbat 4.05` healthy — a real
+fire-miss on metal from the pack-swap settling. Cited and bounded in P9's
+entry; the held-dead-rail refusal half and the low-pack margin stay owed,
+and that half needs the owner's hand on the boost supply.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

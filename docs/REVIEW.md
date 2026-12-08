@@ -1012,6 +1012,24 @@ the first metal `railstate=4` (`kStuckHigh`), which latches and never clears. Bo
 written up under P24 rather than here, because the open question there is the idle check and
 the latch, not the fire window.
 
+**2026-12-08 — the fault-side fire-miss witness exists, unnamed, from 2026-12-07
+17:21.** The release battery acceptance `logs/accept_20261207_172148_*` caught
+it spontaneously during power-settling after the owner fitted the pack: the
+console printed the named sentence — `rail: FIRE WITHOUT RAIL. The gate was
+high and the node never reached 800 mV (worst window peaked at 142 mV; ...)` —
+the watch counters show `rmiss` climbing to **3** and `railstate=1` held for
+**4 beats**, while `vbat` read **4.05** (healthy), and the run's own witness
+line reads "3 pulse(s) delivered, 3 rail drive window(s) witnessed, 3 short of
+the pull-in line". That is the metal fault witness this entry's re-point asked
+for — a miss, not a latch, with the pack fine. What remains owed: the
+**held-dead-rail half** (a `TEST PRE-DIVE` that must refuse the BATTERY step
+naming `coil rail stayed below its pull-in line while the valve was driven` —
+needs the boost input physically pulled across a whole check; the port-open
+resets keep clearing the latch, so this needs a deliberate bench leg with the
+owner's hand on the supply), the **low-pack margin** leg, and attribution of
+why 17:21 missed while the 17:41 rounds drove 901–916 mV (boost re-energising
+after the pack swap is the named-but-unproven neighbourhood).
+
 
 ### P10 — a bus error line the bench cannot attribute, and an observation that does not exist — **closed, 2026-12-02: the healthy-24 h count came back zero**
 
@@ -3245,6 +3263,75 @@ the offer stands here so the next round can take it up without re-deriving it.
 witnessed only by the beat stream (`panic_lines`, the last healthy beat, the reset
 reason) — address unknown a second time by construction.
 
+**2026-12-08 follow-up — a second WDT-class reset on metal, and the console copy
+was cut again.** The §1 P28 event (handset-flood TASK_WDT abort, 20:20:11) is the
+same retention story: `Backtrace: 0x40083ae9:0x3ffbfd7c |<-CORRUPTED` on the
+console, `rst:0xc (SW_CPU_RESET)` after a task_wdt abort — a WDT-class path this
+build cannot write a dump from. The coredump partition was NOT re-read that night
+(the bench venv carries no esptool; BENCH's vendor tree rule), so "no new dump" is
+the mechanism's prediction here, not a fresh read.
+
+---
+
+### P28 — a legal-rate handset command flood starves the `uart2` bridge task's watchdog, and TASK_WDT takes the board down mid-dive into SAFE (2026-12-08, open)
+
+**What happened.** During a P25 stress-leg attempt (scratch driver, not a repo
+tool): the leg opened both ports at 20:20:0x, `DIVE START` was accepted
+(`OK DIVE`, 20:20:08), and the harness then flooded the handset line with **2
+commands every 0.3 s** (`LOG LIST` — legal mid-dive — plus `GET STATE`, which is
+NOT a published key: each cost an `ERR unknown key`, itself rate-limited to one
+per 2 s per the protocol's own flood defence). Total ≈ **6.7 commands/s**.
+At **20:20:11**, 3 s into the dive, `task_wdt` fired:
+
+```
+E task_wdt: Task watchdog got triggered. The following tasks did not reset the
+            watchdog in time:  - uart2 (CPU 1)
+E task_wdt: Tasks currently running:  CPU 0: ipc0   CPU 1: hud
+E task_wdt: Aborting.
+abort() was called at PC 0x400ffe80 on core 0
+Backtrace: 0x40083ae9:0x3ffbfd7c |<-CORRUPTED
+ELF file SHA256: fc661f8536954f94        (= the flashed release image)
+rst:0xc (SW_CPU_RESET)
+```
+
+**The safety chain worked — that part is witnessed green.** The reboot came up
+with the console printing `** solenoid pin left failsafe-high-impedance, no
+control task` and `SAFE MODE: handset link up, ACK only; web AP offline`;
+dive continuity was carried (`continuity: record 93 … carried into the next
+dive`); a web storm launched seconds later correctly got **0/184 answered**
+(the AP is genuinely offline in SAFE — the board was honestly dark, not
+misreporting); `ACK` restored it (`OK SAFE RESTART`, `T,` → `STANDBY`). A
+mid-dive board loss that lands in SAFE-with-continuity is exactly what the
+fail-closed skeleton promises.
+
+**The finding is the loss itself:** the diver's command path, at a rate a
+115200-baud handset can legally produce, starved `uart2` past its watchdog
+budget. Evidence: `logs/p25_stress_20261208_201944_console.log` +
+`_handset.log`; storm report `logs/p25_storm_web3.log` (0/184, floor 24 — its
+refusal-to-pass gate did its job).
+
+**Not proven.**
+- **Attribution:** the backtrace is CORRUPTED; WDT names `uart2` un-fed with
+  `hud` running. `LOG LIST` mid-dive reads the log store (a `g_logMtx` + flash
+  path — §1 P25's door) and the dive had just started (continuity seed, surface
+  record 492 appended one line before the abort) — plausible that a session
+  operation blocked the bridge, but nothing in this capture proves which call.
+- **The rate question:** the protocol rate-limits **error replies** (one/2 s)
+  and says nothing about a max legal-command rate; whether "the bridge must
+  survive line-rate command streams" is a requirement is a **protocol/safety
+  decision for the owner** — it decides whether this is a bug or a spec hole.
+- **Reproduction:** one instance; a same-shape run at 1 command/s (the
+  plausible handset cadence, run 4 of the same leg, 20:2x) did not crash —
+  filed as the lower bound found so far, not as a passing rate.
+- **Dump retention:** see §1 P27 follow-up above — WDT class, cut copy, no
+  partition re-read that night.
+
+**Next moves if chased (owner's call):** the existing `esp32_twdtmeasure` /
+`twdtmask` bench envs put numbers on the task budgets; attribution needs a
+probe-instrumented `uart2` command path (queue depth, blocking call); the
+protocol question above should be answered before any firmware change, because
+the fix differs (bridge queue/priority vs a published command-rate limit).
+
 ---
 
 ## 2. The finding index
@@ -3308,6 +3395,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P25** (2026-12-05) | the surface log parks **one** pending record, and at the dive edge two verdicts arrive inside 30 ms: `session_wiring.cpp:536` (`if (g_surfPendingDue) g_surfLost++; // a record displaced is a record lost`) then overwrites the slot, so the **older** record disappears — witnessed in 7 of 7 dive-creating acceptance runs (`… DEFERRED` ×2 then `surfskip=1` at the next beat). The lost record is identifiable as the aborted air-calibration verdict (`id 7 value 4`): the print order names it, and `/surface.csv` (`SURFACE,1,256,119,374`) holds **no value-4 row at all** across four runs that printed the abort | **open, ruled 2026-12-06**: reproduced 7/7 (six runs on 2026-12-05, one on 2026-12-04); the collision and the counter are witnessed, and as of the evening's probe leg the **holder and its hold time are measured**: the control task's own full-ring append — `surf:store-compaction` 305/325/530/347 ms plus 165–180 ms write inside the log lock, attributed end to end with zero unattributed time (`logs/accept_20261205_205246_*`, `bench_cycleprobe.py` exit 0) — for a few hundred ms against `logLockTry(2u)`'s single 10 ms tick; what is **not** witnessed is a direct lock-hold duration (the brackets measure the holder's call, not a blocked waiter's wait) | owner ruled (a) a 2–3 slot queue and (b) the LittleFS commit off ControlTask; **implemented host-side 2026-12-06**: `src/log/surfgate.h` (post on ControlTask, drain on HudTask, `SURFACE_PENDING_SLOTS=3`, oldest dies and is **named**, `BUSY` requeues uncounted, `FAILED` drops and counts), `SURFACE_DRAIN_BUDGET_MS=100`, the ControlTask retry deleted, the dive closer draining on the command task, and `hw_accept` grading the counter↔named-loss **pairing**. Witnessed so far: native+native_o2 **1284 exit 0**, `hw_accept --selftest` **364 exit 0**, `bench_cycleprobe --selftest` **24 exit 0** (incl. the `--expect-split` bounds mode), both device builds exit 0, eight mutants reddened with byte-identical restores. **Not yet on metal** (the 24 h soak owns the console), and the split's own new risk — `logskip=` while HudTask holds the log lock — was metered **thin** 2026-12-06 night: the split battery's 24 beats all read `logskip=surfskip=contskip=0` (first green on a dive-creating capture); full dive-row-contention metering stays owed. (c) publish ring fill/`seq`-range/compactions: fill/pending/compactions landed as D3 2026-12-06; the seq-range half ruled approved 2026-12-07, landed host-side as `surflo=` (HB tail, cached — never a beat scan), metal witness rides the next flash | §1 P25 |
 | **P26** (2026-12-06) | the bench's rail identity `pulses >= rfires+rmiss+rblind` double-counted `rmiss` — `rail.h fireEnd()` counts a miss *inside* `rfires` — and reddened 4 honest beats in each of two starved-rail batteries | **closed same night:** identity corrected to `pulses >= rfires+rblind` + `rmiss <= rfires` in both graders and the firmware comment; +2 fixtures each, mutations both directions (`applied=` lines), restores byte-identical; `hw_accept --selftest` 366 fixtures exit 0; the same captures replay 0 failures; the 2026-12-04 "impossible beat" verdict corrected — that beat was always honest | §1 P26 |
 | **P27** (2026-12-07) | the shipping build carries a flash-coredump writer that can never fire for the one panic class this board has actually suffered: `TG0WDT_SYS_RESET` cuts the panic path before the writer, so a WDT-class crash arrives with no dump by construction | **open, filed at P17's close by owner ruling:** the 2026-11-30 crash's write never started; the partition's only ELF belongs to an older build (digests `8ac1bbe42a35f2ee` vs `07c296f1b8a2f13a`/`5ed607bdf2233285`, re-read md5-identical 2026-12-02/2026-12-06, decode refusals exit 1); the writer has never had any crash to keep (config is symbol+table evidence, not a witnessed write); UART-dump probe env costed, offered, declined 2026-12-07 | §1 P27 |
+| **P28** (2026-12-08) | a legal-rate handset command flood (≈6.7 cmd/s, `LOG LIST` + invalid-key ERRs) starved the `uart2` bridge task's watchdog 3 s into a dive; TASK_WDT aborted the board into SAFE | **open:** fail-closed chain witnessed working (solenoid high-Z, SAFE + ACK-only, web honestly dark to a storm 0/184, continuity carried, `ACK` → `STANDBY`); attribution unproven (backtrace CORRUPTED; `LOG LIST` mid-dive on the store door is a named candidate); one instance, no crash at 1 cmd/s (lower bound, not a spec rate); the open decision is whether "bridge survives line-rate streams" is a protocol requirement — owner's call; retention gap re-witnessed (WDT class, cut console copy → P27 follow-up) | §1 P28 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

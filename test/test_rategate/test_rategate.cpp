@@ -185,6 +185,52 @@ void test_uart2_task_wires_the_gate_before_the_router() {
     TEST_ASSERT_MESSAGE(src.find("Verdict::DROP:") != std::string::npos, "DROP arm missing");
 }
 
+// Line-level source scan helpers: a substring find can be satisfied by a
+// COMMENTED-OUT call — the first mutation run on this very anchor proved it
+// (feed commented, suite stayed green). Effective = a line that contains the
+// token and does not begin with a comment marker.
+static std::vector<std::string> splitLines(const std::string& s) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t nl = s.find('\n', pos);
+        if (nl == std::string::npos) { out.push_back(s.substr(pos)); break; }
+        out.push_back(s.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    return out;
+}
+
+static int findEffectiveLine(const std::vector<std::string>& lines, const char* tok) {
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (lines[i].find(tok) == std::string::npos) continue;
+        size_t first = lines[i].find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        if (lines[i].compare(first, 2, "//") == 0) continue;   // commented out: not effective
+        return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void test_drain_loop_feeds_after_each_command() {
+    // §1 P28 fix anchor: the pump-batch crash shape died because the drain
+    // loop feeds the watchdog AFTER each completed command line (M-1's rule).
+    // Positional grading on EFFECTIVE lines, not presence-only: the feed must
+    // follow handleLine (a feed before the work is an excuse, and would keep a
+    // wedged command alive forever — the very hang this task exists to catch).
+    const std::string src = readRepoFile("/src/comms/uart2_task.cpp");
+    const std::vector<std::string> lines = splitLines(src);
+    const int call = findEffectiveLine(lines, "session().handleLine(");
+    const int feed = findEffectiveLine(lines, "util::wdtFeed();");
+    const int pumpFeed = findEffectiveLine(lines, "esp_task_wdt_reset();");
+    TEST_ASSERT_TRUE_MESSAGE(call >= 0, "transport lost its router call");
+    TEST_ASSERT_TRUE_MESSAGE(feed >= 0, "the drain loop lost its per-command feed");
+    TEST_ASSERT_TRUE_MESSAGE(pumpFeed >= 0, "transport lost its pump-end feed");
+    TEST_ASSERT_TRUE_MESSAGE(feed > call, "the per-command feed sits BEFORE handleLine — an excuse, not evidence");
+    TEST_ASSERT_TRUE_MESSAGE(feed < pumpFeed,
+        "the per-command feed sits after the pump-end feed — it is not inside the drain loop");
+}
+
 void test_notice_text_matches_the_published_sentence() {
     // docs/HANDSET_PROTOCOL.md publishes `ERR rate limit`; a firmware sentence
     // that drifts from the contract is caught here AND on metal by the leg.
@@ -209,6 +255,7 @@ int main() {
     RUN_TEST(test_idle_does_not_fund_a_flood);
     RUN_TEST(test_millis_wrap_refills_correctly);
     RUN_TEST(test_uart2_task_wires_the_gate_before_the_router);
+    RUN_TEST(test_drain_loop_feeds_after_each_command);
     RUN_TEST(test_notice_text_matches_the_published_sentence);
     return UNITY_END();
 }

@@ -11,13 +11,19 @@
 // overlong burst gets one ERR and its whole line is dropped (no echo storm, no
 // unbounded buffer, no truncated command executed), the published command-rate
 // limit (proto::CommandRateGate, P28 ruling 2026-12-08) drops over-limit
-// commands before they reach the router, and the watchdog is fed
-// once per pump. One command does not return from a pump in bounded time:
-// `LOG EXPORT` streams the whole dive through the sink below, so the link feeds
-// from inside that row loop as each row reaches the wire (review M-1,
-// util/wdtfeed.h). Neither feed is a way to survive a hang: if Serial2 wedges,
-// both stop being reached, and this task dies into the supervisor's SAFE
-// policy — logging dies before control, never the other way round.
+// commands before they reach the router, and the watchdog is fed once per pump
+// AND once per completed command line. The per-line feed (util/wdtfeed.h,
+// review M-1's rule: a feed AFTER finished work is evidence) landed because
+// §1 P28's metal witness showed the once-per-pump feed alone mistook a
+// busy-but-progressing drain loop for a hang: this loop digests every arrived
+// byte before the pump-end feed, so an intake faster than the bridge crossed
+// the 3 s budget inside one never-draining pump. One command still does not
+// get to skip a budget either: `LOG EXPORT` streams the whole dive through the
+// sink below, and the link feeds from inside that row loop as each row reaches
+// the wire (review M-1). Neither feed is a way to survive a hang: if Serial2
+// wedges, or one command wedges, the feeds stop being reached, and this task
+// dies into the supervisor's SAFE policy — logging dies before control, never
+// the other way round.
 // ============================================================================
 #include "uart2_task.h"
 
@@ -30,6 +36,7 @@
 
 #include "comms/session.h"
 #include "util/stackwatch.h"
+#include "util/wdtfeed.h"   // per-command feeds: the P28 pump-batch fix (review M-1 pattern)
 #include "util/bootstack.h"   // §1 P21 probe; compiles to nothing unless -DBOOTSTACK
 #include "comms/uart_proto.h"
 #include "config/pins.h"
@@ -86,6 +93,20 @@ void uart2Task(void*) {
                         default:
                             break;
                     }
+                    // §1 P28 metal witness 2026-12-08: the crash shape was the
+                    // PUMP BATCH — this inner loop digests every arrived byte
+                    // between the once-per-pump feeds, so an intake faster than
+                    // the bridge (a dive edge + a handset flood) crosses the
+                    // 3 s budget inside one never-draining pump. A completed
+                    // command line is exactly the unit of work util/wdtfeed.h
+                    // is for (review M-1, the export rows): feed AFTER it, so
+                    // backlog costs the diver latency, never a life — and a
+                    // command genuinely wedged inside one call still never
+                    // feeds, so the watchdog still kills the hang it exists
+                    // for. (P28's dumps: the snapshot caught a flash handshake
+                    // mid-batch, not one 3 s call — single commands at the
+                    // dive edge came back clean x3.)
+                    util::wdtFeed();
                     break;
                 case proto::LineReader::Out::TOO_LONG:
                     Serial2.print(rx.errText());

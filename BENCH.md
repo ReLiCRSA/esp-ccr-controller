@@ -4912,6 +4912,56 @@ is the first combo soak whose whole window is pack-fed at the moment it starts.
   `batlow=0`), closes ~Dec-08 17:57. Era shape expected: all beats
   `hb_surflo_pre_lines` until `surflo=` is flashed.
 
+## 2026-12-08 evening — the first fully battery-fed 24 h soak closes clean: exit 0, counters never moved all day
+
+Graded at the close automation's hour (18:00), after the logger self-terminated and
+`lsof /dev/ttyUSB0` proved the port free (exit 1) and PID 504108 gone — the holder
+check, not `ps` alone, per the wrapper-PID lesson.
+
+- **Window:** `logs/soak_20261207_175736.log`, started 2026-12-07 17:57:36, final
+  beat **2026-12-08 17:57:33** — the full 24 h. 17 270 lines = **17 266 HB beats**
+  + 4 named lines (below). The soak inherits the verify-round boot (~17:54:59 —
+  first beat `smp=1181`, no boot banner: that port open did NOT reset the board).
+- **Close grade (exit 0):** `tools/soak_replay.py logs/soak_20261207_175736.log
+  --want-max max_surfskip=0 --want-max max_logskip=0 --want-max max_contskip=0
+  --want-min stk_floor_min=2048 --want-max max_railumax=799 --want boots=0
+  --want fatal=0 --want panic_lines=0 --want gap_events=0` → **exit 0**.
+  Counters: boots/safe_boots/fatal/panic_lines/gap_events **0**; max
+  surfskip/logskip/contskip **0**; **stk floor 2176 B (sensor slot, same holder
+  every beat)**; **max_railumax 142 mV**; `railstate=0` on all 17 266 beats;
+  `max_worst_ms 6` (bound 20); `i2cerr=0` (i2c keys `{}`); rail counters
+  fire/overvolt/unseen/stuck/pre-fire 0/0/0/0/0; drive-window peak 900 mV,
+  0 missed, 0 blind; ring fill max 254 / 0 compactions / 0 pending.
+- **Pack-fed, first time for every hour of a window:** vbat band **4.02–4.06 V**
+  across 24 h, **zero** `batlow=1` beats — pack behaviour indistinguishable from
+  the supply-fed runs. Bench state, not a finding; nothing chased.
+- **Heap:** minima 134 208 free / 51 188 biggest block, already plateaued by hour
+  5 and unmoved for 19 h; 0 exports refused, 0 streams cut — headroom, not a
+  refusal, under the P13/P15 route policy.
+- **Named noise, not chased:** the 4 non-HB lines are one `WIFI_IDLE_MIN` radio-down
+  transition (21:47:54–55: `wifi: radio down`, `web: radio off`) and the 2 radio-stack
+  console lines that ride it (`WiFiUdp parsePacket … 128`, `esp_wifi_get_mac …
+  12289`) — exactly the logger's named-noise class (summary: `coreerr=2(radio=2)`);
+  IDF panic lines 0, non-UTF-8 lines 0, no sidecar needed.
+- **Era shape:** `hb_surflo_lines 0`, `hb_surflo_pre_lines 17 266`, summary
+  `surflo(min/max)=None/None` — correct, `surflo=` is in git but not flashed.
+- **Five in-run health replays, all exit 0, counters never moved:** Dec-07 18:09
+  (148 beats), Dec-08 06:42 (9 173), 12:00 midday automation (12 987), 15:08
+  (15 248), 17:24 (16 872). Stack floor read 2176 B at every one.
+- **Era captures re-witnessed the same day:** `soak_20261201_171147` **exit 0**;
+  `soak_20261205_210353` **exit 0** on its documented era bound `stk_floor_min=512`
+  (floor 588 B held by `hud` — pre-D1 image); `soak_20261206_225332` P17-class
+  claims **exit 0** (its full-bounds exit 1 with the named 834 stands as written).
+  One bounds error made and corrected the same evening: grading the Dec-05 capture
+  with the D1-era `stk_floor_min=2048` reddened on hud's 588 B — a wrong bound for
+  that era, not a regression; the capture's own documented boundary tooth (589 →
+  exit 1, this file's era-bounds table) still holds.
+- **P17 follow-up, no re-ruling:** the closed tally stands at 66.2 h as ruled; this
+  run adds a 4th consecutive clean soak (24.00 h, all zeros) — the class stays quiet,
+  `panic_lines` stays in the gate.
+- **P24:** the 24 h passive watch produced **no** `railstate=4` and no over-bound
+  `railumax` — plateau 142 mV all day; the Dec-05 latch remains the only sighting.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

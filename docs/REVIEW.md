@@ -2100,6 +2100,12 @@ and re-opens this under its own beat. The retention defect that motivated step 2
 "second defect" leaves P17 as **P27**, still open; the `CONFIG_ESP_COREDUMP_ENABLE_TO_UART`
 probe env was costed and offered 2026-12-07, and the owner declined it for now.
 
+**2026-12-08 follow-up, no re-ruling:** the closed tally stands at 66.2 h as
+ruled, but the watch has a 4th clean soak now — the battery-fed 24 h
+(`logs/soak_20261207_175736.log`, 17 266 beats, close replay exit 0, five in-run
+health replays all exit 0): clean idle watch would read **90.2 h** if the claim
+were re-measured. The class stays quiet; `panic_lines` stays in the gate.
+
 ---
 
 ### P18 — a calibration write re-scales every cell at once, and the collapse gate reads a scale step as a falling loop — **open, deferred by the owner 2026-12-03 until the rig is on gas; the size of the step is metered, the trip is not**
@@ -2908,6 +2914,13 @@ has produced. The battery-fed 24 h soak running from 17:57 extends the passive
 watch on the same field (its close automation names the rule: an over-bound
 `railumax` without owner bench handling is a genuine P24 sighting, named with
 its own beat).
+
+**2026-12-08 close — that watch came back clean.** The battery-fed soak ran its
+full 24 h (`logs/soak_20261207_175736.log`, 17 266 beats, BENCH.md Dec-08
+section): `railstate=0` on every beat, `railumax` plateau **142 mV** — no
+over-bound sample and no second latch; with a healthy pack the field never even
+left the idle floor. The 2026-12-05 latch remains the only sighting this
+hardware has produced.
 
 ### P25 — the surface log's one pending slot loses a record at the dive edge, and the record it loses is the aborted air-calibration verdict (2026-12-05, open: holder measured; (a)+(b) ruled 2026-12-06 and **metal-witnessed the same night** — the split's battery rows read loss-green (thin: 24 beats), and D2's drop-8 batch was seen on metal exactly as ruled (one batch for six appends, fill 256→254; the retention cost, a floor of capacity−slack+1, is now encoded in the persistence witness); (c) **partially landed** as D3's `surfpend=/surfill=/surfcomp=` fields — the seq-range half ruled approved 2026-12-07 and landed host-side as `surflo=`; its metal witness rides the next flash)
 

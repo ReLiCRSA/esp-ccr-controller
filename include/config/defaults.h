@@ -252,6 +252,19 @@
 // ADC noise at idle and the standing-rail explanation is out.
 #define VRAIL_STUCK_SAMPLES                 2
 
+// §1 P24 (2026-12-05): one latched stuck-high verdict used to be write-once, so
+// two odd samples — provenance unverified in the one sighting this rig has
+// produced — locked the pre-dive solenoid step for the whole boot with no path
+// back. Owner ruling 2026-12-09, option (ii): the latch RETIRES after this many
+// CONSECUTIVE clean undriven sweeps, symmetric with the fire-miss retirement
+// below — a condition verifiably gone should not sentence the boot, and the
+// retirement must itself be debounced: any high sample restarts the count. At
+// the 1 Hz sweep rate this is ~5 s of witnessed clean idle; the event is NOT
+// erased — HB `railumax=` keeps the peak that caused it for the whole boot.
+// What this rule does NOT retire: over-volt/divider faults (latched until boot
+// by plan) and fire-miss (retired by its own good-fire rule).
+#define VRAIL_STUCK_CLEAR_SAMPLES           5
+
 // How many clean windows retire a witnessed fire-miss. One sag-shaped window on a
 // cold or half-drained pack is not a permanent fault, and a battery marker that
 // can never be retired without a power cycle is how a diver learns to ignore the

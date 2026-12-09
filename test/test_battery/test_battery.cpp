@@ -292,6 +292,74 @@ void test_rail_high_with_nothing_commanded_is_a_fault() {
                               "the stuck-high run must restart on any low sample");
 }
 
+// §1 P24, owner ruling 2026-12-09 (ii): the stuck latch RETIRES after
+// VRAIL_STUCK_CLEAR_SAMPLES consecutive clean undriven sweeps — graded in all
+// three shapes the rule can get wrong: it must retire at N, must NOT retire
+// below N, and any high sample must restart the retirement count. And the
+// evidence must survive the retirement: the latch stays nameable from the beat.
+void test_rail_stuck_latch_retires_after_clean_sweeps() {
+    // The N itself is the owner's ruling (2026-12-09), asserted as a literal so
+    // widening the constant cannot silently walk the suite green (the same rule
+    // that pinned the ReplyWindow bound).
+    TEST_ASSERT_EQUAL_INT_MESSAGE(5, VRAIL_STUCK_CLEAR_SAMPLES,
+        "the retirement count moved away from the ruling — PLAN.md's rail-verdict "
+        "row and this assertion must be re-ruled together");
+    Rail r;
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);        // latches
+    TEST_ASSERT_TRUE(r.stuckHigh());
+    TEST_ASSERT_EQUAL_INT(Rail::kStuckHigh, r.state());
+
+    for (int i = 1; i < VRAIL_STUCK_CLEAR_SAMPLES; i++) {
+        r.noteUndriven(VRAIL_ADC_FLOOR_MV);
+        TEST_ASSERT_TRUE_MESSAGE(r.stuckHigh(),
+            "the latch retired BEFORE N clean sweeps — the retirement must be "
+            "debounced exactly like the latch is");
+    }
+    r.noteUndriven(VRAIL_ADC_FLOOR_MV);            // the Nth clean sweep
+    TEST_ASSERT_FALSE_MESSAGE(r.stuckHigh(),
+                              "N consecutive clean undriven sweeps must retire the latch");
+    TEST_ASSERT_EQUAL_INT(Rail::kOk, r.state());
+    TEST_ASSERT_FALSE(r.faulted());
+    // The EVIDENCE is not retired: the peak that caused the latch is still on
+    // the beat, so a retired verdict is still nameable after the fact.
+    TEST_ASSERT_TRUE_MESSAGE(r.undrivenMaxMv() >= VRAIL_FIRE_MIN_MV,
+        "retirement erased the readings behind the latch — railumax= must keep them");
+
+    // A high sample inside the retirement run restarts it (both counters).
+    Rail r2;
+    r2.noteUndriven(VRAIL_FIRE_MIN_MV + 10);
+    r2.noteUndriven(VRAIL_FIRE_MIN_MV + 10);       // latches
+    for (int i = 0; i < VRAIL_STUCK_CLEAR_SAMPLES - 2; i++)
+        r2.noteUndriven(VRAIL_ADC_FLOOR_MV);       // almost enough
+    r2.noteUndriven(VRAIL_FIRE_MIN_MV + 10);       // the condition is back: reset
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, r2.stuckCleans(),
+        "a high sample did not restart the retirement count");
+    for (int i = 0; i < VRAIL_STUCK_CLEAR_SAMPLES - 1; i++)
+        r2.noteUndriven(VRAIL_ADC_FLOOR_MV);
+    TEST_ASSERT_TRUE_MESSAGE(r2.stuckHigh(),
+                             "one short of N clean sweeps must NOT retire the latch");
+    r2.noteUndriven(VRAIL_ADC_FLOOR_MV);           // now N in a row
+    TEST_ASSERT_FALSE(r2.stuckHigh());
+}
+
+// Retirement must touch ONLY the stuck verdict: an over-volt (divider) fault
+// and a fire-miss keep their own rules, so a run of idle sweeps cannot silence
+// the fire witness or the rated-band complaint.
+void test_clean_sweeps_retire_stuck_but_nothing_else() {
+    Rail r;
+    fireWindow(r, VRAIL_OVERVOLT_MAX_MV + 1);      // divider-class fault
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);
+    r.noteUndriven(VRAIL_FIRE_MIN_MV + 10);        // stuck latches on top
+    TEST_ASSERT_EQUAL_INT(Rail::kStuckHigh, r.state());   // precedence unchanged
+    for (int i = 0; i < VRAIL_STUCK_CLEAR_SAMPLES + 5; i++)
+        r.noteUndriven(VRAIL_ADC_FLOOR_MV);        // far past the retirement
+    TEST_ASSERT_FALSE(r.stuckHigh());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(Rail::kOverVolt, r.state(),
+        "the stuck retirement leaked into the over-volt verdict");
+    TEST_ASSERT_TRUE(r.faulted());
+}
+
 // §1 P24 option (iii): the latch's inputs on the wire. The field is the peak of the
 // UNDRIVEN path only — a drive-window peak is normal and would make it useless — and
 // the latch case can now be read off the publish instead of inferred.
@@ -595,6 +663,8 @@ int main() {
     RUN_TEST(test_window_with_no_sample_is_blind_not_a_pass);
     RUN_TEST(test_fire_miss_retires_only_after_a_clean_run);
     RUN_TEST(test_rail_high_with_nothing_commanded_is_a_fault);
+    RUN_TEST(test_rail_stuck_latch_retires_after_clean_sweeps);
+    RUN_TEST(test_clean_sweeps_retire_stuck_but_nothing_else);
     RUN_TEST(test_undriven_peak_is_published_and_undriven_only);
     RUN_TEST(test_overvolt_window_is_a_divider_fault);
     RUN_TEST(test_idle_zero_is_not_a_fault);

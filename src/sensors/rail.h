@@ -124,8 +124,19 @@ public:
         if (adcMilliVolts >= VRAIL_FIRE_MIN_MV) {
             if (stuckRun_ < 255) ++stuckRun_;
             if (stuckRun_ >= VRAIL_STUCK_SAMPLES) stuck_ = true;
+            stuckClean_ = 0;   // any high sample restarts the retirement count
         } else {
             stuckRun_ = 0;
+            // §1 P24, owner ruling 2026-12-09 (ii): the latch retires after
+            // VRAIL_STUCK_CLEAR_SAMPLES consecutive clean undriven sweeps —
+            // symmetric with the fire-miss retirement in fireEnd(). A verdict
+            // whose condition is verifiably gone stops refusing pre-dive; a
+            // condition that persists, or returns inside the run, keeps the
+            // refusal. The EVIDENCE is not retired: undrivenMaxMv_ keeps the
+            // peak for the whole boot, so a retired latch is still nameable
+            // from the beat (`railumax >= 800` with railstate back to 0).
+            if (stuckClean_ < 255) ++stuckClean_;
+            if (stuck_ && stuckClean_ >= VRAIL_STUCK_CLEAR_SAMPLES) stuck_ = false;
         }
     }
 
@@ -139,10 +150,14 @@ public:
     bool implausible() const { return aboveBand(); }
     bool fireMissSeen() const { return miss_; }
     bool stuckHigh() const { return stuck_; }
-    /// The consecutive-undriven-samples counter behind the write-once latch —
-    /// published so a probe run can watch the latch APPROACH (P24's decay half
-    /// is metered against the sample interval, not the verdict). Read-only.
+    /// The consecutive-undriven-samples counter behind the latch — published so
+    /// a probe run can watch the latch APPROACH (P24's decay half is metered
+    /// against the sample interval, not the verdict). Read-only.
     uint8_t stuckRuns() const { return stuckRun_; }
+    /// The mirror counter: consecutive CLEAN undriven sweeps since the last high
+    /// one. It is what retires a latched stuck verdict (P24 ruling (ii));
+    /// published so a metal leg can watch the retirement APPROACH too.
+    uint8_t stuckCleans() const { return stuckClean_; }
     /// Peak node mV on the UNDRIVEN path since boot — the input that WOULD be
     /// evidence if stuck_ latches. §1 P24's latch has never been able to witness
     /// its own cause (the readings that tripped it were never published); this is
@@ -191,5 +206,6 @@ private:
     uint16_t lastMaxMv_ = 0;
     uint8_t goodRun_ = 0;
     uint8_t stuckRun_ = 0;
+    uint8_t stuckClean_ = 0;   // consecutive clean sweeps: retires stuck_ (P24 ii)
     bool miss_ = false, stuck_ = false, overVolt_ = false;
 };

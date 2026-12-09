@@ -882,9 +882,13 @@ folds.
 The coil rail's latch inputs ride the heartbeat tail too, appended after the surface
 ring fields: `railumax=<mV>` is the highest node reading the controller has ever taken
 while it had **nothing commanded** (drive-window samples never enter it). It exists
-because the write-once stuck-rail latch could never witness its own cause — the readings
-that trip it were never published. Append-only as always: a client that does not know it
-ignores it, and `tools/hb_contract.py` refuses a firmware field that no reader folds.
+because the stuck-rail latch could never witness its own cause — the readings
+that trip it were never published. It keeps that evidence even after the verdict
+retires: the latch used to be write-once for the boot, and the 2026-12-09 ruling
+(§1 P24 (ii)) retires it after 5 consecutive clean undriven sweeps — the peak stays
+on the beat either way, so a retired latch is still nameable from the log. Append-only
+as always: a client that does not know it ignores it, and `tools/hb_contract.py`
+refuses a firmware field that no reader folds.
 
 The surface ring's sequence range completes the tail, appended after `railumax=`:
 `surflo=<seq>` is the lowest sequence still readable on the surface file, so a live

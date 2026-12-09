@@ -5204,6 +5204,33 @@ restored). Full write-up §1 P29; the M-2 idle-subscription claim falsified
   mid-request RST) — a true live counter is the deferred vendor-hardening
   decision's scope, not the visibility pass's.
 
+### 2026-12-09 — §1 P24 ruled (owner, option ii N=5): the stuck latch retires — host side landed, metal legs queued for the probe batch
+
+- Rule: `VRAIL_STUCK_CLEAR_SAMPLES=5` (`defaults.h`, provenanced) — five
+  CONSECUTIVE clean undriven sweeps retire `kStuckHigh`, any high sample
+  restarts the count (same debounce shape as the latch and as `miss_`'s
+  good-fire retirement); only the stuck verdict retires — over-volt stays
+  per-boot, fire-miss keeps its own rule; `railumax=` keeps the peak through
+  retirement so a retired latch is still nameable. Pre-dive (`predive.cpp:148`)
+  unchanged: it refuses while any railState is non-zero, and now that zero can
+  come back on its own.
+- Witnessed host-side 2026-12-09 (re-run to quote): two new `test_battery`
+  fixtures — retires at N / NOT below N / restart on a high sample / retired
+  but evidence kept; and a run of clean sweeps retires stuck but leaves
+  over-volt standing. N pinned as a LITERAL in the fixture (the ReplyWindow
+  rule: widening the constant cannot glide the suite green). Four mutations,
+  each `applied=1`, reddened by name: retire deleted, retire-after-one-sweep,
+  no-restart-on-high, N moved 5→9; restores byte-identical. Gate
+  `pio test -e native -e native_o2` exit 0 at **591+591**, `esp32` compiles
+  clean (no upload — the 12 h soak owns the console tonight).
+- **Queued metal legs** (next flash batch, after the soak closes): idle board,
+  inject ≥800 mV at the rail-sense node for ≥2 sweeps → latch with
+  `railumax=` jumping to the injected reading (the first latch this repo can
+  witness at its inputs); remove the injection → `railstate` walks 4→0 within
+  ~5 s with no reboot, pre-dive back to refusing at step 5 (no gas) not step 2.
+  The 2026-12-05 sighting itself stays unexplained — its readings predate
+  `railumax=`; P24 closes naming that residue.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

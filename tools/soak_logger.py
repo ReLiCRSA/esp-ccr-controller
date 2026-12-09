@@ -188,9 +188,21 @@ def soak_is_clean(stats: dict) -> bool:
     needs a client to ask for one, so it is reported, not gated. The three loss
     counters DID join the gate on 2026-12-06: they do not depend on anyone
     pressing Download — the machine dropped its own record — and §1 P25 showed a
-    lost surface verdict is a fact about the dive."""
+    lost surface verdict is a fact about the dive.
+
+    §1 P29 hardened the gate the next night, on a live witness: the 2026-12-08
+    capture's task_wdt panic printed its banner and `abort() was called` but no
+    `panic'ed`/`Guru Meditation` line (panic_lines stayed 0), and its crash boot
+    was the ONE boot the logger ever saw — the 23:07 boot predated the logger,
+    so the crash boot silently consumed the `boots <= 1` allowance. A crash had
+    boots=1, safe_boots=2, panic_lines=0: every gate term green. Now the
+    watchdog banner and the SAFE entry are gated under their own names, and the
+    gate no longer depends on the accident of whether the startup boot happened
+    to fall inside the logger's window.
+    """
     return (stats["boots"] <= 1 and stats["gap_events"] == 0
             and stats["panic_lines"] == 0
+            and stats["twdt_lines"] == 0 and stats["safe_boots"] == 0
             and stats["max_logskip"] == 0 and stats["max_surfskip"] == 0
             and stats["max_contskip"] == 0)
 
@@ -319,6 +331,9 @@ def new_stats() -> dict:
         # under its own name so a crash on a boot-less stretch of log cannot pass
         # the clean gate by hiding a boot inside its own garbled output.
         "panic_lines": 0,
+        # The watchdog-trip witness (§1 P29, 2026-12-09): the task_wdt banner,
+        # which can be the ONLY crash line a TWDT panic prints.
+        "twdt_lines": 0,
         # Capture honesty: how many console lines did NOT round-trip through
         # UTF-8, and how many of them were kept byte-exact in the .bin sidecar.
         # A soak record that says "0 lossy" is a claim; this is the evidence.
@@ -566,6 +581,17 @@ def classify_line(line: str, stats) -> str:
     if "M1 boot" in line:
         stats["boots"] += 1
         return "boot"
+    if "task_wdt: Task watchdog got triggered" in line:
+        # §1 P29, witnessed live 2026-12-09 00:24:54 (logs/soak_20261208_231216
+        # .log). A TWDT panic prints this banner, then `abort() was called at
+        # PC ...`, and can lose the `panic'ed`/`Guru Meditation` banner
+        # entirely — the log held the whole abort sequence and panic_lines
+        # stayed 0. The deliberate-abort probe builds (env:esp32_twdt*) abort
+        # WITHOUT this banner, so the banner distinguishes a real watchdog
+        # trip from a probe aborting on purpose: counted under its own name,
+        # gated (see soak_is_clean).
+        stats["twdt_lines"] += 1
+        return "twdt"
     if "panic'ed" in line or "Guru Meditation" in line:
         # The panic's own first line. Deliberately counted under its own name,
         # separate from `fatal` (the firmware's FATAL/PRIOR FAULT sentences): a
@@ -1162,6 +1188,27 @@ def selftest() -> int:
     if stats["panic_lines"] != 1:
         fails.append(f"an intentional abort() counted as a panic: {stats}")
 
+    # §1 P29's instrument gap, witnessed live 2026-12-09 00:24:54
+    # (logs/soak_20261208_231216.log): the task_wdt panic printed its banner,
+    # `abort() was called`, a corrupt backtrace and `Rebooting...` — no
+    # `panic'ed`/`Guru Meditation` line — and its crash boot was the ONLY boot
+    # in the window, so every gate term stayed green around a real crash.
+    # Graded in both directions: tonight's real banner must raise twdt_lines,
+    # and the deliberate probe abort() above must not (it did not — the count
+    # below is exactly the banner), and the gate decision on the real capture's
+    # counter set must reddened.
+    fixtures += 1
+    classify_line("E (4662883) task_wdt: Task watchdog got triggered. The "
+                  "following tasks did not reset the watchdog in time:", stats)
+    if stats["twdt_lines"] != 1:
+        fails.append(f"the task_wdt banner did not raise twdt_lines: {stats}")
+    fixtures += 1
+    crash = copy.deepcopy(base_stats)
+    crash.update({"boots": 1, "safe_boots": 2, "twdt_lines": 1, "panic_lines": 0})
+    if soak_is_clean(crash):
+        fails.append("a live task_wdt crash (boots=1, safe_boots=2, twdt_lines=1) "
+                     "still passed the clean gate")
+
     # §1 P10's instrument gap, 2026-12-04. The three error lines below are copied out
     # of the capture that exposed the gap (logs/p13_fragment_20261129_f.log: 63 non-HB
     # lines, none of them counted), so the pattern is pinned to the real shapes and not
@@ -1193,8 +1240,13 @@ def selftest() -> int:
             ("[21602322][E][vfs_api.cpp:105] open(): /littlefs/app.js does not exist, "
              "no permits for creation", dict(radio=3, core=4, nofile=1, other=0)),
             # an error line that is neither radio nor that noise: the residual, and the
-            # only one of the three a soak summary should make someone look at
-            ("E (400123) task_wdt: Task watchdog got triggered (CPU0)",
+            # only one of the three a soak summary should make someone look at.
+            # (§1 P29, 2026-12-09: the task_wdt BANNER that stood in this slot is no
+            # longer residual — it now has its own name, twdt_lines, graded below — so
+            # the residual exemplar is the banner's OWN continuation line, copied from
+            # the 2026-12-09 crash capture: the witness names the trip, and the
+            # residue around it still surfaces.)
+            ("E (4662883) task_wdt:  - IDLE0 (CPU 0)",
              dict(radio=3, core=5, nofile=1, other=1)),
     ):
         fixtures += 1
@@ -1342,6 +1394,10 @@ def main() -> int:
                         print(f"[soak] {time.strftime('%X')} ** PANIC (IDF dump): "
                               f"{line.strip()[:80]} — class in the text log, bytes in "
                               f"the sidecar (docs/REVIEW.md §1 P10)")
+                    elif label == "twdt":
+                        print(f"[soak] {time.strftime('%X')} ** TASK WATCHDOG TRIP "
+                              f"(§1 P29 — the banner is the witness; the Guru line "
+                              f"can be missing entirely) **")
                     elif label.startswith("i2c-fault:") and stats["i2c_fault_lines"] == 1:
                         print(f"[soak] {time.strftime('%X')} i2c bus fault "
                               f"attributed: {label[10:]} (§1 P10 — later ones count "

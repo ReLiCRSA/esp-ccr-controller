@@ -5131,6 +5131,43 @@ published bucket (cap 10, 3/s), and the identical re-run is exit **0** with
 witnessed on metal — un-paced arm IS the
 23:01 failure, paced arm the green re-run — `--selftest` exit 0 both times.
 
+## 2026-12-09 — the first 12 h soak on the fixed image dies at 72 min: a NEW watchdog class (hogged core 0 / idle0), witnessed live, decoded live, and the soak witness itself found blind
+
+The soak (started 2026-12-08 23:12) ran 72.7 clean minutes, then
+`logs/soak_20261208_231216.log` caught it end to end: 47 `tcp_accept(): _accept
+failed: pcb is NULL` lines in 4 s, `task_wdt … IDLE0 (CPU 0)` un-fed with
+`tiT` running on CPU 0, `abort() was called at PC 0x400fff4c`, `reset reason:
+TASK_WDT`, SAFE for the following 6.6 h (4888 `st=3` beats, counters 0, ACK
+restored). Full write-up §1 P29; the M-2 idle-subscription claim falsified
+(§5). Owner ruling: cut the soak, chase the dump.
+
+* **Dump read + decode, both exit 0** (`logs/coredump_p29_20261209.bin`,
+  `logs/coredump_p29_20261209_info.txt`): banner ELF `93b28eb1c3af68ea` =
+  this tree's `firmware.elf` hash, no rebuild needed — retention 3/3 for the
+  abort class. Stacks: `tiT` interrupted by `task_wdt_isr` (work stack
+  corrupted); `async_tcp` blocked in `sys_mbox_post(tcpip_mbox)` under
+  `with_tcp_core_lock` in a web-response `_ack`; all firmware tasks idle —
+  the per-command feed from P28 behaved; different victim, different core.
+* **The instrument gap the capture exposed:** replay of the capture graded
+  `boots=1, safe_boots=2, panic_lines=0` — the crash boot consumed the
+  `boots<=1` startup allowance (the startup boot predated the logger's
+  port-open) and the abort class printed no Guru line — so the old clean gate
+  would have exited **0** around a witnessed crash. Fixed same morning:
+  `twdt_lines` (the task_wdt banner under its own name — a probe build's
+  deliberate `abort()` cannot print it, so the existing probe exclusion
+  survives), `safe_boots` + `twdt_lines` joined `soak_is_clean`, live console
+  shout added, P10's residual exemplar moved to the banner's continuation
+  line (a real line from this capture).
+* **Graded 2026-12-09 (re-run to quote):** `soak_logger --selftest` **56
+  fixtures exit 0** (was 54); mutations both directions with `applied=1`
+  asserted — increment removed reddens the banner fixture by name, gate terms
+  removed redden the gate-decision fixture by name, restore byte-identical md5
+  then green (`/tmp/opencode/sl_mutA2.out`, `sl_mutB2.out`, scratch tree: the
+  record, not the bytes); replay of the REAL capture:
+  `soak_replay.py logs/soak_20261208_231216.log --want twdt_lines=1 --want
+  safe_boots=2` exit **0**, and `--want twdt_lines=0` exit **1** — the grader
+  now names this crash class and refuses the old vacuous pass.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

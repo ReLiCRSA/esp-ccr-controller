@@ -390,7 +390,12 @@ decides nothing, because nothing in the linked image initialises the watchdog be
 call, and `CONFIG_ESP_TASK_WDT_INIT` is a macro this SDK never reads. And it **subscribes
 no idle task at all** — the review's premise that a hogged core trips the watchdog through
 a CPU0 idle subscription describes machinery this build does not run, so the watchdog
-watches exactly the tasks that register.
+watches exactly the tasks that register. **(Corrected 2026-12-09, falsified by a live
+witness: §1 P29's crash banner names `IDLE0 (CPU 0)` un-fed — the TWDT DOES subscribe
+the CPU0 idle task on this build, and the very machinery this sentence called absent is
+now the first witnessed crash mechanism of a hogged core 0. The round's own §D line —
+"a web response that monopolises core 0 for >3 s will panic-reset into SAFE" — was the
+accurate one.)**
 
 What has not been done is driving the control cycle *toward* that number on purpose.
 `worst=` is graded at 800 ms and the supervisor reboots at `TASK_STALL_CONTROL_MS = 1500`
@@ -3261,6 +3266,11 @@ decode this board has produced — because the bench rebuilt the flashed commit
 `fc661f8536954f94` byte-for-byte; a git **worktree** rebuild hashes
 `be11c9f9…` instead (embedded paths differ). That same-directory rule is the
 trick and it rides BENCH.md so the next decode does not re-derive it.
+**Retention now stands 3/3 for the abort class:** the P28 metal crash and the
+2026-12-09 §1 P29 crash each left their own intact core on the single slot and
+each decoded exit 0 against a same-directory ELF (the P29 banner
+`93b28eb1c3af68ea` matched this tree's `firmware.elf` hash exactly, no rebuild
+even needed — the tree had not changed src since the flash).
 
 **What survives of the original entry:** the TG0WDT_SYS_RESET half — the one
 idle panic this board has actually suffered (P17's class) — still leaves no
@@ -3466,6 +3476,91 @@ writes with `_UplinkPacer`, a mirror of the published bucket; the identical
 re-run is exit **0** with zero refusals on the tool's wire
 (`logs/accept_20261208_230738_handset.log`), `--selftest` exit 0 both arms.
 
+### P29 — the web path on core 0 starves the CPU0 idle watchdog: a task_wdt panic during an idle soak, board into SAFE (2026-12-09, open)
+
+**Witnessed live by the soak.** The 12 h soak on the P28-fixed image
+(`logs/soak_20261208_231216.log`) ran clean for 72.7 min — 871 beats `st=0`,
+every counter 0 — then at 00:24:50–54 the console carried **47 lines of
+`tcp_accept(): _accept failed: pcb is NULL`** (AsyncTCP, ~7 ms apart — the
+only such burst in the capture), followed by `task_wdt: Task watchdog got
+triggered … - IDLE0 (CPU 0)`, `CPU 0: tiT`, `CPU 1: control`, `abort() was
+called at PC 0x400fff4c on core 0`, a CORRUPTED backtrace, and `Rebooting...`
+with boot banner `reset reason: TASK_WDT`. A fully idle board: no dive
+(`rec=0`, zero `D,` rows the whole run), zero handset traffic, 72 min into the
+boot. It came back **in SAFE mode and stayed 6.6 h** until an ACK (4888 beats
+`st=3`, `railstate=3` rail inhibited, HB still beating, counters 0) — the
+fail-closed chain, witnessed working, again. The soak was cut short by owner
+ruling after the capture: its clean-12 h witness is void by the crash itself,
+and the SAFE era was already witnessed 6.6 h.
+
+**The crash left its coredump — third consecutive abort-class retention
+(§1 P27's split holding 3/3) — and the decode re-framed the console story.**
+Read + decode exit 0 (`logs/coredump_p29_20261209.bin`,
+`logs/coredump_p29_20261209_info.txt`); the boot banner's ELF
+`93b28eb1c3af68ea` matches this tree's `firmware.elf` hash exactly — the
+same-directory rule (BENCH) paying for itself a third time. Stacks at the
+abort:
+* crashed thread **`tiT`** (lwIP tcpip, pinned to CPU 0): only the ISR frame
+  reads (`task_wdt_isr → abort` via `_xt_lowint1`) — the watchdog fired
+  **while tiT was running on CPU 0**. This is the first witnessed member of
+  the hogged-core-0 class that the review itself predicted (§D: "a web
+  response that monopolises core 0 for >3 s will panic-reset into SAFE") —
+  and it falsifies M-2's "subscribes no idle task at all" sentence, which
+  carries its correction in place.
+* `async_tcp` parked in `xQueueGenericSend` inside `sys_mbox_post(tcpip_mbox)`
+  under `with_tcp_core_lock` — blocked posting to the tcpip thread's mailbox
+  **while holding the tcp-core lock** — in `AsyncClientImpl::send` on a web
+  response's `_ack` path: **there was a live web client streaming at crash
+  time**.
+* every firmware task (`control`/`sensor`/`hud`/`uart2`/`loop`/`supervisor`)
+  in normal `vTaskDelay`; `uart2` idle at `uart2_task.cpp:125` with 3048 B
+  free stack — **not a P28 repeat**: the per-command-feed build behaved;
+  different victim, different core.
+
+**Named to one level; the snapshot cannot price it.** The listen pcb was gone
+(`pcb is NULL`) while AsyncTCP's accept loop kept trying (~4/s for 4 s); the
+tcpip mailbox was full; and CPU0's idle did not run for ≥3 s. Pcb-loss →
+accept spin → mailbox overflow → lock convoy → tiT never yields is the shape,
+but which link in that chain ate the 3 s the dump cannot say: why the listen
+pcb went NULL (client churn? a leak?), what tiT was executing (its work
+stack is corrupted in the dump), whether the mailbox filled before or because
+of the spin. And one input the record cannot see at all: **who the web client
+was** — one live connection streaming, ~4 connect attempts/s arriving, and HB
+carries no web-connection counter (visibility gap, named here; the web side
+has never been observable on the handset wire).
+
+**The capture exposed an instrument gap — closed the same morning (the P10
+pattern, second hit).** The named panic witness MISSED this crash: the
+task_wdt abort class printed banner + `abort() was called` + backtrace but
+no `panic'ed`/`Guru Meditation` line (grep of the capture: 0 — lost in the
+panic flood), and the crash boot was the ONLY boot in the logger's window
+(the 23:07 boot predated the logger's port-open), so `boots<=1` silently
+consumed the crash boot while `panic_lines==0` stayed green — **the full 12 h
+run would have exited 0 around a witnessed crash.** Hardened: `twdt_lines`
+counts the banner under its own name (the deliberate probe-build `abort()`
+cannot print it, so the existing probe exclusion still holds), `safe_boots`
+and `twdt_lines` joined the clean gate, the console now shouts the trip, and
+P10's residual slot moved to the banner's continuation line (real line from
+this capture). Witnessed 2026-12-09: `soak_logger --selftest` **56 fixtures
+exit 0**; mutations both directions — increment removed → reddens by name on
+the banner fixture; gate terms removed → reddens by name on the
+gate-decision fixture; `applied=1` asserted both; restore byte-identical md5,
+green; and the REAL capture replays `--want twdt_lines=1 --want safe_boots=2`
+exit **0**, `--want twdt_lines=0` exit **1**. The §5 row for the falsified
+"the soak gate reddens on a crash" arithmetic sits in the corrections table.
+
+**Next moves are a decision, not a measurement (owner's call, queued
+2026-12-09).** Options as they stand: (a) web-side hardening on the
+controller — bound connection churn / make the accept path yield and
+fail-safe — which reaches into the AsyncTCP/ESPAsyncWebServer vendor stack,
+PLAN.md territory; (b) accept SAFE as the mitigation — the board fail-closed
+visibly and an ACK restores it — but a MID-DIVE instance of this class ends a
+dive, and that severity question is the owner's, not mine; (c) visibility
+first: a web-connection counter on HB, then a bench reproduction (the
+web_storm shape at human connection rates, per P16's hardening precedent)
+before any firmware move. Not proven it reproduces at all: ONE live
+instance, 4 s of evidence, 72 min into a 12 h soak nobody was driving.
+
 ---
 
 ## 2. The finding index
@@ -3530,6 +3625,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P26** (2026-12-06) | the bench's rail identity `pulses >= rfires+rmiss+rblind` double-counted `rmiss` — `rail.h fireEnd()` counts a miss *inside* `rfires` — and reddened 4 honest beats in each of two starved-rail batteries | **closed same night:** identity corrected to `pulses >= rfires+rblind` + `rmiss <= rfires` in both graders and the firmware comment; +2 fixtures each, mutations both directions (`applied=` lines), restores byte-identical; `hw_accept --selftest` 366 fixtures exit 0; the same captures replay 0 failures; the 2026-12-04 "impossible beat" verdict corrected — that beat was always honest | §1 P26 |
 | **P27** (2026-12-07, corrected 2026-12-08) | retention of a flash coredump across WDT-class resets — **corrected by a pre-upload read:** the class splits. The `task_wdt` **abort** class DOES write: tonight's reproduction crash left an intact core named to the flashed app (`fc661f8536954f94`), decoded **exit 0** with full symbols via same-directory ELF rebuild of `2e92077` (`logs/coredump_preupload_20261208*`) — the first clean decode on this board, and it is what attributes §1 P28 | **open, narrowed:** only the `TG0WDT_SYS_RESET` class (P17's actual 2026-11-30 crash) still leaves no bytes — for that class the declined UART-dump probe env remains the only lever; older reads stand as read (partition held the foreign build `8ac1bbe4…` through 2026-12-06, exit-1 SHA-guard refusals); same-directory-rebuild rule now in BENCH so decodes don't re-derive it | §1 P27 |
 | **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog at dive edges under command load — on the OLD image (6.7 incident, 4 Hz×2) **and on the gated image** (8 Hz flood, jam with zero refusals); the rate-ladder bracketed the old-image threshold at 2–4 cmd/s (6/8 Hz arms VOID, corrected) | **closed, owner-ratified fix witnessed on metal:** the crash shape is the **pump batch** (once-per-pump feeds + unbounded drain; the dumps caught a flash handshake mid-batch, not one 3 s call — single commands ×3 clean, exit 0). Fix: `util::wdtFeed()` after each completed command line (M-1 rule, positional anchor on effective lines, mutation-self-caught); the gate (bucket 10, 3/s, notice 1/2 s, published) refuses cheap-command floods by name on metal (14 refusals, arithmetic exact). Identical 320-cmd flood that crashed the pre-fix image: no WDT, logskip 0, session healthy. Host gate 1168/1168. Residual, by design not defect: one genuinely wedged call still dies to the WDT (that is the watchdog's job); store I/O stays inline on the WDT task | §1 P28 |
+| **P29** (2026-12-09) | a task_wdt panic starved **`IDLE0` on CPU 0** during an idle soak: 4 s of AsyncTCP `tcp_accept ... pcb is NULL` (~4 connect attempts/s, one live web client streaming), then `reset reason: TASK_WDT`, board into SAFE for 6.6 h until ACK — witnessed live by the first 12 h soak on the P28-fixed image, which was cut short by owner ruling | **open, attributed to one level by its own coredump** (3/3 abort-class retention, §1 P27): `tiT` was running on CPU 0 at the abort; `async_tcp` blocked posting to a full `tcpip_mbox` under the tcp-core lock in a web-response send; every firmware task idle (NOT a P28 repeat). Unpriced: the pcb-loss cause, tiT's 3 s (corrupt stack), the web client's identity (no web counter on the wire — visibility gap). Side finding: the soak's clean gate would have exited 0 around this crash (crash boot consumed the `boots<=1` allowance, no Guru line for `panic_lines`) — witness hardened same morning (`twdt_lines` + `safe_boots` gated, selftest 56, mutations both ways); owner decision queued: vendor-stack hardening vs accept-SAFE (mid-dive severity question) vs visibility+repro first | §1 P29 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 
@@ -5135,7 +5231,9 @@ who has to catch the next one.
 | "`pio test -e native -e native_o2` → **1284 PASSED** (and **1266 at `994025d`**)", quoted in this document's P25 entry and in BENCH.md's gate table | never metered at any commit: the totals are the arithmetic of deltas (`1266 + 7 + 1 + 2 = 1276`, written as 1284). Re-measured 2026-12-06 in throwaway worktrees: **564** native-only at `7869755`, **555** at `994025d`; today **native 568, `native_o2` 568** (**1136** total, exit 0). The individual cases were always real — only the total was invented | this section's P4 entry, BENCH.md's gate table, and `tools/docs_audit.py --native`, which now re-measures the gate on every run and reddens a stale total
 | `logskip=`/`surfskip=`/`contskip=` are "CUMULATIVE lost-record counters since boot" (`soak_logger.
 | "a WDT-class panic therefore arrives with no bytes, on every build flashed to date" (§1 P27 as filed 2026-12-07) | the class splits: a `task_wdt` **abort** runs the panic handler and the writer — the 2026-12-08 pre-upload read found the reproduction crash's intact core named to the flashed app (`fc661f85…`), decoded exit 0 with full symbols (same-directory ELF rebuild of `2e92077`); only `TG0WDT_SYS_RESET` (P17's class) truly leaves nothing | §1 P27 (12-08 correction), §1 P28's attribution |
-| "the stall is ONE inline `LOG LIST` parked 3 s in the flash handshake" (§1 P28 attribution, written 2026-12-08 the same day) | a snapshot cannot price one call: **3 single-command probes at the dive edge came back clean (exit 0)**; the shape is the **pump batch** — the drain loop processes all backlog between the once-per-pump feeds, and at 4–8 Hz one batch crosses 3 s; every rate datapoint (2 Hz clean, 4 Hz jam, gated-image jam inside the burst-10 allowance) fits the batch arithmetic | §1 P28 follow-up (correction), `logs/p28_single_20261208_221836_*` |py`'s own comment, and the three fields the review names as the loss signal) — implying the soak watched them | true of the wire and of `hw_accept`, false of the 24 h grader: `soak_logger` never folded the tail, so the soak summary printed no loss figure and the replay had no such key — the one loss class that needs no client to trigger it was invisible to the long-run witness. Now folded (maxima + an era split) and joined the exit-code gate; **46 fixtures exit 0**, three mutations reddened, real-capture passes both eras | this section's P25 entry; BENCH.md's soak section
+| "the stall is ONE inline `LOG LIST` parked 3 s in the flash handshake" (§1 P28 attribution, written 2026-12-08 the same day) | a snapshot cannot price one call: **3 single-command probes at the dive edge came back clean (exit 0)**; the shape is the **pump batch** — the drain loop processes all backlog between the once-per-pump feeds, and at 4–8 Hz one batch crosses 3 s; every rate datapoint (2 Hz clean, 4 Hz jam, gated-image jam inside the burst-10 allowance) fits the batch arithmetic | §1 P28 follow-up (correction), `logs/p28_single_20261208_221836_*` |
+| "it **subscribes no idle task at all** … a hogged core tripping the watchdog through a CPU0 idle subscription is machinery this build does not run" (§1 M-2 as closed) | falsified by a live crash banner 2026-12-09: `IDLE0 (CPU 0)` named un-fed by the task_wdt — the CPU0 idle task IS subscribed, and hogged-core-0 is now a witnessed crash class (§1 P29); the §D line that said idle0 is subscribed and a web response hogging core 0 for >3 s panics into SAFE was the accurate one | §1 P29, M-2 entry (correction in place) |
+| "a crash on a boot-less stretch of log cannot pass the clean gate" (the `panic_lines` rationale, 2026-11-30) — and by extension "the soak gate reddens on any crash" | the 2026-12-09 capture passes **every** old gate term: the crash boot was the ONLY boot in the logger's window (the startup boot predated the port-open, so `boots<=1` consumed it), and the task_wdt abort class printed no `panic'ed`/`Guru Meditation` line (`panic_lines` 0). Now hardened: `twdt_lines` (the banner, which a probe's deliberate `abort()` cannot print) and `safe_boots` join the gate; the real capture grades `--want twdt_lines=1` exit 0 / `--want twdt_lines=0` exit 1; selftest 56 exit 0, mutations both directions reddened by name | §1 P29 (instrument gap, closed same morning) |py`'s own comment, and the three fields the review names as the loss signal) — implying the soak watched them | true of the wire and of `hw_accept`, false of the 24 h grader: `soak_logger` never folded the tail, so the soak summary printed no loss figure and the replay had no such key — the one loss class that needs no client to trigger it was invisible to the long-run witness. Now folded (maxima + an era split) and joined the exit-code gate; **46 fixtures exit 0**, three mutations reddened, real-capture passes both eras | this section's P25 entry; BENCH.md's soak section
 
 ---
 

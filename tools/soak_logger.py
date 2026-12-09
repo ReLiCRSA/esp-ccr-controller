@@ -127,6 +127,8 @@ HB_RAILU_RE = re.compile(r"\brailumax=(\d+)\b")
 # -1 = "no pass over the file yet": the tail is PRESENT, the measurement is not,
 # and the fold keeps those facts apart.
 HB_SURFLO_RE = re.compile(r"\bsurflo=(-?\d+)\b")
+HB_WREQ_RE = re.compile(r"\bwreq=(\d+)\b")
+HB_WCHURN_RE = re.compile(r"\bwchurn=(\d+)\b")
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
 
@@ -265,6 +267,11 @@ def new_stats() -> dict:
         "hb_surflo_pre_lines": 0,
         "min_surflo": None,
         "max_surflo": None,
+        # wreq=/wchurn= (§1 P29 visibility): era pair + maxima, same shape.
+        "hb_webwatch_lines": 0,
+        "hb_webwatch_pre_lines": 0,
+        "max_wreq": None,
+        "max_wchurn": None,
         "max_worst_ms": 0,        # worst control iteration on the beat
         "max_logskip": 0,         # dive-log rows dropped
         "max_surfskip": 0,        # surface verdict records dropped (§1 P25)
@@ -474,6 +481,22 @@ def apply_hb(m, stats) -> dict:
                 stats["max_surflo"], lo)
     else:
         stats["hb_surflo_pre_lines"] += 1
+    # wreq=/wchurn= (§1 P29 visibility pass, era discipline identical to the
+    # tails above). Both are cumulative-since-boot: the maxima tell the
+    # capture's end state; the interesting P29 fact is SLOPE, and the replay
+    # can diff two maxima — but the fold keeps only maxima, so the dated
+    # summary names the counters and the raw log carries every beat.
+    wreq = HB_WREQ_RE.search(m.string)
+    wchurn = HB_WCHURN_RE.search(m.string)
+    if wreq and wchurn:
+        stats["hb_webwatch_lines"] += 1
+        qr, qc = int(wreq.group(1)), int(wchurn.group(1))
+        last["wreq"] = qr
+        last["wchurn"] = qc
+        stats["max_wreq"] = qr if stats["max_wreq"] is None else max(stats["max_wreq"], qr)
+        stats["max_wchurn"] = qc if stats["max_wchurn"] is None else max(stats["max_wchurn"], qc)
+    else:
+        stats["hb_webwatch_pre_lines"] += 1
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -784,10 +807,11 @@ def selftest() -> int:
                      f"{st5['hb_railu_lines']}/{st5['hb_railu_pre_lines']}")
 
     # --- the P25(c) surflo tail, graded in both directions ----------------------
-    # The full current tail in one line, because that is the shape the 2026-12-07
-    # firmware actually prints: the ring fields, then railumax, then surflo.
+    # The full current tail in one line, because that is the shape the firmware
+    # actually prints since the 2026-12-09 visibility pass: ring fields, then
+    # railumax, then surflo, then the web witnesses (append-only rule).
     surflo_hb = (cyc_hb + " surfpend=2 surfill=256 surfcomp=41 railumax=810"
-                 " surflo=1042")
+                 " surflo=1042 wreq=7 wchurn=11")
     st4 = copy.deepcopy(base_stats)
     fixtures += 1
     m = HB_RE.match(surflo_hb)
@@ -801,6 +825,9 @@ def selftest() -> int:
             fails.append(f"surflo folded wrong: {got} != (1, 1042, 1042)")
         if (st4["hb_railu_lines"], st4["max_railumax"]) != (1, 810):
             fails.append("the surflo tail broke the railumax fold on the same line")
+        gotw = (st4["hb_webwatch_lines"], st4["max_wreq"], st4["max_wchurn"])
+        if gotw != (1, 7, 11) or st4["hb_webwatch_pre_lines"] != 0:
+            fails.append(f"web witnesses folded wrong: {gotw} != (1, 7, 11)")
     # era: a line with the ring tail but no surflo is an OLDER image, not a
     # controller whose ring bottom is unknown — absence and sentinel differ.
     st5 = copy.deepcopy(base_stats)
@@ -826,6 +853,21 @@ def selftest() -> int:
         if st6["min_surflo"] is not None or st6["max_surflo"] is not None:
             fails.append(f"the unknown-seq sentinel read as a measurement: "
                          f"{st6['min_surflo']}/{st6['max_surflo']}")
+
+    # --- the P29 web witnesses, graded in both directions -----------------------
+    # A line with the surflo tail but no web fields is the 2026-12-07..08 image:
+    # an era, not a controller with zero web traffic. Folding must stay silent
+    # (no max 0 invented) and the era pair must say so.
+    st7 = copy.deepcopy(base_stats)
+    fixtures += 1
+    st7["hb_lines"] += 1
+    apply_hb(HB_RE.match(cyc_hb + " surfpend=2 surfill=256 surfcomp=41 railumax=810"
+                              " surflo=1042"), st7)
+    if st7["hb_webwatch_lines"] != 0 or st7["hb_webwatch_pre_lines"] != 1:
+        fails.append(f"pre-webwatch line scored as a webwatch line: "
+                     f"{st7['hb_webwatch_lines']}/{st7['hb_webwatch_pre_lines']}")
+    if st7["max_wreq"] is not None or st7["max_wchurn"] is not None:
+        fails.append("a beat without the web tail invented web counters")
 
     # The gate DECISION, graded as a decision: dropping a record is not clean,
     # and a pre-tail capture (no counters at all) still is, because absence is
@@ -1434,6 +1476,13 @@ def main() -> int:
                                     f"expref={m.group(19)}"
                                     + (f" expab={m.group(20)}"
                                        if m.group(20) is not None else ""))
+                        # §1 P29 visibility: the fold carries the web witnesses
+                        # when the image sends them and the values are not both
+                        # zero — an all-zero web tail on a soak means nobody ever
+                        # opened the page, and that is worth being able to see.
+                        if "wreq" in last and (last["wreq"] or last["wchurn"]):
+                            heap_txt += (f" wreq={last['wreq']}"
+                                        f" wchurn={last['wchurn']}")
                         if stats["heap_refusal_max"] and not heap_was_said:
                             heap_was_said = True
                             print(f"[soak] {time.strftime('%X')} !! web exports "
@@ -1522,6 +1571,9 @@ def main() -> int:
           f"surflo(min/max)={stats['min_surflo']}/{stats['max_surflo']} "
           f"surflo(lines/no-tail)={stats['hb_surflo_lines']}/"
           f"{stats['hb_surflo_pre_lines']} "
+          f"web(reqschurn max)={stats['max_wreq']}/{stats['max_wchurn']} "
+          f"web(lines/no-tail)={stats['hb_webwatch_lines']}/"
+          f"{stats['hb_webwatch_pre_lines']} "
           f"stkfloor={stats['stk_floor_min'] if stats['stk_floor_min'] is not None else 'none'}"
           f"{'' if stats['stk_floor_min'] is None else ' B (' + stats['stk_floor_slot'] + ')'} "
           f"bySlot={stats['stk_floor_by_slot']} -> {sum_path}")

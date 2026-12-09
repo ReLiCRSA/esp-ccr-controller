@@ -41,7 +41,29 @@
 #include "comms/heapwatch.h"
 #include "comms/settings.h"
 #include "comms/uart_proto.h"
+#include "comms/web_watch.h"
 #include "web_page.h"
+
+#include <esp_log.h>
+
+// §1 P29 visibility witness (owner ruling 2026-12-09, "visibility first"):
+// the accept-churn counter is taken from the vendor's own log line because
+// that signal exists nowhere else short of patching AsyncTCP. tcp_accept() —
+// which runs on the lwIP thread — logs a CONSTANT string for every aborted
+// half-connection; counting it from an esp_log vprintf hook costs one strstr
+// on a constant format and hands the line straight to the previously
+// installed printer. If a vendor update ever rewords the sentence the
+// counter dies silently, and two guards exist for that: test_webwatch pins
+// the lib versions (and scans the vendor source for the literal when
+// libdeps is materialized), and the BENCH metal witness — the repro driver
+// walking wchurn on the wire — is a dated leg.
+static vprintf_like_t g_prevVlog = nullptr;
+static bool g_vlogHooked = false;
+
+static int webWatchVprintf(const char* fmt, va_list args) {
+    if (fmt && strstr(fmt, "pcb is NULL")) g_webWatch.acceptChurn();
+    return g_prevVlog ? g_prevVlog(fmt, args) : vprintf(fmt, args);
+}
 
 extern settings::Registry g_settings;
 
@@ -664,6 +686,14 @@ bool start() {
         }
         g_ws->onEvent(onWsEvent);
         g_server->addHandler(g_ws);
+        // §1 P29 visibility: one counter at the one place EVERY request
+        // passes — headers complete, before routing. Middleware, not a
+        // handler list: it cannot be bypassed by path. (wreq= on HB.)
+        g_server->addMiddleware([](AsyncWebServerRequest* r, ArMiddlewareNext next) {
+            (void)r;
+            g_webWatch.requestSeen();
+            next();
+        });
         g_server->on("/", HTTP_GET, serveIndex);
         g_server->on("/style.css", HTTP_GET, [](AsyncWebServerRequest* r) {
             serveAsset(r, "/style.css", "text/css");
@@ -683,6 +713,10 @@ bool start() {
         g_server->on("/dive/10.csv", HTTP_GET, [](AsyncWebServerRequest* r) { serveDiveCsv(r, 10); });
         g_server->on("/surface.csv", HTTP_GET, serveSurfaceCsv);
         g_server->onNotFound(onNotFound);
+    }
+    if (!g_vlogHooked) {   // install once, survive web restarts across dives
+        g_prevVlog = esp_log_set_vprintf(webWatchVprintf);
+        g_vlogHooked = true;
     }
     g_server->begin();
     g_ws->cleanupClients();   // sockets that died with the radio on the last dive

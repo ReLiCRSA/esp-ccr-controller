@@ -54,6 +54,7 @@
 #include "control/cellhist.h"
 #include "comms/uart2_task.h"
 #include "comms/web_server.h"
+#include "comms/web_watch.h"
 #include "log/rowfill.h"
 #include "log/continuity.h"   // H1: the dive-start verdict line + snapshot stamping
 #include <esp_timer.h>
@@ -783,8 +784,12 @@ static void hudTask(void*) {
                           // so a live capture sees the ring's seq range beat by beat
                           // instead of only at boot. -1 = no pass over the file yet;
                           // the cache rides passes the firmware already makes (see
-                          // SurfaceStore::seqLoCached). Appended last, per the rule.
-                          " surflo=%d\n",
+                          // SurfaceStore::seqLoCached). Appended last, per the rule —
+                          // until §1 P29's visibility pass appended the web witnesses
+                          // after it (append-only: wreq= requests that reached routing,
+                          // wchurn= the vendor's accept-failure lines; see
+                          // comms/web_watch.h for why each exists).
+                          " surflo=%d wreq=%lu wchurn=%lu\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -824,7 +829,9 @@ static void hudTask(void*) {
                           comms::surfacePendingRecords(), comms::surfaceRecordsCached(),
                           comms::surfaceLogCompactions(),
                           (unsigned)g_rail.undrivenMaxMv(),
-                          (int)comms::surfaceSeqLoCached());
+                          (int)comms::surfaceSeqLoCached(),
+                          (unsigned long)g_webWatch.requests(),
+                          (unsigned long)g_webWatch.churn());
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {

@@ -5168,6 +5168,42 @@ restored). Full write-up §1 P29; the M-2 idle-subscription claim falsified
   safe_boots=2` exit **0**, and `--want twdt_lines=0` exit **1** — the grader
   now names this crash class and refuses the old vacuous pass.
 
+### 2026-12-09 (later) — the P29 visibility build: `wreq=`/`wchurn=` on the beat, and a dead esp_log hook caught by its own metal witness
+
+- **Hook v1 (esp_log vprintf) refused on metal:** driver leg
+  `logs/p29_webwatch_20261209_082645_console.log` — 12 churn lines printed,
+  `wchurn` stayed 0, **exit 1** (the driver also failed a wreq leg on a stale
+  beat read; the freshness fix is in the driver, the fold was never wrong).
+  Cause from the pinned core source: arduino core 2.17.1's `log_e` →
+  `log_printf` writes UART directly, never through `esp_log_write`.
+- **Hook v2 (the vendor's own config point):** `-DCONFIG_ASYNC_TCP_LOG_CUSTOM=1`
+  + `-Isrc/comms` make AsyncTCP pull `src/comms/AsyncTCPLoggingCustom.h` by
+  name — a shim around its log macros replicating core 2.17's
+  `ARDUHAL_LOG_FORMAT(E)` bytes (helper-function variant will not compile:
+  the core's color macros expand to NOTHING with colors off, they only
+  survive string concatenation — measured in the build log). The churn line
+  printed byte-identical before vs after (`[E][AsyncTCP.cpp:2262]
+  tcp_accept(): _accept failed: pcb is NULL`).
+- **Metal witness, exit 0** (`logs/p29_webwatch_20261209_084930_console.log`
+  + `_drive.log`): 12 well-formed GETs → HB `wreq` 1→13; 3 rounds of 16
+  half-request+RST → HB `wchurn` 0→12, matching the console's 12 precursor
+  lines exactly; board `st=0` throughout. The dead-hook run above is the
+  same driver's red arm.
+- **Host gate 2026-12-09 (re-run to quote):** `pio test -e native -e
+  native_o2` exit 0, **1178 cases** (5 new `test_webwatch` cases × 2 envs);
+  `soak_logger --selftest` **57 fixtures exit 0** (web tail: a full beat
+  folds `max_wreq/max_wchurn`, a pre-webwatch image era-counts and invents no
+  zeros); `hb_contract` exit 0 — 43 fields, 19 reader regexes. Mutations,
+  each `applied=1` asserted, reddened **by name**, restores byte-identical:
+  middleware feed out, `-D` flag line deleted, shim count deleted (match
+  kept), inline-literal drift, the ONE literal's wording changed. The first
+  flag-deletion attempt left `-D...` as a substring of `#-D...` and the test
+  correctly stayed green — mutation redone as a real deletion, then red.
+- No live-connections counter (this ESPAsyncWebServer 3.12.1 fork has no
+  public per-request end hook; a started-minus-ended heuristic would leak on
+  mid-request RST) — a true live counter is the deferred vendor-hardening
+  decision's scope, not the visibility pass's.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

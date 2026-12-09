@@ -3621,6 +3621,16 @@ call's territory. Neither counter joins the clean-soak gate: churn alone is
 witnessed benign (the repro legs churned 110+ lines with no abort), and P29
 was priced as churn-plus-starvation, not churn alone.
 
+**The 12 h re-watch on the visibility image (closed clean 2026-12-09 20:57, BENCH.md
+2026-12-09 evening):** 8632 beats, and for the first time the clean gate itself could
+see this crash class — `twdt_lines=0` and `safe_boots=0` were GATED terms (the old
+gate would have passed 00:24's panic). The web witnesses held: every beat carried the
+tail (`hb_webwatch_pre_lines=0`), **max_wreq 98, max_wchurn 0** — benign LAN probes
+reached routing all day with no accept-failure burst. What it does not buy: the
+dying-client shape was never provoked in-window, so P29 stays open — the precursor
+still needs on-demand abuse legs, and the vendor-hardening vs accept-SAFE call is
+still the owner's.
+
 ---
 
 ## 2. The finding index

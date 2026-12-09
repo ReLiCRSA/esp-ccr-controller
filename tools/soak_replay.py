@@ -136,7 +136,12 @@ def main() -> int:
             "max_surfpend", "max_surfill", "max_surfcomp",
             "hb_surf_lines", "hb_surf_pre_lines",
             "hb_surflo_lines", "hb_surflo_pre_lines",
-            "min_surflo", "max_surflo")
+            "min_surflo", "max_surflo",
+            # §1 P29 era: the hardened crash-gate counter and the web witnesses.
+            # Grading already reached these through `new_stats()`; printing them
+            # is what keeps a close from gating on an invisible number.
+            "twdt_lines", "hb_webwatch_lines", "hb_webwatch_pre_lines",
+            "max_wreq", "max_wchurn")
     for k in keys:
         print(f"  {k:16s} {stats[k]}")
     print(f"  i2c keys         {stats['i2c_faults']}")

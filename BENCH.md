@@ -5231,6 +5231,62 @@ restored). Full write-up §1 P29; the M-2 idle-subscription claim falsified
   The 2026-12-05 sighting itself stays unexplained — its readings predate
   `railumax=`; P24 closes naming that residue.
 
+### 2026-12-09 (evening) — the 12 h P29-visibility soak CLOSED CLEAN: first soak whose gate can see the watchdog class AND the web side
+
+- **Window:** `logs/soak_20261209_085700.log`, started 2026-12-09 08:57 (first beat
+  `smp=95` — inherits the verify-round boot ~08:55, no boot banner: the port open did
+  not reset the board), logger exited itself at 12 h, final beat **20:56:56** — the
+  full window. **8632 HB beats**, stdout `/tmp/opencode/soak_12h_vis.out`, counters
+  `logs/soak_20261209_085700_summary.json`, graded replay record
+  `logs/soak_20261209_085700_replay.out`. In the capture family
+  `logs/soak_20261209_085700*` the byte sidecar member (`_capture.bin`) is 0 B:
+  **0 lines arrived non-UTF-8**, nothing needed it (empty sidecar = the witness).
+- **Why this soak grades differently from every earlier one:** it is the **first soak
+  whose gate can see the 2026-12-09 crash class** — `twdt_lines` (the hardened
+  `soak_logger` crash gate, BENCH 2026-12-09 earlier) — **and the web side** —
+  `hb_webwatch_lines`/`hb_webwatch_pre_lines` + `max_wreq`/`max_wchurn` from the P29
+  visibility pass. The earlier 12 h/24 h closes could not name an idle-WDT hog at
+  all; a repeat of 00:24's panic inside THIS window reddens the grade by counter,
+  not by luck.
+- **Close grade (exit 0, 2026-12-09):** `tools/soak_replay.py
+  logs/soak_20261209_085700.log --want-max max_logskip=0 --want-max max_surfskip=0
+  --want-max max_contskip=0 --want twdt_lines=0 --want panic_lines=0 --want boots=0
+  --want safe_boots=0 --want fatal=0 --want gap_events=0 --want-min stk_floor_min=2048
+  --want-max max_railumax=799 --want-max max_worst_ms=20 --want hb_webwatch_lines=8632
+  --want hb_webwatch_pre_lines=0 --want hb_surflo_lines=8632 --want
+  hb_surflo_pre_lines=0` → **exit 0**. The grader's non-vacuity was re-witnessed on
+  the REAL crashing capture the same evening: `soak_replay.py
+  logs/soak_20261208_231216.log --want twdt_lines=0` → **exit 1** (`twdt_lines = 1,
+  wanted 0`), `--want twdt_lines=1 --want safe_boots=2` → exit 0. `soak_replay`'s
+  print list gained the P29-era counters this close gates on (display only — the
+  grade already reached them through `new_stats()`, the shared vocabulary).
+- **Counters (all re-measured 2026-12-09 21:05):** boots/safe_boots/fatal/
+  panic_lines/twdt_lines/gap_events **0**; max logskip/surfskip/contskip **0**;
+  max_worst_ms **6** (bound 20); stk floor **2220 B** (sensor slot, same holder all
+  window, bound 2048); `railstate=0` on all 8632 beats; `max_railumax` **142 mV**
+  (bound 799); rail fire/overvolt/unseen/stuck/pre-fire 0/0/0/0/0; ring fill max
+  250, 0 compactions, 0 pending; heap min free **146 640 B**, board floor 146 640,
+  biggest block seen down to 55 284, 0 export refusals, 0 streams cut; i2cerr 0
+  (keys `{}`); vbat band **4.02–4.06 V** pack-fed the whole window.
+- **P29 watch (the point of the image):** `hb_webwatch_lines` 8632,
+  `hb_webwatch_pre_lines` **0** — every beat carried `wreq=`/`wchurn=` for the full
+  12 h, the visibility plumbing never blinked. **max_wreq 98, max_wchurn 0**: the
+  benign LAN probes reached routing and produced NO accept-failure churn all day.
+  Per the §1 P29 pricing, churn alone is not a gate term (00:24's crash shape was
+  churn + starvation) — but the crash class it would have caught, `twdt_lines=0`, IS
+  gated, and it is clean. No coredump was owed or read: no crash happened.
+- **P25 witness banked from the same window:** `surflo` min/max **260/260**,
+  `hb_surflo_lines` 8632 / pre 0 — zero no-tail beats across 12 h. The
+  `surflo=`-never-written bug (2026-12-07's finding) stayed dead for the whole
+  window; the P25 close reuses these numbers.
+- **Post-soak health:** serial beat at the close — `st=0 al=0x0000`, `smp=289526`
+  (strictly continuous from the soak's last beat: no reboot inside the window),
+  HTTP `/` 200.
+- **What this does NOT prove:** 12 h of benign traffic not reproducing the P29 crash
+  says nothing about the dying-client shape — that leg needs `web_storm`-class abuse
+  on demand, and the vendor-hardening-vs-accept-SAFE call stays an open owner
+  decision (§1 P29). The window grades the ABSENCE of the class, not its cure.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

@@ -3491,7 +3491,7 @@ writes with `_UplinkPacer`, a mirror of the published bucket; the identical
 re-run is exit **0** with zero refusals on the tool's wire
 (`logs/accept_20261208_230738_handset.log`), `--selftest` exit 0 both arms.
 
-### P29 — the web path on core 0 starves the CPU0 idle watchdog: a task_wdt panic during an idle soak, board into SAFE (2026-12-09, open)
+### P29 — the web path on core 0 starves the CPU0 idle watchdog: a task_wdt panic during an idle soak, board into SAFE (2026-12-09; ruled 2026-12-10, one bench leg + close owed)
 
 **Witnessed live by the soak.** The 12 h soak on the P28-fixed image
 (`logs/soak_20261208_231216.log`) ran clean for 72.7 min — 871 beats `st=0`,
@@ -3631,6 +3631,33 @@ dying-client shape was never provoked in-window, so P29 stays open — the precu
 still needs on-demand abuse legs, and the vendor-hardening vs accept-SAFE call is
 still the owner's.
 
+**RULED 2026-12-10 (owner, all four points):** (1) the **mid-dive exposure is closed
+by policy** — the wifi hold turns the radio off past `WIFI_OFF_DEPTH=2.0 m`
+immediately (`settings.cpp` defaults, `cmd_router.cpp` hold states), and the owner
+ACCEPTS that behaviour as correct, **observed from their own side**; the crash class
+needs a live web connection, so it is a surface/idle class, not a dive-support one.
+(2) The **surface residual is accepted**: a recurrence reboots into SAFE (the chain
+witnessed 6.6 h) and is priced as a surface nuisance requiring ACK, not hardened away.
+(3) Hardening scope is **(a) config points only — no vendor patch, no fork divergence**
+— and the (a) audit (same day, reading the pinned sources) found the config layer
+**already at its effective ceiling**: `CONFIG_ASYNC_TCP_RUNNING_CORE=0` /
+`STACK_SIZE=8192` / `MAX_ACK_TIME=30000` are deliberate with provenance (the 5 s
+default ACK watchdog CLOSED sockets on the bench radio — witnessed, do not re-tighten);
+the two knobs that would actually reach the witnessed chain are NOT config points here —
+`ASYNCTCP_LISTEN_BACKLOG=5` is a bare `#define` in the vendor source (patch = option
+(b), declined) and the tcpip mailbox size is baked into the core's **precompiled** lwIP
+binary (no build flag reaches it on core 2.17.1); and the pin `AsyncTCP @ 3.6.1` IS the
+newest upstream release (2026-11-14), which already carries the null-pcb accept abort
+(since 3.3.5) — the exact line this crash printed. One config-level exposure knob was
+considered and REFUSED with reason: a softap `max_connection` cap does not remove the
+crash shape (ONE live client + ~4 connects/s sufficed), so it would be a placebo flag —
+against this repo's rules. Net: **(a) is implemented as the audit above; no flag was
+added because no reachable flag reaches the chain.** (4) The remaining leg is **folded
+into the next bench batch**: drive the dying-client shape at scale (web_storm ×
+half-request/RST patterns) and see whether the class can be summoned at all. P29 then
+closes naming its residues: pcb-loss cause, tiT's 3 s (corrupt stack), the client's
+identity, and whatever the storm attempt does or fails to do.
+
 ---
 
 ## 2. The finding index
@@ -3695,7 +3722,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P26** (2026-12-06) | the bench's rail identity `pulses >= rfires+rmiss+rblind` double-counted `rmiss` — `rail.h fireEnd()` counts a miss *inside* `rfires` — and reddened 4 honest beats in each of two starved-rail batteries | **closed same night:** identity corrected to `pulses >= rfires+rblind` + `rmiss <= rfires` in both graders and the firmware comment; +2 fixtures each, mutations both directions (`applied=` lines), restores byte-identical; `hw_accept --selftest` 366 fixtures exit 0; the same captures replay 0 failures; the 2026-12-04 "impossible beat" verdict corrected — that beat was always honest | §1 P26 |
 | **P27** (2026-12-07, corrected 2026-12-08) | retention of a flash coredump across WDT-class resets — **corrected by a pre-upload read:** the class splits. The `task_wdt` **abort** class DOES write: tonight's reproduction crash left an intact core named to the flashed app (`fc661f8536954f94`), decoded **exit 0** with full symbols via same-directory ELF rebuild of `2e92077` (`logs/coredump_preupload_20261208*`) — the first clean decode on this board, and it is what attributes §1 P28 | **open, narrowed:** only the `TG0WDT_SYS_RESET` class (P17's actual 2026-11-30 crash) still leaves no bytes — for that class the declined UART-dump probe env remains the only lever; older reads stand as read (partition held the foreign build `8ac1bbe4…` through 2026-12-06, exit-1 SHA-guard refusals); same-directory-rebuild rule now in BENCH so decodes don't re-derive it | §1 P27 |
 | **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog at dive edges under command load — on the OLD image (6.7 incident, 4 Hz×2) **and on the gated image** (8 Hz flood, jam with zero refusals); the rate-ladder bracketed the old-image threshold at 2–4 cmd/s (6/8 Hz arms VOID, corrected) | **closed, owner-ratified fix witnessed on metal:** the crash shape is the **pump batch** (once-per-pump feeds + unbounded drain; the dumps caught a flash handshake mid-batch, not one 3 s call — single commands ×3 clean, exit 0). Fix: `util::wdtFeed()` after each completed command line (M-1 rule, positional anchor on effective lines, mutation-self-caught); the gate (bucket 10, 3/s, notice 1/2 s, published) refuses cheap-command floods by name on metal (14 refusals, arithmetic exact). Identical 320-cmd flood that crashed the pre-fix image: no WDT, logskip 0, session healthy. Host gate 1168/1168. Residual, by design not defect: one genuinely wedged call still dies to the WDT (that is the watchdog's job); store I/O stays inline on the WDT task | §1 P28 |
-| **P29** (2026-12-09) | a task_wdt panic starved **`IDLE0` on CPU 0** during an idle soak: 4 s of AsyncTCP `tcp_accept ... pcb is NULL` (~4 connect attempts/s, one live web client streaming), then `reset reason: TASK_WDT`, board into SAFE for 6.6 h until ACK — witnessed live by the first 12 h soak on the P28-fixed image, which was cut short by owner ruling | **open, attributed to one level by its own coredump** (3/3 abort-class retention, §1 P27): `tiT` was running on CPU 0 at the abort; `async_tcp` blocked posting to a full `tcpip_mbox` under the tcp-core lock in a web-response send; every firmware task idle (NOT a P28 repeat). Unpriced: the pcb-loss cause, tiT's 3 s (corrupt stack), the web client's identity (no web counter on the wire — visibility gap). Side finding: the soak's clean gate would have exited 0 around this crash (crash boot consumed the `boots<=1` allowance, no Guru line for `panic_lines`) — witness hardened same morning (`twdt_lines` + `safe_boots` gated, selftest 57 today, mutations both ways); owner ruled **visibility + repro first** (2026-12-09): web witnesses (`wreq=`/`wchurn=`) landed on HB the same day metal-witnessed, precursor reproducible on demand (RST churn), the 3 s hog itself not yet summonable — vendor-stack hardening vs accept-SAFE stays an open decision | §1 P29 |
+| **P29** (2026-12-09) | a task_wdt panic starved **`IDLE0` on CPU 0** during an idle soak: 4 s of AsyncTCP `tcp_accept ... pcb is NULL` (~4 connect attempts/s, one live web client streaming), then `reset reason: TASK_WDT`, board into SAFE for 6.6 h until ACK — witnessed live by the first 12 h soak on the P28-fixed image, which was cut short by owner ruling | **open, attributed to one level by its own coredump** (3/3 abort-class retention, §1 P27): `tiT` was running on CPU 0 at the abort; `async_tcp` blocked posting to a full `tcpip_mbox` under the tcp-core lock in a web-response send; every firmware task idle (NOT a P28 repeat). Unpriced: the pcb-loss cause, tiT's 3 s (corrupt stack), the web client's identity (no web counter on the wire — visibility gap). Side finding: the soak's clean gate would have exited 0 around this crash (crash boot consumed the `boots<=1` allowance, no Guru line for `panic_lines`) — witness hardened same morning (`twdt_lines` + `safe_boots` gated, selftest 57 today, mutations both ways); owner ruled **visibility + repro first** (2026-12-09): web witnesses (`wreq=`/`wchurn=`) landed on HB the same day metal-witnessed, precursor reproducible on demand (RST churn), the 3 s hog itself not yet summonable — **RULED 2026-12-10 (owner)**: mid-dive exposure closed by the wifi depth-hold (radio off past 2 m; owner-observed, accepted), surface SAFE residual ACCEPTED as priced, hardening limited to config points — audit found the layer already at its ceiling (backlog/tcpip-mbox are not reachable flags; the pin is the newest release; no placebo added) — one leg remains: storm-at-scale attempt in the next bench batch, then close naming the residues | §1 P29 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

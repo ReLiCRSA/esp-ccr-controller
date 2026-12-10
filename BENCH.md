@@ -5287,6 +5287,33 @@ restored). Full write-up §1 P29; the M-2 idle-subscription claim falsified
   on demand, and the vendor-hardening-vs-accept-SAFE call stays an open owner
   decision (§1 P29). The window grades the ABSENCE of the class, not its cure.
 
+### 2026-12-10 — §1 P29 RULED (owner): depth-hold closes mid-dive, surface SAFE priced, hardening limited to config points — the (a) audit and why it adds no flag
+
+- **Ruling** (all four points in §1 P29's entry): (1) mid-dive exposure accepted as
+  closed by the wifi depth-hold — radio off past `WIFI_OFF_DEPTH=2.0 m`
+  (`settings.cpp:92-94` defaults: OFF 2.0 / ON 1.0 / `WIFI_IDLE_MIN=10`), owner
+  observed the behaviour from their side; (2) the surface residual — reboot into SAFE,
+  ACK to clear — accepted as priced, not hardened away; (3) hardening scope = config
+  points only; (4) the storm-at-scale attempt joins the next bench batch.
+- **The (a) audit (source-reading, dated; no board touched):** every `CONFIG_ASYNC_TCP_*`
+  the pinned `AsyncTCP 3.6.1` exposes is `#ifndef`-guarded and three are already set
+  with provenance in `platformio.ini` (`RUNNING_CORE=0` layout law, `STACK_SIZE=8192`
+  for export-path stacks, `MAX_ACK_TIME=30000` because the 5 s default CLOSED bench-link
+  sockets — a witnessed fix, re-tightening it would reopen an old finding). The two
+  config points that would reach the witnessed chain do not exist at this layer:
+  `ASYNCTCP_LISTEN_BACKLOG=5` is a bare `#define` in `AsyncTCP.cpp:179` (patching =
+  option (b), declined), and the tcpip mailbox is compiled into the core's prebuilt
+  lwIP binary — no `-D` reaches it on arduino 2.17.1. Pin check (web, 2026-12-10):
+  `3.6.1` IS the newest release (tag 2026-11-14) and carries the null-pcb accept abort
+  since 3.3.5 — the very line the crash printed. Softap `max_connection` cap considered,
+  refused: one live client + ~4 connects/s was the crash shape, so a station cap is a
+  placebo. **Net: no flag added — every reachable flag either doesn't reach the chain
+  or re-opens a witnessed fix.**
+- **Next bench batch now carries three legs** (console free): P24 injection latch +
+  retirement metal legs, P25 cycleprobe `surf:post` re-measure + `drainAttempts/posted`
+  publish, and the P29 storm-at-scale attempt (`web_storm` × half-request/RST shapes —
+  does the 3 s hog class summon at all?). P29 closes naming its residues after that leg.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

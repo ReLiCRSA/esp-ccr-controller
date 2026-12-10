@@ -5415,6 +5415,11 @@ handset wire on `ttyACM1`. The port-open reset from the watcher opens the boot c
   without touching the boot. What it does NOT settle: P9's **low-pack margin** leg and
   the 2026-12-07 17:21 miss attribution (boost re-energising neighbourhood, named
   unproven); P20's **INJECT PASS side** (gas rig) and the old-six-field-client read.
+- **RULING 2026-12-10 (owner): P9 CLOSED** — "bench and coil behaves as expected. No
+  further testing needed." The low-pack margin sweep and the 2026-12-07 17:21
+  attribution leg are **waived, not run**. The REVIEW P9 close names what that leaves
+  unproven (the 800 mV line's margin at low pack, the 17:21 miss, the sag's shape at
+  the pack terminals) and transfers those questions to §1 P30 — moved, not dropped.
 - **Expected-step correction, marked per §0:** P9's re-point said this check "must
   refuse the BATTERY step"; the metal refuses at **step 2 (solenoid/FIRE)** and the
   BATTERY step is never reached — the sequence stops at the first failing step, which is

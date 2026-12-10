@@ -851,7 +851,7 @@ than size" line is now a decision with a current measurement and a live anchor b
 
 
 
-### P9 — the rail the solenoid actually runs on is never sensed, by anything — **fire witness shipped and metal-witnessed on the healthy side, 2026-12-03; `pack → boost → coil` witnessed off a real pack 2026-12-05; the fault-side bench witness landed 2026-12-10 (held-dead-rail leg, BENCH second sitting); the low-pack margin is owed**
+### P9 — the rail the solenoid actually runs on is never sensed, by anything — **fire witness shipped and metal-witnessed on the healthy side, 2026-12-03; `pack → boost → coil` witnessed off a real pack 2026-12-05; the fault-side witness landed 2026-12-10 (held-dead-rail leg, BENCH second sitting); CLOSED 2026-12-10 by owner ruling — the low-pack sweep and the 17:21 attribution are waived, not run, and their unproven questions are named in the close (margin/brownout/sag shape pass to §1 P30)**
 
 `vbat` is the **pack**, measured through a divider whose top leg sits on the 3.7 V rail
 (`include/config/pins.h`, `PIN_VBAT_SENSE`). The injection valve runs at ~12 V from a
@@ -1085,6 +1085,37 @@ through the whole leg. Remaining: the
 **low-pack margin** leg, and attribution of
 why 17:21 missed while the 17:41 rounds drove 901–916 mV (boost re-energising
 after the pack swap is the named-but-unproven neighbourhood).
+
+**2026-12-10 CLOSED — owner ruling: bench and coil behave as expected, no further
+testing.** The two remaining legs are **waived, not run**, and this close names what
+that leaves unproven so no later reader mistakes a decision-close for a witness:
+
+- The **800 mV line's low-pack margin was never swept.** The ~60 mV worst-case
+  margin in `VRAIL_FIRE_MIN_MV`'s provenance is metered at healthy-pack fires only
+  (843–898 mV window peaks). The decision rule stays written for anyone who later
+  runs it: a nuisance trip at low input moves the **constant**, not the alarm shape.
+  The soft pack now on the bench (rail `rmax` 843–869 while its terminals sag past
+  2.9 V under the same pulses) makes that run cheap whenever it is wanted — and it
+  is also §1 P30's brownout-order meter. That question moved to P30 with this close;
+  it does not die here.
+- The **2026-12-07 17:21 miss stays a one-sighting event** in the named-but-unproven
+  boost re-energising neighbourhood: witnessed by the run's own counters, never
+  reproduced deliberately, and P9's closure does not pretend to explain it.
+- The **sag figure at the pack terminals** stays unshaped: the 2026-12-10 P1 leg
+  proved the transient exists (>1.1 V, unsteady at ~2.90 V under clicks) but its
+  duration/shape needs an oscilloscope nobody is pointing at the pad. Owned by P30.
+- The construction-level limit is permanent, restated so it closes with the item:
+  the witness sees the node **upstream of the coil**, so an open lead or a shorted
+  coil passes the fire witness no matter what the pack does.
+
+What it takes as **settled instead of measured**: the healthy-side fire witness
+(3/3 windows, 2026-12-03 onward, re-witnessed 2026-12-10 across five boots), the
+`pack → boost → coil` path off a real pack (2026-12-05), both divider pairs metered
+(2026-12-05), and the fault side at full grade — held-dead-rail refusal, three-
+transport join, self-retirement at 5 clean windows (2026-12-10,
+`logs/p9_deadrail_20261210_console.log`). The alarm that P9 opened the way for —
+fire-without-rail naming its sentence and latching state anyone can read — has
+fired correctly in every fault leg since.
 
 
 ### P10 — a bus error line the bench cannot attribute, and an observation that does not exist — **closed, 2026-12-02: the healthy-24 h count came back zero**

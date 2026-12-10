@@ -813,6 +813,11 @@ int surfaceRecordsCached() { return g_surfaceStore.fillCached(); }
 // of a cache that rides passes which happen anyway — the beat must never be the
 // thing that decides to scan the log, same rule as the two lines above.
 int surfaceSeqLoCached() { return g_surfaceStore.seqLoCached(); }
+// P25 (c) ratio half, 2026-12-10: plain reads of two uint32_t counters the gate
+// keeps for exactly this — no mutex, no store call (only pending() touches the
+// mutex, see the comment above).
+uint32_t surfaceGatePosts()  { return g_surfGate.posted(); }
+uint32_t surfaceGateDrains() { return g_surfGate.drainAttempts(); }
 
 // ---- dive continuity (H1): the wiring, and nothing else --------------------
 // The record format, the two-slot store logic, the surface-interval rule and the

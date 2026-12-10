@@ -5314,6 +5314,59 @@ restored). Full write-up §1 P29; the M-2 idle-subscription claim falsified
   publish, and the P29 storm-at-scale attempt (`web_storm` × half-request/RST shapes —
   does the 3 s hog class summon at all?). P29 closes naming its residues after that leg.
 
+### 2026-12-10 (bench batch) — one flash, three legs closed on metal: P24 latch+retirement witnessed, P25 ratio published and bounded, P29 class chased at 50× churn
+
+Ports named first (`tools/port_id.py --listen`: `ttyUSB0` console, `ttyACM1` handset
+link LIVE); all console witnessing through one owner at a time.
+
+- **§1 P24 CLOSED — the latch forced at its inputs, and the ruling (ii) retirement walked
+  on metal.** Idle board, injected **~850 mV at the GPIO39 sense node** (inside the
+  800–1255 mV stuck band, computed from `defaults.h` that morning — over-volt at 1255 mV
+  pin would have tested the wrong verdict): console `the node has sat above 800 mV with
+  NOTHING commanded for 2 samples` at 09:10:23, beats `railstate 0→4`, **`railumax=`
+  jumped 142 → 843 → 856** — the first latch this repo ever witnessed at its own inputs.
+  Removed ~09:10:35 → **`railstate` 4→0 within 5 s, no reboot** — the first metal witness
+  of `VRAIL_STUCK_CLEAR_SAMPLES=5`. The evidence rode the retirement: every later beat
+  still reads `railumax=856`. `CHECK` before, mid-latch and after: fire witness 3/3
+  windows every time, refusal stays step 5 (no gas) — per the D4(i) law
+  (`predive.cpp` tolerates code 4; see the §5 correction). Capture
+  `logs/p24_metal_20261210_console.log`. Named residue: the 2026-12-05 sighting stays
+  forever unexplained — its readings predate `railumax=`.
+- **§1 P25 CLOSED — ratio half published as HB `surfpost=`/`surfdrain=` and bounded on
+  metal.** Firmware: two counters on the beat (append-only, after `wreq=`/`wchurn=`);
+  `soak_logger` gained the era-split fold (`surfpost=9 surfdrain=11` fixture arm + a
+  no-tail era arm that must invent nothing); `hb_contract` grades **45 fields / 20
+  regexes exit 0**; mutations on the fold reddened (wrong-regex arm dies loudly with
+  IndexError exit 1 — recorded as a crash, not a named fail; era and swapped-maxima arms
+  fail by name; hb_contract's renamed-regex arm names `surfpost/surfdrain` as unfolded),
+  restores byte-identical; host gate 591+591 exit 0. Metal on the `esp32_cycleprobe`
+  image (ELF `890ecd656b91c630`, capture `logs/p25_probe2_20261210_console.log`,
+  `bench_cycleprobe.py --expect-split` **exit 0**, 14 checks 0 failures: spans n=12
+  max=148 ms equal to HB's worst= max, 7 foreign store brackets refused off the control
+  task, unattributed total 0 ms): **idle verdict post (pre-dive FAIL, `record 515 id 16`)
+  → `surfpost=1 surfdrain=1` — the 100 ms budget wins the first pass at idle**;
+  **dive-end edge (`record 516 id 17`, post during the dive-file close) → +1 post,
+  +5 drain attempts** — BUSY backoff against the close's store work, landed anyway,
+  `surfskip=0` both arms. So the claim is now bounded, not assumed: first-pass at idle,
+  retries at the dive edge, no loss in either. Shipping image re-flashed (ELF
+  `f4c9813a16095da6`) and the fields confirmed on the first beat.
+- **§1 P29's chased leg — the class is NOT summonable at tried intensities.** Two
+  `web_storm` runs with the console watched, both **exit 0**: (1) 24 clients + 8 half-open
+  dying clients, 120 s — 1926 attempted / 1756 answered, `wreq` walked to 1691,
+  **`wchurn` 884**, max `worst=` 7 ms, answered-again in 0.1 s; (2) escalated 24 + 24
+  half-open, 180 s — **`wreq` 4151, `wchurn` 2361** (≈50× the 47-line burst that preceded
+  the 00:24 crash), zero `task_wdt`/Guru/abort/rst-class lines in either capture, board
+  after: `st=0`, heap floor 66 KB during storm, recovered 0.1 s. Captures
+  `logs/p29_storm_20261210`, `logs/p29_storm2_20261210`. What it settles: the precursor
+  itself fired at scale — **884 and 1 483 `pcb is NULL` lines** — and no starvation
+  followed in either capture, so precursor-at-50×-scale is NOT sufficient for the class;
+  what it does NOT settle is why the pcb went NULL and what tiT executed for 3 s — P29 closes
+  naming those residues plus the client's identity and the failed summons.
+- **Batch-wide re-measures (re-run to quote):** host gate `pio test -e native -e
+  native_o2` 591+591 exit 0; `soak_logger --selftest` 57 fixtures exit 0 (ratio arms
+  inside existing fixtures); `hb_contract` 45 fields / 20 regexes exit 0;
+  `bench_cycleprobe --expect-split` exit 0 on the real probe capture.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:

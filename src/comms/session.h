@@ -283,6 +283,14 @@ uint32_t surfaceLogCompactions();
 uint32_t surfacePendingRecords();                 // the HB `surfpend=` field: gate depth
 int surfaceRecordsCached();                       // the HB `surfill=` field: -1 = unknown
 int surfaceSeqLoCached();                         // the HB `surflo=` field: -1 = unknown
+/// §1 P25 closure item (c), ratio half, owed since the 2026-12-07 ruling and
+/// landed in the 2026-12-10 bench batch: the HB `surfpost=`/`surfdrain=` pair — verdict records posted
+/// into the surface gate, and drain passes attempted against them, both since
+/// boot. Their ratio is the "100 ms budget wins the first pass" claim: ~1 drain
+/// per post means no drain ever needed a retry while pending. Plain counter
+/// reads, no mutex, no store call — same beat rule as the two lines above.
+uint32_t surfaceGatePosts();
+uint32_t surfaceGateDrains();
 
 // ---- dive continuity: carrying a diver's tissues across a power cycle (H1) --
 // Every startDive() used to reset the tissues, so dive 2 an hour after dive 1

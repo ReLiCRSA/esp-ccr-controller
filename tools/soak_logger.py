@@ -129,6 +129,11 @@ HB_RAILU_RE = re.compile(r"\brailumax=(\d+)\b")
 HB_SURFLO_RE = re.compile(r"\bsurflo=(-?\d+)\b")
 HB_WREQ_RE = re.compile(r"\bwreq=(\d+)\b")
 HB_WCHURN_RE = re.compile(r"\bwchurn=(\d+)\b")
+# §1 P25 (c) ratio half, 2026-12-10: `surfpost=` verdict records posted into the
+# surface gate since boot, `surfdrain=` drain passes attempted. The pair is the
+# "100 ms budget wins the first pass" claim — drain ~= posts means no pending
+# record ever needed a retry. Era split as usual: no tail is absence, not zeros.
+HB_SURFGATE_RE = re.compile(r"\bsurfpost=(\d+) surfdrain=(\d+)\b")
 HB_PERIOD_S = 5.0
 GAP_FAULT_S = 15.0  # >3 missed status lines -> treat as stall/reset event
 
@@ -272,6 +277,11 @@ def new_stats() -> dict:
         "hb_webwatch_pre_lines": 0,
         "max_wreq": None,
         "max_wchurn": None,
+        # §1 P25 (c) ratio half (surfpost=/surfdrain=, 2026-12-10): same shape.
+        "hb_surfpost_lines": 0,
+        "hb_surfpost_pre_lines": 0,
+        "max_surfpost": None,
+        "max_surfdrain": None,
         "max_worst_ms": 0,        # worst control iteration on the beat
         "max_logskip": 0,         # dive-log rows dropped
         "max_surfskip": 0,        # surface verdict records dropped (§1 P25)
@@ -497,6 +507,21 @@ def apply_hb(m, stats) -> dict:
         stats["max_wchurn"] = qc if stats["max_wchurn"] is None else max(stats["max_wchurn"], qc)
     else:
         stats["hb_webwatch_pre_lines"] += 1
+    # surfpost=/surfdrain= (§1 P25 (c) ratio half, 2026-12-10; era discipline
+    # identical to the tails above; the RATIO is arithmetic on the two maxima —
+    # the fold keeps the counters, not a pre-divided number).
+    sgate = HB_SURFGATE_RE.search(m.string)
+    if sgate:
+        stats["hb_surfpost_lines"] += 1
+        qp, qd = int(sgate.group(1)), int(sgate.group(2))
+        last["surfpost"] = qp
+        last["surfdrain"] = qd
+        stats["max_surfpost"] = (qp if stats["max_surfpost"] is None
+                                 else max(stats["max_surfpost"], qp))
+        stats["max_surfdrain"] = (qd if stats["max_surfdrain"] is None
+                                  else max(stats["max_surfdrain"], qd))
+    else:
+        stats["hb_surfpost_pre_lines"] += 1
     # last_stats mirrors the LAST line, not the last line with a rail: the
     # straddled-reflash soak must not carry a stale rail reading forward from
     # an image that no longer reports one.
@@ -808,10 +833,11 @@ def selftest() -> int:
 
     # --- the P25(c) surflo tail, graded in both directions ----------------------
     # The full current tail in one line, because that is the shape the firmware
-    # actually prints since the 2026-12-09 visibility pass: ring fields, then
-    # railumax, then surflo, then the web witnesses (append-only rule).
+    # actually prints since the 2026-12-09 visibility pass and the 2026-12-10
+    # ratio half: ring fields, then railumax, then surflo, then the web
+    # witnesses, then the surface-gate ratio pair (append-only rule).
     surflo_hb = (cyc_hb + " surfpend=2 surfill=256 surfcomp=41 railumax=810"
-                 " surflo=1042 wreq=7 wchurn=11")
+                 " surflo=1042 wreq=7 wchurn=11 surfpost=9 surfdrain=11")
     st4 = copy.deepcopy(base_stats)
     fixtures += 1
     m = HB_RE.match(surflo_hb)
@@ -828,6 +854,9 @@ def selftest() -> int:
         gotw = (st4["hb_webwatch_lines"], st4["max_wreq"], st4["max_wchurn"])
         if gotw != (1, 7, 11) or st4["hb_webwatch_pre_lines"] != 0:
             fails.append(f"web witnesses folded wrong: {gotw} != (1, 7, 11)")
+        gots = (st4["hb_surfpost_lines"], st4["max_surfpost"], st4["max_surfdrain"])
+        if gots != (1, 9, 11) or st4["hb_surfpost_pre_lines"] != 0:
+            fails.append(f"surface-gate ratio folded wrong: {gots} != (1, 9, 11)")
     # era: a line with the ring tail but no surflo is an OLDER image, not a
     # controller whose ring bottom is unknown — absence and sentinel differ.
     st5 = copy.deepcopy(base_stats)
@@ -868,6 +897,13 @@ def selftest() -> int:
                      f"{st7['hb_webwatch_lines']}/{st7['hb_webwatch_pre_lines']}")
     if st7["max_wreq"] is not None or st7["max_wchurn"] is not None:
         fails.append("a beat without the web tail invented web counters")
+    # The 2026-12-10 ratio pair obeys the same era law: a beat without it is an
+    # era, never a zero-post gate.
+    if st7["hb_surfpost_lines"] != 0 or st7["hb_surfpost_pre_lines"] != 1:
+        fails.append(f"pre-ratio line scored as a ratio line: "
+                     f"{st7['hb_surfpost_lines']}/{st7['hb_surfpost_pre_lines']}")
+    if st7["max_surfpost"] is not None or st7["max_surfdrain"] is not None:
+        fails.append("a beat without the ratio tail invented gate counters")
 
     # The gate DECISION, graded as a decision: dropping a record is not clean,
     # and a pre-tail capture (no counters at all) still is, because absence is
@@ -1574,6 +1610,9 @@ def main() -> int:
           f"web(reqschurn max)={stats['max_wreq']}/{stats['max_wchurn']} "
           f"web(lines/no-tail)={stats['hb_webwatch_lines']}/"
           f"{stats['hb_webwatch_pre_lines']} "
+          f"surfgate(post/drain max)={stats['max_surfpost']}/{stats['max_surfdrain']} "
+          f"surfgate(lines/no-tail)={stats['hb_surfpost_lines']}/"
+          f"{stats['hb_surfpost_pre_lines']} "
           f"stkfloor={stats['stk_floor_min'] if stats['stk_floor_min'] is not None else 'none'}"
           f"{'' if stats['stk_floor_min'] is None else ' B (' + stats['stk_floor_slot'] + ')'} "
           f"bySlot={stats['stk_floor_by_slot']} -> {sum_path}")

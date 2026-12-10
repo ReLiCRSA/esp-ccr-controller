@@ -789,7 +789,15 @@ static void hudTask(void*) {
                           // after it (append-only: wreq= requests that reached routing,
                           // wchurn= the vendor's accept-failure lines; see
                           // comms/web_watch.h for why each exists).
-                          " surflo=%d wreq=%lu wchurn=%lu\n",
+                          " surflo=%d wreq=%lu wchurn=%lu"
+                          // §1 P25 closure item (c), ratio half, 2026-12-10:
+                          // `surfpost=` verdict records posted into the surface
+                          // gate since boot, `surfdrain=` drain passes attempted.
+                          // The ratio is the claim the 100 ms budget made but
+                          // never witnessed: ~1 drain per post means every post
+                          // landed on a first pass, no pending retry ever needed.
+                          // Appended last, per the HB rule.
+                          " surfpost=%lu surfdrain=%lu\n",
                           static_cast<int>(g_systemState),
                           g_ads.raw(0), g_ads.raw(1), g_ads.raw(2),
                           g_ads.fresh(0, now), g_ads.fresh(1, now),
@@ -831,7 +839,9 @@ static void hudTask(void*) {
                           (unsigned)g_rail.undrivenMaxMv(),
                           (int)comms::surfaceSeqLoCached(),
                           (unsigned long)g_webWatch.requests(),
-                          (unsigned long)g_webWatch.churn());
+                          (unsigned long)g_webWatch.churn(),
+                          (unsigned long)comms::surfaceGatePosts(),
+                          (unsigned long)comms::surfaceGateDrains());
             // Shout for the machine overall AND for the handset task by name, so
             // a command-path regression is named instead of averaged away.
             if (stackFree != 0 && stackFree < stackwatch::kWarnFreeBytes) {

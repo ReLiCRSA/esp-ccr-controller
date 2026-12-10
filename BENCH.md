@@ -5537,6 +5537,57 @@ has no air-count key, so the leg needs a seed. That is what the owner chose.
   only `test_uartlink`. And no fault has ever written a sub-floor record on this bench: the
   FLOOR sentence is witnessed against a planted record, not against a naturally corrupt one.
 
+### 2026-12-10 (bench) — P21's last residual closes: the frame trace names the DEEPEST
+### CALLEE, and the vendor frames below it are printed as an unattributed gap, not hidden
+
+- **What landed:** the `esp32_bootstack` probe grew a frame trace — `BOOTSTACK_DEEP(tag)`
+  call sites inside the three tagged branches (`aircal:gate-print`, `aircal:save-call` →
+  `aircal:store-put` in `cal_store.cpp`, `predive:record-post`, `predive:console-print`),
+  the shared chokepoint `numfmt:render`, the entry decomposition sites
+  (`probe:anchor` / `boot:entry-0` / `boot:wdt-add`), and a pure tracker
+  (`bootstack::deepStep` in `bootstack.h`) that the host tests call instead of copying.
+  A line prints whenever the deepest marked site moves OR a site is sampled while the
+  watermark floor is at its lowest (the **doorway** — the site that was on the stack when
+  the machine got deepest). Frame scale = bytes below an anchor frame in `begin()`,
+  cross-checked against `alloc − watermark`; the vendor option was checked with
+  `nm --defined-only` on the core's `libfreertos.a` (only the watermark is compiled), so
+  no vendor ask for a task's allocation exists here.
+- **Both images, both directions:** `pio run -e esp32 -e esp32_bootstack` SUCCESS;
+  `strings firmware.elf | grep -cE "BOOTSTACK-DEEP|anchor_src"` → **0** on the shipping
+  ELF, **2** on the probe ELF. The probe never reaches a dive image.
+- **Metal, two boots, one leg** (`bench_bootstack.py --commands --seconds 115`: CAL AIR
+  inside the warm-up gate at t≈8 s, CHECK before calibration at t=12 s, CAL AIR after the
+  gate at t≈40 s, CHECK again): `logs/bootstack_frame2_20261210.log`,
+  `logs/bootstack_frame3_20261210.log` — **19 checks, 0 failures, exit 0 on each**, and
+  re-verified today by `--replay` on both (exit 0, same 19/0). Identical frame answer boot
+  to boot: entry chain **1040 B** used before any repo code (banner `anchor_join`), the
+  watchdog registration adds **0 B** (2364→2364 / 2496→2496), floor **2896 used / 3248
+  free**, doorway **`numfmt:render`** (own frame used=368 B, sampled at floor_used=2896 B),
+  **2528 B below it unattributed** — Arduino `Print` + newlib vfprintf, code this tree
+  does not instrument. `deepskip=947 / 940` other-task samples dropped (the scale belongs
+  to control alone). The 2026-12-04 "flash path is the deep end" memory is corrected on
+  measurement: the CAL AIR NVS save ran in the same leg and never reached the floor.
+- **Mutation batteries, both directions, `applied=` asserted, restores byte-identical:**
+  five weakenings of `deepStep` reddened the host gate (drop the `used<0` guard; widen
+  `gap<0`; `used >= d.usedAt` so ties steal; `alloc * 4` past-allocation tolerance;
+  remove the doorway update), and deleting any `BOOTSTACK_DEEP` site from `main.cpp`
+  reddens the site-presence case. `bench_bootstack --selftest` **39 rows exit 0**; eight
+  grader weakenings each reddened it (anchor accepted anywhere non-zero; entry ordering
+  dropped; row 9 relaxed to any deep line; tag-vocabulary check dropped; impossible-line
+  and self-coherence rows neutered; doorway/floor join widened to 99999; the
+  beat-vs-named doorway tie preference removed), restores md5-identical.
+- **Re-measure, don't quote:** `pio test -e native -e native_o2` **596 + 596 = 1192 exit
+  0** this sitting; `bench_bootstack.py --selftest` **39 rows exit 0**; both metal logs
+  replay **19/0 exit 0**.
+- **Board state after the leg:** shipping image reflashed (`-e esp32`), STANDBY on the
+  bridge, air point intact (`CALAIR` raws 1480/1470/1474 — the bench point, not a leg
+  rewrite); ports free.
+- **What it does NOT settle:** the 2528 B under the doorway stays unattributed (no site
+  can be marked inside vendor code); the *unrun*-branch question (fault paths, dive-time
+  web off, web-on mid-dive traffic) is still open — the probe only sees what ran; and the
+  probe's own banner print is itself an instance of the print path it measures (visible
+  as the 1040→2268/2496 anchor step in the table, not smoothed away).
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:
       solenoid LED and `pulses=` keep counting, loop ppO₂ falls — the

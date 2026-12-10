@@ -84,6 +84,118 @@ inline StairLine step(Stair& s, uint32_t hwm, uint32_t cyc) {
     return out;
 }
 
+// ---- the pure half of the deepest-FRAME question (P21's residual) -----------
+// The staircase says which BRANCH held the tag when the floor moved. §1 P21's
+// one residual is what sits DEEPER inside those branches: the tag is a bracket,
+// not a call graph. This tracker answers it at the granularity this tree can
+// instrument: every instrumented site reports how far BELOW the control task's
+// own shallowest frame it ran, and the site that ran deepest is the deepest
+// frame this tree can name. Frames inside third-party code (Arduino's Print,
+// newlib's vsnprintf, Preferences, the NVS) are deeper still and stay
+// unattributed — the printed `gap` is exactly how much deeper, so the limit
+// sits in the output, not under it.
+//
+// Units: BYTES OF STACK USED, measured DOWNWARD from an anchor frame the probe
+// took at the top of controlTask (`used`) — never an absolute address, because
+// this core gives the probe no way to ask FreeRTOS for a task's stack
+// allocation: `vTaskGetInfo` and `uxTaskGetSystemState` are declared but not
+// compiled (configUSE_TRACE_FACILITY=0), which was checked on 2026-12-10 by
+// `nm --defined-only .../sdk/esp32/lib/libfreertos.a`, where only
+// `uxTaskGetStackHighWaterMark` appears. So the scale is anchored by one real
+// frame address and cross-checked against a second, independent mechanism:
+// FreeRTOS's watermark minus the allocation size the create site asked for
+// (`floor_used = alloc - watermark`). The two must agree, and the rows that
+// make them agree are graded by tools/bench_bootstack.py.
+//
+// The same metal run states the anchor's exact standing: the anchor is taken
+// inside begin(), and a site in controlTask's own BODY reads `used=0`
+// (boot:entry-0 and boot:wdt-add both did, twice), because deep()'s frame called
+// from the body sits at the same depth as begin()'s frame. The anchor is the
+// reference frame, not "the shallowest frame this task will ever have".
+//
+// Three readings are impossible and are flagged instead of absorbed, because a
+// tracker that cannot lie is worth nothing:
+//   * a site ABOVE the anchor frame (a negative `used`) — the anchor is not where
+//     this probe thinks it is, or the sample came from elsewhere;
+//   * a site deeper than the watermark says this task has ever been — the
+//     watermark is the low-water point of THIS task's history, so a deeper
+//     frame means this probe is reading a task other than the one it claims;
+//   * a watermark below zero usage of the allocation it was created with.
+struct Deep {
+    long usedAt = 0;          // bytes below the anchor at the deepest site seen
+    long floorUsed = 0;       // the watermark-based usage read at that moment
+    const char* tag = nullptr;
+    long floorBest = 0;       // deepest floor_used ever sampled, and WHO saw it:
+    const char* door = nullptr;   // the doorway of the deepest chain in the machine
+    bool seen = false;
+    bool bad = false;         // an impossible reading happened; numbers worthless
+};
+
+struct DeepLine {
+    bool print = false;       // the deepest site moved (or something is broken)
+    bool violation = false;
+    bool improved = false;    // this site's OWN frame is the deepest yet
+    bool door = false;        // this site saw the deepest history yet
+    long usedAt = 0;
+    long floorUsed = 0;
+    long gap = 0;             // floorUsed - usedAt: frames below this site
+    const char* tag = "";
+};
+
+// The sign of `gap` is not a matter of taste, it is the cross-check. Write the
+// allocation as [base, top], size `alloc`. The watermark says the LOWEST address
+// this task has ever used, so the deepest usage from the top is exactly
+// `floor_used = alloc - watermark`. A site sits at `anchor - used`, and the
+// anchor sits some overhead BELOW the top (the entry frame FreeRTOS set up plus
+// controlTask's own frame), so for any real frame in this task:
+//
+//     gap = floor_used - used  =  overhead + (frames below this site)  >=  0
+//
+// A NEGATIVE gap therefore cannot happen: the site would be below the lowest
+// point the watermark has ever seen. So it is printed as a violation, the same
+// class of lie as the staircase's RISE line — this probe is reading a task other
+// than the one it claims, or the anchor is not on this stack. How large `gap`
+// may legitimately be is a separate, leg-level question: it is the un-instrumented
+// chain below the site (the probe's own frame, Arduino Print, newlib, the NVS),
+// and the anchor's overhead bounds for it come from the boot's own `anchor_join`
+// number, graded by tools/bench_bootstack.py against DEEP_JOIN_TOL.
+constexpr uint32_t DEEP_JOIN_TOL = 512;
+
+inline DeepLine deepStep(Deep& d, long used, long floorUsed, long alloc,
+                         const char* tag) {
+    DeepLine out;
+    out.tag = tag ? tag : "?";
+    out.usedAt = used;
+    out.floorUsed = floorUsed;
+    out.gap = floorUsed - used;
+    if (used < 0 || floorUsed > alloc || out.gap < 0) {
+        d.bad = true;                     // once bad, stays bad: no laundering
+        out.violation = true;
+        out.print = true;
+        return out;
+    }
+    if (!d.seen || used > d.usedAt) {
+        d.seen = true;
+        d.usedAt = used;
+        d.floorUsed = floorUsed;
+        d.tag = out.tag;
+        out.improved = true;
+    }
+    // The second record is the one that answers P21's residual. `used` says whose
+    // OWN frame sits deepest — useful, but it is not the chain that cost the
+    // depth, because the chain runs through vendor frames this tree cannot mark.
+    // The watermark only ever falls, so the site sampled while the floor was at
+    // its lowest is the site that was ON THE STACK when the machine got deepest:
+    // its `gap` is the depth of the chain it admitted.
+    if (!d.seen || floorUsed > d.floorBest) {
+        d.floorBest = floorUsed;
+        d.door = out.tag;
+        out.door = true;
+    }
+    if (out.improved || out.door || out.violation) out.print = true;
+    return out;
+}
+
 }  // namespace bootstack
 
 // ---- the device half: compiled only into the probe build --------------------
@@ -110,6 +222,14 @@ void beat();
 // in the trace beside the control task's floor instead of being guessed at.
 void noteCreator(const char* name, uint32_t stackBytes, bool ok);
 
+// Report THIS frame as a candidate for the deepest frame in the machine (the §1
+// P21 residual). Cheap: one address, one watermark read, one compare — and a line
+// only when the deepest site moves. `force` prints the line anyway: the boot-entry
+// sites are a decomposition of the entry overhead, and a site that turns out NOT
+// to deepen the task still has to appear in the log, or its absence would read as
+// a missing instrument rather than as a measurement.
+void deep(const char* tag, bool force = false);
+
 }  // namespace bootstack
 
 // The macros main.cpp uses.
@@ -117,6 +237,8 @@ void noteCreator(const char* name, uint32_t stackBytes, bool ok);
 #define BOOTSTACK_ACT(tag)        bootstack::setActivity(tag)
 #define BOOTSTACK_BEAT()          bootstack::beat()
 #define BOOTSTACK_CREATOR(n, s, ok) bootstack::noteCreator((n), (s), (ok))
+#define BOOTSTACK_DEEP(tag)       bootstack::deep(tag)
+#define BOOTSTACK_DEEP_ENTRY(tag) bootstack::deep((tag), true)
 
 #else
 
@@ -127,5 +249,7 @@ void noteCreator(const char* name, uint32_t stackBytes, bool ok);
 #define BOOTSTACK_ACT(tag)        do {} while (0)
 #define BOOTSTACK_BEAT()          do {} while (0)
 #define BOOTSTACK_CREATOR(n, s, ok) do {} while (0)
+#define BOOTSTACK_DEEP(tag)       do {} while (0)
+#define BOOTSTACK_DEEP_ENTRY(tag) do {} while (0)
 
 #endif  // BOOTSTACK

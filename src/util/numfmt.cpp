@@ -8,6 +8,9 @@
 #include <cstring>
 #include <limits>
 
+#include "util/bootstack.h"   // §1 P21's residual: the probe marks this frame in a
+                              // probe build only; here every site is a no-op
+
 namespace numfmt {
 
 namespace {
@@ -63,6 +66,10 @@ char* render(char* buf, std::size_t cap, bool neg, long long whole, long long fr
              int decimals) {
     if (cap == 0) return buf;
     char tmp[32];                        // sign + 20 digits + '.' + 6 + NUL
+    // Every number this machine prints crosses a numfmt call, and the float-printf
+    // panic history (§ AGENTS rule 3) makes this frame a first-class suspect for
+    // §1 P21's deepest-callee question. The probe build marks it; nothing else does.
+    BOOTSTACK_DEEP("numfmt:render");
     std::size_t n = 0;
     if (neg) tmp[n++] = '-';
 

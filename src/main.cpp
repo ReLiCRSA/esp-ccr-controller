@@ -1121,12 +1121,23 @@ std::atomic<uint16_t> g_clampPending{0};
 static void seedCellCal();
 
 static void controlTask(void*) {
+    // §1 P21's probe: the anchor is taken at the TRUE top of this task, before
+    // anything the task itself runs, so every `used` number the frame trace
+    // prints is measured from the shallowest frame this task will ever have.
+    BOOTSTACK_BEGIN();
+    BOOTSTACK_DEEP_ENTRY("boot:entry-0");   // the entry overhead, metered before any work
 #ifdef TEST_TWDT_PANIC
     // Bench-only (env:esp32_twdtmeasure): NOT subscribed, so the control task's
     // feed cannot re-arm the single hardware timer for the stalled sensor task.
 #else
     esp_task_wdt_add(NULL);
 #endif
+    // And the cost of the watchdog registration, which is the first thing this
+    // task calls into the vendor for. 2026-12-10: the first watermark read of a
+    // fresh control task already reported ~2 KB of its 6144 B used, and the leg
+    // that measured it could not say whether that was the task-entry chain or
+    // this call. Two sites, one number each, settle it.
+    BOOTSTACK_DEEP_ENTRY("boot:wdt-add");
     pinMode(PIN_SOLENOID, OUTPUT);  // owned from here on; SAFE mode never gets here
     digitalWrite(PIN_SOLENOID, LOW);
     g_controlRunning = true;
@@ -1134,7 +1145,6 @@ static void controlTask(void*) {
     // any of its work. Every later drop is a path that ran AFTER this point.
     BOOTSTACK_ACT("boot:entry");
     CYCLEPROBE_ACT("boot:entry");
-    BOOTSTACK_BEGIN();
     CYCLEPROBE_BEGIN();
 
     int64_t cycleStartUs = (int64_t)esp_timer_get_time();
@@ -1541,6 +1551,7 @@ static void controlTask(void*) {
             if (!g_warmupGate.elapsed()) {
                 const uint32_t left =
                     g_warmupGate.remainingSeconds(PREDIVE_WARMUP_MS, now);
+                BOOTSTACK_DEEP("aircal:gate-print");   // §1 P21's residual: the frame
                 Serial.printf("cal air: REFUSED - cells still warming up (%u s left)\n",
                               (unsigned)left);
                 bridge::publishCalAirRefused(g_calAirStatus, bridge::CALAIR_WARMUP,
@@ -1603,6 +1614,7 @@ static void controlTask(void*) {
                 for (int i = 0; i < 3; i++) pt.raw[i] = a.rawAvg[i];
                 BOOTSTACK_ACT("aircal:save-flash");
                 CYCLEPROBE_ACT("aircal:save-flash");
+                BOOTSTACK_DEEP("aircal:save-call");    // §1 P21's residual: the frame
                 if (comms::calstore::saveAirPoint(pt))
                     Serial.println("cal air: saved to flash — the next boot starts calibrated");
                 else
@@ -1973,6 +1985,7 @@ static void controlTask(void*) {
                     step = static_cast<uint16_t>(s);
                     break;
                 }
+            BOOTSTACK_DEEP("predive:record-post");     // §1 P21's residual: the frame
             surfacePredive(false, step);
             // The same verdict in words. The durable row carries the step number
             // only, and a depth FAIL now means exactly one thing — the bus never
@@ -1993,7 +2006,10 @@ static void controlTask(void*) {
             const char* why = pseq2.depthWhy();
             if (!why[0]) why = pseq2.fireWhy();
             if (!why[0]) why = pseq2.injectWhy();
-            if (why[0]) Serial.printf("pre-dive: FAIL step %u: %s\n", (unsigned)step, why);
+            if (why[0]) {
+                BOOTSTACK_DEEP("predive:console-print");   // §1 P21's residual: the frame
+                Serial.printf("pre-dive: FAIL step %u: %s\n", (unsigned)step, why);
+            }
         } else if (prePass && !prevPrePass) {
             surfacePredive(true, 0);
         }

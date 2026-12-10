@@ -202,6 +202,130 @@ void test_the_control_task_actually_carries_the_probe_sites() {
                             ("the tag " + std::string(t) + " is gone from main.cpp").c_str());
 }
 
+// The deepest-FRAME half (§1 P21's residual): the tracker must report only real
+// improvements, and must refuse to report an impossible reading at all.
+void test_the_deepest_frame_tracker_reports_only_improvements() {
+    bootstack::Deep d;
+    const long alloc = 6144;
+    // First site: printed, and it is the baseline. 400 B used of 6144, the
+    // watermark says the task has been 460 B deep: 60 B of frames below here.
+    auto l1 = bootstack::deepStep(d, 400, 460, alloc, "beat:cycle:top");
+    TEST_ASSERT_TRUE(l1.print && l1.improved && !l1.violation);
+    TEST_ASSERT_EQUAL(400, l1.usedAt);
+    TEST_ASSERT_EQUAL(460, l1.floorUsed);
+    TEST_ASSERT_EQUAL(60, l1.gap);
+    // A shallower site in a shallower branch: nothing to say.
+    auto l2 = bootstack::deepStep(d, 360, 460, alloc, "cycle:loop");
+    TEST_ASSERT_TRUE(!l2.print && !l2.violation);
+    // A deeper one: that is the answer the leg is hunting for.
+    auto l3 = bootstack::deepStep(d, 512, 540, alloc, "numfmt:render");
+    TEST_ASSERT_TRUE(l3.print && l3.improved && !l3.violation);
+    TEST_ASSERT_EQUAL(512, l3.usedAt);
+    TEST_ASSERT_EQUAL_STRING("numfmt:render", d.tag);
+    // Equal depth is not an improvement: the first frame to reach the bottom owns
+    // the line, so two branches cannot both claim it in one boot.
+    auto l4 = bootstack::deepStep(d, 512, 540, alloc, "aircal:gate-print");
+    TEST_ASSERT_TRUE(!l4.print);
+    TEST_ASSERT_EQUAL_STRING("numfmt:render", d.tag);
+}
+
+void test_a_frame_above_the_anchor_is_a_violation() {
+    // The anchor is the probe's REFERENCE frame (metal 2026-12-10: body sites read
+    // used=0 exactly, never negative). A site ABOVE it by any amount means the
+    // anchor is not where the probe thinks it is, and every `used` number in the
+    // file is then measured from the wrong place.
+    bootstack::Deep d;
+    auto l = bootstack::deepStep(d, -16, 460, 6144, "aircal:store-put");
+    TEST_ASSERT_MESSAGE(l.print && l.violation,
+                        "a frame above the probe's own anchor was absorbed");
+    TEST_ASSERT_TRUE(d.bad);
+    // And the tracker stays bad: a later sane site must not launder the lie.
+    auto m = bootstack::deepStep(d, 400, 460, 6144, "cycle:top");
+    TEST_ASSERT_TRUE(d.bad);
+    TEST_ASSERT_TRUE(!m.violation);
+}
+
+void test_a_frame_deeper_than_the_watermark_allows_is_a_violation() {
+    // The watermark is the low-water point of THIS task's history, so an
+    // instrumented frame below it means the probe is not reading the task it
+    // claims — the same class of lie as the staircase's RISE line. Arithmetically
+    // that is `gap = floor_used - used < 0`, and the sign is what makes the
+    // two mechanisms cross-check each other: a site's own address arithmetic
+    // cannot read deeper than the vendor's count of this task's history.
+    bootstack::Deep d;
+    auto l = bootstack::deepStep(d, 5000, 120, 6144, "numfmt:render");
+    TEST_ASSERT_MESSAGE(l.print && l.violation,
+                        "a site deeper than the task's watermark was absorbed");
+    TEST_ASSERT_TRUE(d.bad);
+    TEST_ASSERT_EQUAL(120 - 5000, l.gap);
+    // A frame deeper than the allocation was ever sized for is the same class.
+    bootstack::Deep e;
+    auto m = bootstack::deepStep(e, 400, 6200, 6144, "predive:record-post");
+    TEST_ASSERT_MESSAGE(m.print && m.violation,
+                        "usage beyond the task's allocation was absorbed");
+    TEST_ASSERT_TRUE(e.bad);
+    // The edge itself is graded: gap == 0 is a reading (the site IS the deepest
+    // point so far), one byte under it is a violation.
+    bootstack::Deep f;
+    TEST_ASSERT_TRUE(!bootstack::deepStep(f, 400, 400, 6144, "aircal:save-call")
+                          .violation);
+    bootstack::Deep h;
+    TEST_ASSERT_TRUE(bootstack::deepStep(h, 400, 399, 6144, "aircal:save-call")
+                         .violation);
+}
+
+// The sites are the question. If one of P21's three tagged deep branches loses its
+// instrumented frame, the leg silently answers a different question and the log
+// still looks full.
+void test_the_deep_sites_sit_where_P21s_residual_asked() {
+    const std::string main = readFile("src/main.cpp");
+    TEST_ASSERT_MESSAGE(!main.empty(), "cannot read src/main.cpp");
+    for (const char* s : {"BOOTSTACK_DEEP(\"aircal:gate-print\")",
+                          "BOOTSTACK_DEEP(\"aircal:save-call\")",
+                          "BOOTSTACK_DEEP(\"predive:record-post\")",
+                          "BOOTSTACK_DEEP(\"predive:console-print\")"})
+        TEST_ASSERT_MESSAGE(main.find(s) != std::string::npos,
+                            (std::string("main.cpp no longer carries ") + s +
+                             ": P21's deepest-callee leg would not see that branch")
+                                .c_str());
+    // The entry overhead is metered, not assumed: 2026-12-10's leg found a fresh
+    // control task reporting ~2 KB of its 6144 B used at its first watermark read,
+    // and a trace without these two sites cannot say what that 2 KB is.
+    for (const char* s : {"BOOTSTACK_DEEP_ENTRY(\"boot:entry-0\")",
+                          "BOOTSTACK_DEEP_ENTRY(\"boot:wdt-add\")"})
+        TEST_ASSERT_MESSAGE(main.find(s) != std::string::npos,
+                            (std::string("main.cpp no longer carries ") + s +
+                             ": the entry overhead would be an assumption again")
+                                .c_str());
+    const std::string nf = readFile("src/util/numfmt.cpp");
+    TEST_ASSERT_MESSAGE(nf.find("BOOTSTACK_DEEP(\"numfmt:render\")") != std::string::npos,
+                        "numfmt::render lost its deep site: the chokepoint every "
+                        "printed number crosses went uninstrumented");
+    const std::string cs = readFile("src/comms/cal_store.cpp");
+    TEST_ASSERT_MESSAGE(cs.find("BOOTSTACK_DEEP(\"aircal:store-put\")") != std::string::npos,
+                        "calstore::saveAirPoint lost its deep site");
+}
+
+// The doorway record is the half that answers the residual: the site sampled
+// while the floor was lowest was ON THE STACK when the machine got deepest, even
+// if its own frame is not the deepest frame. Two sites, one inside a deep chain:
+// the winner must be the one that SAW the deeper history.
+void test_the_doorway_is_whoever_saw_the_deepest_history() {
+    bootstack::Deep d;
+    auto a = bootstack::deepStep(d, 500, 520, 6144, "numfmt:render");
+    TEST_ASSERT_TRUE(a.improved && a.door);
+    TEST_ASSERT_EQUAL_STRING("numfmt:render", d.door);
+    // A shallower frame that is standing in front of a much deeper chain:
+    auto b = bootstack::deepStep(d, 300, 2680, 6144, "aircal:store-put");
+    TEST_ASSERT_TRUE(b.print && b.door && !b.improved);
+    TEST_ASSERT_EQUAL_STRING("aircal:store-put", d.door);
+    TEST_ASSERT_EQUAL(2680, d.floorBest);
+    TEST_ASSERT_EQUAL(2380, b.gap);          // the chain this site admitted
+    // And the own-frame record still says numfmt sits deepest of the marked frames:
+    TEST_ASSERT_EQUAL_STRING("numfmt:render", d.tag);
+    TEST_ASSERT_EQUAL(500, d.usedAt);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_a_planted_boot_prints_its_staircase_and_nothing_else);
@@ -210,5 +334,10 @@ int main() {
     RUN_TEST(test_a_drop_that_needs_the_next_rung_still_prints);
     RUN_TEST(test_the_shipping_env_does_not_compile_the_probe);
     RUN_TEST(test_the_control_task_actually_carries_the_probe_sites);
+    RUN_TEST(test_the_deepest_frame_tracker_reports_only_improvements);
+    RUN_TEST(test_a_frame_above_the_anchor_is_a_violation);
+    RUN_TEST(test_a_frame_deeper_than_the_watermark_allows_is_a_violation);
+    RUN_TEST(test_the_deep_sites_sit_where_P21s_residual_asked);
+    RUN_TEST(test_the_doorway_is_whoever_saw_the_deepest_history);
     return UNITY_END();
 }

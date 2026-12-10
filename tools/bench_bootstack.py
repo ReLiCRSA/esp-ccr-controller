@@ -46,6 +46,39 @@ Checks, all graded on the exit code (0 = the trace is internally honest):
      under that line, the firmware's own `** stack low:` shout must be in the
      capture, because stackwatch watches the same task on the same board.
 
+The 2026-12-10 extension answers P21's remaining half: which FRAME, not which
+branch. The probe marks instrumented call sites and prints a line whenever the
+deepest marked site moves:
+
+  BOOTSTACK-DEEP t=<ms> cyc=<n> site=<tag> used=<B> floor_used=<B> gap=<B>[ NEW][ BAD-PROBE-LIES]
+
+Units are BYTES OF STACK USED, measured downward from an anchor frame the probe
+takes at the top of controlTask — this core compiles neither `vTaskGetInfo` nor
+`uxTaskGetSystemState` (checked 2026-12-10: `nm --defined-only` on the Arduino
+core's libfreertos.a shows only `uxTaskGetStackHighWaterMark`), so there is no
+vendor call that hands over a task's stack allocation. `floor_used` is the second,
+independent mechanism: the create site's stack size minus the FreeRTOS watermark.
+`gap` is the frames BELOW the deepest marked site — vendor code this tree does not
+instrument — and the honest limit of the answer is printed in the table, not hidden.
+
+  8  the probe published its frame scale, and the watermark can place the anchor
+     near the top of the allocation it was created with (`anchor_join` in
+     (0, join_tol]); a scale the vendor cannot corroborate is not a depth;
+  9  the trace reached inside a named branch, not only the `beat:` cycle-top
+     baselines, in a capture that did carry command traffic;
+  10 the deepest frame carries a name THIS build instruments (so a baseline or an
+     uninstrumented line can never win the attribution);
+  11 no deep line is an impossible reading — above the anchor, past the
+     allocation, or deeper than the task's own watermark history — and each line
+     is self-coherent (`used >= 0`, `gap >= 0`);
+  12 the deepest frame agrees with the floor the staircase metered: the frames
+     below it may be unattributed, but they may not be absurd, or the anchor
+     drifted and the whole scale is fiction.
+
+Captures made before 2026-12-10 carry no `anchor=` banner; rows 8-12 then report
+the era out loud instead of passing quietly, and an empty capture reddens all of
+them.
+
 This tool does NOT decide P21: the floor being under 512 B is the finding, and
 it is graded by hw_accept.py's `stk=` row and by bench_airpoint_predive.py's
 stack row. What THIS leg grades is that the attribution is trustworthy, because
@@ -76,6 +109,22 @@ import time
 BS = re.compile(r"^BOOTSTACK t=(\d+) cyc=(\d+) tag=(\S+) hwm=(\d+) heap=(\d+)(.*)$")
 CREATOR = re.compile(r"^BOOTSTACK-creator name=(\S+) stack=(\d+) ok=(\d) heap=(\d+)")
 BS_BANNER = re.compile(r"^BOOTSTACK probe:")
+# §1 P21's residual, added 2026-12-10: the deepest FRAME, not just the deepest
+# branch. Units are BYTES OF STACK USED, measured downward from the anchor frame
+# the probe took at the top of controlTask — there is no vendor API in this core
+# for a task's stack allocation (nm on libfreertos.a shows only
+# uxTaskGetStackHighWaterMark), so `anchor_join` is the cross-check: what the
+# watermark said the task had used at the instant the anchor was taken, which
+# must be a plausible entry-frame overhead or the anchor is not on this stack.
+BS_BANNER_BASE = re.compile(r"^BOOTSTACK probe:.*anchor=0x([0-9a-fA-F]+) "
+                            r"alloc=(\d+) B anchor_src=(\S+) anchor_join=(-?\d+) B "
+                            r"join_tol=(\d+)")
+DEEP = re.compile(r"^BOOTSTACK-DEEP t=(\d+) cyc=(\d+) site=(\S+) used=(-?\d+) "
+                  r"floor_used=(-?\d+) gap=(-?\d+)(.*)$")
+# What counts as an instrumented frame: `beat:` is the cycle-top baseline the probe
+# samples every iteration, never an attribution on its own.
+SITE_OK = re.compile(r"^(aircal|predive|numfmt|cycle|boot|dive|calo2)(:[A-Za-z0-9+._-]+)?$")
+DEEP_SKIP = re.compile(r"\bdeepskip=(\d+)")
 HB_STK = re.compile(r"^HB st=.*\bstk=(\d+)\b")
 # The floor-holder name, appended to HB on 2026-12-04 (docs/REVIEW.md §1 P21):
 # stk= is a minimum over six tasks, and `stkslot=` says whose number it is.
@@ -99,6 +148,23 @@ class Trace:
         self.hb_slot = []     # stkslot= for those beats, None when unnamed
         self.rise = []        # the probe's own violation lines
         self.shouts = []
+        # §1 P21's residual: the deepest-FRAME trace. Units: BYTES USED, downward
+        # from the probe's anchor frame.
+        self.anchor = None    # anchor frame address: `used` is measured down from here
+        self.alloc = None     # control task's allocation, as the create site asked
+        self.anchor_src = None   # how the anchor was taken ("controlTask-anchor")
+        self.anchor_join = None  # watermark usage at the instant of the anchor, B
+        self.join_tol = None  # the tolerance THIS build printed
+        self.deep = []        # (t_ms, cyc, site, used, floor_used, gap, flags)
+        self.deep_bad = []    # the tracker's own impossible readings
+        self.deep_skip = None # samples dropped as belonging to another task
+        self.saw_cmds = False # the capture contains command-branch traffic at all
+
+
+# The deep branches announce themselves on the console. A boot with no such line
+# never reached an instrumented frame, and "no sites" there is a reading, not a
+# broken probe — the difference has to come from the capture, not from a flag.
+CMD_TRAFFIC = re.compile(r"^(cal air:|cal o2:|pre-dive|TEST CELLS|cells:|depth )")
 
 
 def parse_console(ln, tr):
@@ -106,17 +172,36 @@ def parse_console(ln, tr):
     filtered BOOTSTACK line is the false pass this tool exists to refuse."""
     if not ln:
         return
+    if CMD_TRAFFIC.match(ln):
+        tr.saw_cmds = True
+    if (m := BS_BANNER_BASE.search(ln)):
+        tr.banner = True
+        tr.anchor = int(m.group(1), 16)
+        tr.alloc = int(m.group(2))
+        tr.anchor_src = m.group(3)
+        tr.anchor_join = int(m.group(4))
+        tr.join_tol = int(m.group(5))
+        return
     if BS_BANNER.match(ln):
         tr.banner = True
         return
     if (m := CREATOR.match(ln)):
         tr.creators.append((m.group(1), int(m.group(2)), int(m.group(3))))
         return
+    if (m := DEEP.match(ln)):
+        tr.deep.append((int(m.group(1)), int(m.group(2)), m.group(3),
+                        int(m.group(4)), int(m.group(5)), int(m.group(6)),
+                        m.group(7).strip()))
+        if "BAD" in m.group(7):
+            tr.deep_bad.append(ln)
+        return
     if (m := BS.match(ln)):
         tr.bs.append((int(m.group(1)), int(m.group(2)), m.group(3),
                       int(m.group(4)), int(m.group(5)), m.group(6).strip()))
         if "RISE" in m.group(6):
             tr.rise.append(ln)
+        if (s := DEEP_SKIP.search(m.group(6))):
+            tr.deep_skip = int(s.group(1))
         return
     if ln.startswith("HB st="):
         if (m := HB_STK.match(ln)):
@@ -261,6 +346,110 @@ def grade(tr):
       f"probe floor {floor} B, shouts {len(tr.shouts)}"
       + ("" if not below else ": floor under the 512 B line and the shout never fired"))
 
+    # ---- §1 P21's residual (2026-12-10): the deepest FRAME, not just the branch.
+    # Two independent mechanisms have to agree before a depth means anything: the
+    # probe's own address arithmetic, measured downward from an anchor frame taken
+    # at the top of controlTask (`used`), and FreeRTOS's watermark minus the stack
+    # size the create site asked for (`floor_used`). The frames below the deepest
+    # instrumented site print as `gap`, unattributed, because they live inside
+    # Arduino's Print, newlib and the NVS — this tree cannot mark them and does not
+    # pretend to.
+    # Era rule, deliberately narrow: a banner with no `anchor=` field came from the
+    # pre-2026-12-10 probe, which never asked this question, so these rows report
+    # the era instead of passing silently. An EMPTY capture is not an era: with no
+    # banner at all, nothing was measured and every row must redden. The moment the
+    # banner DOES carry the field, every row is graded hard — including the shape
+    # where the probe printed its new banner but no `BOOTSTACK-DEEP` line, which is
+    # a broken frame trace, not an old log.
+    deep_era = bool(tr.banner) and tr.anchor is None
+    ctrl_alloc = next((c[1] for c in tr.creators if c[0] == "control"), None)
+    sites = [d for d in tr.deep if not d[2].startswith("beat:")]
+    tops = [d for d in tr.deep if d[2].startswith("beat:")]
+    winner = max(tr.deep, key=lambda d: d[3]) if tr.deep else None
+    # The doorway: the site sampled while the floor was at its lowest. The
+    # watermark only ever falls, so whoever was sampled at that lowest point was
+    # on the stack when the machine got deepest — that is the attribution the
+    # branch tags alone cannot make. Ties go to a named site over a `beat:`
+    # baseline, because the baseline is sampled AFTER the path it brackets.
+    door = max(tr.deep, key=lambda d: (d[4], 0 if d[2].startswith("beat:") else 1)) \
+        if tr.deep else None
+    probe_floor = min(b[3] for b in tr.bs) if tr.bs else None
+    floor_used = (tr.alloc - probe_floor) if (tr.alloc and probe_floor is not None) \
+        else None
+    if deep_era:
+        g("8 the probe published the frame scale its `used` column rests on",
+          not tr.deep,
+          f"pre-2026-12-10 banner (no anchor=/alloc=/anchor_join=) yet {len(tr.deep)} "
+          f"BOOTSTACK-DEEP lines: frame depths printed with no scale published")
+        g("9 the frame trace reached inside a named branch, not only the cycle top",
+          True, "pre-2026-12-10 capture: this probe build never sampled frames")
+        g("8 and the entry overhead is metered, not assumed",
+          not tr.deep, f"{len(tr.deep)} deep lines with no entry decomposition to order")
+        g("10 the deepest chain has a doorway this build instruments",
+          not tr.deep, f"{len(tr.deep)} deep lines with no scale to name a winner in")
+        g("11 no deep line is an impossible reading (above the anchor, past the "
+          "allocation, or past the task's own history)",
+          not tr.deep_bad, f"BAD lines: {tr.deep_bad[:2]}")
+        g("11 and every deep line is self-coherent: used >= 0, gap >= 0",
+          not tr.deep, f"{len(tr.deep)} deep lines with no scale to check them against")
+        g("12 the deepest frame agrees with the control task's own floor",
+          not tr.deep, f"{len(tr.deep)} deep lines the staircase cannot be joined to")
+    else:
+        # The anchor is one frame address, so nothing about it can be trusted
+        # until a second mechanism agrees with it. `anchor_join` is that second
+        # read: what the FreeRTOS watermark said the task had used at the instant
+        # the anchor was taken. It has to land inside the allocation the create
+        # site asked for — and 2026-12-10's leg says it must NOT be assumed small:
+        # a fresh control task already reports ~2 KB of its 6144 B used at the
+        # first read, so the decomposition (anchor / before-and-after the watchdog
+        # registration) is graded as its own row below.
+        g("8 the probe published the frame scale its `used` column rests on",
+          tr.anchor_src == "controlTask-anchor" and ctrl_alloc == tr.alloc
+          and tr.alloc and 0 < tr.anchor_join < tr.alloc,
+          f"anchor_src={tr.anchor_src!r} probe alloc={tr.alloc} B vs control creator "
+          f"stack={ctrl_alloc} B, anchor_join={tr.anchor_join} B: an anchor the "
+          f"watermark cannot place inside the allocation is not a depth scale")
+        entry = {d[2]: d for d in tr.deep if "ENTRY" in d[6] or d[2] == "probe:anchor"}
+        need = ("probe:anchor", "boot:entry-0", "boot:wdt-add")
+        have = all(n in entry for n in need)
+        ordered = have and (entry["boot:entry-0"][4] >= entry["probe:anchor"][4]
+                            and entry["boot:wdt-add"][4] >= entry["boot:entry-0"][4])
+        g("8 and the entry overhead is metered, not assumed",
+          have and ordered,
+          f"entry sites present {sorted(entry)}: the first watermark read of this "
+          f"task already says {tr.anchor_join} B of {tr.alloc} B is used, and a trace "
+          f"that does not decompose that number cannot blame the paths below it")
+        if tr.saw_cmds:
+            g("9 the frame trace reached inside a named branch, not only the cycle top",
+              bool(sites),
+              f"{len(tr.deep)} deep lines ({len(tops)} of them `beat:` cycle-top "
+              f"baselines) in a capture that did carry command traffic")
+        else:
+            g("9 the frame trace is reported as far as this boot could reach",
+              bool(tr.deep),
+              f"no command traffic in this capture and no frame samples either: the "
+              f"probe claims a frame trace it printed nothing for")
+        g("10 the deepest chain has a doorway this build instruments",
+          door is not None and not door[2].startswith("beat:")
+          and bool(SITE_OK.match(door[2])),
+          f"doorway {door[2] if door else None} (floor_used="
+          f"{door[4] if door else None} B, own frame used={door[3] if door else None} B)")
+        g("11 no deep line is an impossible reading (above the anchor, past the "
+          "allocation, or past the task's own history)",
+          bool(tr.deep) and not tr.deep_bad, f"BAD lines: {tr.deep_bad[:2]}")
+        incoherent = [d for d in tr.deep
+                      if d[3] < 0 or d[4] > (tr.alloc or 0) or d[5] < 0]
+        g("11 and every deep line is self-coherent: used >= 0, gap >= 0",
+          bool(tr.deep) and not incoherent,
+          "no deep lines at all" if not tr.deep else f"impossible readings: {incoherent[:2]}")
+        g("12 the doorway was sampled at the floor the staircase metered",
+          door is not None and floor_used is not None
+          and abs(door[4] - floor_used) <= (tr.join_tol or 0),
+          f"doorway saw floor_used={door[4] if door else None} B, the staircase's "
+          f"final floor is {floor_used} B used: {abs((door[4] if door else 0) - (floor_used or 0))} "
+          f"B apart (tol {tr.join_tol}) — beyond that the frame trace and the "
+          f"watermark are not describing the same machine")
+
     # Attribution table (informational, printed always; the graded rows above
     # decide the exit code).
     lines = []
@@ -277,6 +466,37 @@ def grade(tr):
                      f"shouts {len(tr.shouts)}")
         if notes6:
             lines.append(notes6)
+    if tr.deep:
+        prev = None
+        for t_ms, cyc, site, used, fl, gap, flags in tr.deep:
+            if "NEW" in flags and used != prev:
+                prev = used
+                lines.append(f"    t+{t_ms/1000:6.1f}s cyc={cyc:5d} used={used:5d} "
+                             f"floor_used={fl:5d} gap={gap:4d}  <- {site}")
+        if door:
+            lines.append(f"    ENTRY: probe:anchor floor_used={entry_line(tr, 'probe:anchor')} B, "
+                         f"before the watchdog boot:entry-0 "
+                         f"{entry_line(tr, 'boot:entry-0')} B, after it boot:wdt-add "
+                         f"{entry_line(tr, 'boot:wdt-add')} B (all floor_used B of "
+                         f"{tr.alloc} B; the banner's anchor_join={tr.anchor_join} B)")
+        if door:
+            lines.append(f"    DOORWAY of the deepest chain: {door[2]} (own frame "
+                         f"used={door[3]} B) was on the stack at floor_used={door[4]} B; "
+                         f"{door[5]} B of frames below it stay unattributed (vendor code "
+                         f"this tree does not instrument)")
+        if winner:
+            lines.append(f"    deepest OWN frame this build marks: {winner[2]} at "
+                         f"used={winner[3]} B")
+        if tr.deep_skip:
+            lines.append(f"    note: {tr.deep_skip} deep samples were dropped as other tasks' "
+                         f"frames — the scale belongs to the control task alone")
+    elif tr.anchor is not None:
+        lines.append(f"    frame scale published (anchor_join={tr.anchor_join} B, "
+                     f"tol {tr.join_tol}) but ZERO BOOTSTACK-DEEP lines: the probe "
+                     f"instrumented no frame that ran")
+    elif tr.banner:
+        lines.append("    no frame trace: this capture's probe build predates the "
+                     "deepest-FRAME rows (2026-12-10)")
     return checks, lines
 
 
@@ -358,6 +578,12 @@ def _fixture_6144():
 
 def _names(checks):
     return {name: ok for name, ok, _ in checks}
+
+
+def entry_line(tr, name):
+    """floor_used as metered at the last sample of this site, or None."""
+    hits = [d[4] for d in tr.deep if d[2] == name]
+    return hits[-1] if hits else None
 
 
 def selftest():
@@ -530,6 +756,150 @@ def selftest():
     finally:
         os.unlink(tpath)
 
+    # ---- §1 P21's residual rows (added 2026-12-10): the deepest FRAME.
+    # A capture from today's probe build: the 6144 B shape, with the anchored
+    # banner and a frame trace that reaches into CAL AIR's save-to-flash.
+    def _fixture_deep(deep_lines=None, join=236, src="controlTask-anchor",
+                      alloc=6144):
+        out = []
+        for ln in _fixture_6144():
+            if ln.startswith("BOOTSTACK probe:"):
+                out.append("BOOTSTACK probe: control-task stack attribution "
+                           "(-DBOOTSTACK; not a dive image). anchor=0x3ffb9c10 "
+                           f"alloc={alloc} B anchor_src={src} anchor_join={join} B "
+                           "join_tol=512")
+            else:
+                out.append(ln)
+        out.append("cal air: saved to flash — the next boot starts calibrated")
+        for d in (deep_lines if deep_lines is not None else [
+                "BOOTSTACK-DEEP t=338 cyc=0 site=probe:anchor used=40 "
+                "floor_used=236 gap=196 NEW DOOR",
+                "BOOTSTACK-DEEP t=339 cyc=0 site=boot:entry-0 used=44 "
+                "floor_used=236 gap=192 ENTRY",
+                "BOOTSTACK-DEEP t=345 cyc=0 site=boot:wdt-add used=44 "
+                "floor_used=412 gap=368 NEW DOOR ENTRY",
+                "BOOTSTACK-DEEP t=350 cyc=1 site=beat:boot:entry used=128 "
+                "floor_used=412 gap=284",
+                "BOOTSTACK-DEEP t=8299 cyc=3553 site=aircal:gate-print used=388 "
+                "floor_used=460 gap=72 NEW DOOR",
+                "BOOTSTACK-DEEP t=12040 cyc=5100 site=aircal:store-put used=412 "
+                "floor_used=3704 gap=3292 NEW DOOR",
+                "BOOTSTACK-DEEP t=13000 cyc=6000 site=numfmt:render used=500 "
+                "floor_used=3704 gap=3204 NEW"]):
+            out.append(d)
+        return out
+
+    checks, table5 = grade(_trace(_fixture_deep()))
+    n5 = _names(checks)
+    expect("a frame trace from today's probe passes every new row",
+           all(ok for nm, ok in n5.items()
+               if nm[:3] in ("8 t", "8 a", "9 t", "10 ", "11 ", "12 ")),
+           str([nm for nm, ok in n5.items() if not ok]))
+    expect("...and the table names the doorway and what stays unattributed",
+           any("DOORWAY of the deepest chain: aircal:store-put" in l
+               and "3292 B of frames below" in l for l in table5), str(table5))
+    expect("...and the table decomposes the entry overhead out loud",
+           any("ENTRY: probe:anchor floor_used=236 B" in l for l in table5), str(table5))
+    expect("...and an old capture says so instead of passing quietly",
+           any("predates the" in l for l in grade(_trace(_fixture_6144()))[1]))
+
+    def bad_row(lines, name_part):
+        c, _ = grade(_trace(lines))
+        return not any(ok for nm, ok, _ in c if name_part in nm)
+
+    # Replay has to survive the frame trace too: this tool writes the deep lines
+    # twice, once as an echo with the timestamp prefix and once raw in the
+    # `as graded` block. Same trap as the staircase, same fix, so grade it.
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+        tf.write("# bench_bootstack console=/dev/ttyUSB0 commands=1 start=now\n")
+        for ln in _fixture_deep():
+            tf.write("10:00:00.000 t+  1.0s] [con] " + ln + "\n")
+        tf.write("\n# the staircase as graded\n")
+        for ln in _fixture_deep():
+            if ln.startswith("BOOTSTACK") or ln.startswith("HB st="):
+                tf.write(ln + "\n")
+        dpath = tf.name
+    try:
+        p = subprocess.run([sys.executable, __file__, "--replay", dpath],
+                           capture_output=True, text=True)
+        expect("a double-written FRAME trace replays green — no lost scale, no "
+               "incoherent line",
+               p.returncode == 0,
+               f"exit={p.returncode}\n" + "\n".join(
+                   l for l in (p.stdout + p.stderr).splitlines() if "FAIL" in l))
+    finally:
+        os.unlink(dpath)
+
+    expect("an anchor the watermark cannot place inside the allocation reddens it",
+           bad_row(_fixture_deep(join=9000), "8 the probe published"),
+           "anchor_join=9000 B of a 6144 B stack was accepted as a depth scale")
+    expect("an anchor the watermark cannot place at all (zero or negative) reddens it",
+           bad_row(_fixture_deep(join=0), "8 the probe published")
+           and bad_row(_fixture_deep(join=-40), "8 the probe published"))
+    expect("an anchor taken any other way is refused by name",
+           bad_row(_fixture_deep(src="estimate"), "8 the probe published"))
+    expect("a probe whose alloc disagrees with the create site is refused",
+           bad_row(_fixture_deep(alloc=4096), "8 the probe published"),
+           "creator says 6144, probe says 4096, and the join was graded anyway")
+    # The entry overhead is ~1/3 of this task's whole budget on 2026-12-10 metal;
+    # a trace that does not meter it cannot blame the paths below it.
+    noentry = [d for d in _fixture_deep() if "boot:wdt-add" not in d]
+    expect("a trace that never meters the entry overhead reddens the decomposition row",
+           bad_row(noentry, "8 and the entry overhead is metered"))
+    scrambled = _fixture_deep().copy()
+    scrambled[scrambled.index("BOOTSTACK-DEEP t=345 cyc=0 site=boot:wdt-add used=44 "
+                              "floor_used=412 gap=368 NEW DOOR ENTRY")] = (
+        "BOOTSTACK-DEEP t=345 cyc=0 site=boot:wdt-add used=44 floor_used=100 "
+        "gap=56 ENTRY")
+    expect("an entry decomposition that runs BACKWARD (usage shrinking) reddens it",
+           bad_row(scrambled, "8 and the entry overhead is metered"))
+    # A capture whose only frame samples are cycle-top baselines carries command
+    # traffic, so the deep branches DID run — the probe just never looked inside
+    # them. That is a reading nobody should be allowed to grade as an answer, and
+    # it reddens three rows at once: the trace cannot claim a branch (9), cannot
+    # name a doorway (10), and its doorway no longer sits at the floor the
+    # staircase metered (12).
+    toponly = [d for d in _fixture_deep()
+               if not (d.startswith("BOOTSTACK-DEEP") and "site=beat:" not in d)]
+    expect("a boot that only ever sampled the cycle top cannot answer the frame question",
+           bad_row(toponly, "9 the frame trace reached inside"))
+    expect("a cycle-top baseline can never own the doorway",
+           bad_row(toponly, "10 the deepest chain has a doorway"))
+    # A doorway outside the published tag vocabulary is a line this build did not
+    # instrument, so it cannot carry the attribution either.
+    stray = _fixture_deep() + ["BOOTSTACK-DEEP t=13100 cyc=5300 site=vendor-vsnprintf "
+                               "used=3900 floor_used=5200 gap=1300 NEW DOOR"]
+    expect("a deep line this build did not instrument cannot own the doorway",
+           bad_row(stray, "10 the deepest chain has a doorway"),
+           "an unknown site name took the doorway attribution")
+    expect("a doorway sampled at a different floor than the staircase metered reddens",
+           bad_row(stray, "12 the doorway was sampled"),
+           "the frame trace and the watermark described different machines and the "
+           "run still went green")
+    # Ties are decided, not left to log order: the cycle-top baseline is sampled
+    # AFTER the path it brackets, so a named site at the same floor owns the
+    # doorway even when the baseline was printed first.
+    tie = []
+    for ln in _fixture_deep():
+        if "aircal:store-put" in ln:
+            tie.append("BOOTSTACK-DEEP t=12039 cyc=5099 site=beat:aircal:save-flash "
+                       "used=128 floor_used=3704 gap=3576")
+        tie.append(ln)
+    checks, _ = grade(_trace(tie))
+    expect("a cycle-top baseline at the same floor cannot steal the doorway from a "
+           "named site",
+           all(ok for nm, ok in _names(checks).items()
+               if nm.startswith("10 the deepest chain")),
+           str([nm for nm, ok in _names(checks).items() if not ok and nm.startswith("10")]))
+    badline = _fixture_deep() + ["BOOTSTACK-DEEP t=13000 cyc=5200 site=numfmt:render "
+                                 "used=5000 floor_used=120 gap=-4880 BAD-PROBE-LIES"]
+    expect("the tracker's own impossible reading reddens the run",
+           bad_row(badline, "11 no deep line is an impossible"))
+    incoh = _fixture_deep() + ["BOOTSTACK-DEEP t=13000 cyc=5200 site=numfmt:render "
+                               "used=5000 floor_used=120 gap=-4880"]
+    expect("an unlabelled incoherent deep line is still caught by the grader",
+           bad_row(incoh, "11 and every deep line is self-coherent"))
+
     return 1 if fails else 0
 
 
@@ -543,8 +913,10 @@ def main():
     ap.add_argument("--seconds", type=int, default=120)
     ap.add_argument("--commands", action="store_true",
                     help="replay the deep-boot shape over the handset bridge: CAL AIR "
-                         "in the gate, CAL AIR after the gate, CHECK. Off by default "
-                         "so the attribution run adds no traffic of its own.")
+                         "in the gate, CHECK before any calibration (the pre-dive "
+                         "refusal path), CAL AIR after the gate (the flash save), "
+                         "CHECK again. Off by default so the attribution run adds no "
+                         "traffic of its own.")
     ap.add_argument("--replay", action="store_true", help="grade an existing log file")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -673,6 +1045,14 @@ def main():
                 asked.add("gate")
                 emit("--- CAL AIR inside the 30 s warm-up gate")
                 ask("CAL AIR")
+            elif el >= 12.0 and "precheck" not in asked:
+                # Added 2026-12-10 for the deepest-FRAME leg: the pre-dive refusal
+                # sites only run when the walk FAILS, and the surest failure on this
+                # bench is the calibration step of a boot that has not been asked
+                # `CAL AIR` yet. So CHECK goes off BEFORE the calibration, not after.
+                asked.add("precheck")
+                emit("--- CHECK before any calibration (the pre-dive refusal path)")
+                ask("CHECK")
             elif el >= 40.0 and "air" not in asked:
                 asked.add("air")
                 emit("--- CAL AIR after the gate (12 s window + flash save)")
@@ -695,6 +1075,11 @@ def main():
         log.write("\n# the staircase as graded\n")
         for t_ms, cyc, tag, hwm, heap, flags in tr.bs:
             log.write(f"BOOTSTACK t={t_ms} cyc={cyc} tag={tag} hwm={hwm} heap={heap} {flags}\n")
+        # The frame trace too: a replay of this file must be able to re-grade the
+        # deepest-FRAME rows, not just the staircase.
+        for t_ms, cyc, site, used, fl, gap, flags in tr.deep:
+            log.write(f"BOOTSTACK-DEEP t={t_ms} cyc={cyc} site={site} used={used} "
+                      f"floor_used={fl} gap={gap} {flags}\n")
     checks, table = grade(tr)
     fails = print_grade(checks, table, log)
     if log:

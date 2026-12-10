@@ -7,6 +7,8 @@
 #include <Preferences.h>
 #include <cstring>
 
+#include "util/bootstack.h"   // probe-build sites only; no-ops in every other build
+
 namespace comms {
 namespace calstore {
 
@@ -59,6 +61,10 @@ bool saveAirPoint(const cal::AirPoint& p) {
     rec[o++] = static_cast<uint8_t>(sum & 0xFFu);
 
     Preferences prefs;
+    // §1 P21's residual: the CAL AIR save branch is one of the three tagged deep
+    // paths, and the frame question does not stop at this file — the NVS/stdio
+    // frames below it stay unattributed, which is what the probe's `gap` prints.
+    BOOTSTACK_DEEP("aircal:store-put");
     if (!prefs.begin(kNamespace, false)) return false;
     const size_t written = prefs.putBytes(kAirKey, rec, sizeof rec);
     prefs.end();

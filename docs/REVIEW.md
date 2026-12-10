@@ -2286,7 +2286,7 @@ budget; a `CAL AIR` run mid-power-up watching `al` for `0x200` and the handset f
 `CELL_AIR_RAW_NOMINAL`, reverted and re-flashed clean) to find out whether the step can
 be made to trip the collapse gate at all.
 
-### P19 — CAL AIR's air point survives power-up: the belief rule is graded, the metal leg is witnessed, and the discard path exists — **closed 2026-12-04 for the store, the discard verb and the wire contract, all metal-witnessed; the under-floor refusal side stays owed (BENCH.md)**
+### P19 — CAL AIR's air point survives power-up: the belief rule is graded, the metal leg is witnessed, and the discard path exists — **CLOSED 2026-12-10: the under-floor refusal side ran on metal against a deliberately planted record (env `esp32_airfloorseed`, BENCH.md), the mid-dive refusal of the discard is witnessed, and only the construction-level limits (b)/(d) stay named**
 
 **Opened 2026-12-04 while implementing the owner's reordered pre-dive sequence**, whose
 step 2 asks "is there a valid calibration?" — a question the firmware could not answer
@@ -2315,10 +2315,13 @@ cases respectively), and the file was restored byte-identical each time (`restor
    graded failure, and that guard earned its keep: the first two runs of this leg lost
    the banner they claimed to grade. The payoff row: `CHECK` on that reboot, with no
    cell re-sampled this power-up, passes the AIR step (`PRE,…,2,…`).
-   **Still owed on this item:** the refusal side — a record whose raws sit under
+   **Still owed on this item:** ~~the refusal side — a record whose raws sit under
    `CELL_AIR_MIN_COUNTS` must print the FLOOR sentence at boot, not re-seed. It cannot
    be produced from the wire (CAL AIR refuses to *write* such a point, which is the
-   point of the floor), so the leg needs a fitted cell reading under 1152 counts.
+   point of the floor), so the leg needs a fitted cell reading under 1152 counts.~~
+   **Witnessed 2026-12-10** by a deliberate seed — see the close block at the end of
+   this entry: env `esp32_airfloorseed` writes a 640-count point and the unmodified
+   load path rejects it in words, with the planted number quoted back.
 2. ~~**Nothing on the wire discards a stored point.**~~ **Closed 2026-12-04 as a protocol
    append, and witnessed on metal.** The verb is `CAL AIR CLEAR`: parser
    `CalAction::AIR_CLEAR` → router `ACT_CAL_AIR_CLEAR = 1 << 15` (**a new bit — action bits
@@ -2389,13 +2392,17 @@ the grader battery for the two new tools — 10 weakenings, all caught, **exit 0
 loads `1620/1623/1476`, no nag, `CALAIR,10,11,0,0,1620,1623,1476,0`, 9 beats, `worst=` max
 5-6 ms, 7 checks, **exit 0**.
 
-**Still not proven after closing (2) and (3):** (a) item 1's refusal side — a stored record
+**Still not proven after closing (2) and (3):** ~~(a) item 1's refusal side — a stored record
 whose raws sit under `CELL_AIR_MIN_COUNTS` must print the FLOOR sentence at boot rather than
-re-seed, which needs a fitted cell reading under 1152 counts; (b) `clearAirPoint()`'s
+re-seed, which needs a fitted cell reading under 1152 counts~~ — **closed 2026-12-10 by the
+seeded boot below**; (b) `clearAirPoint()`'s
 read-back verification is **not host-compiled** (`cal_store.cpp` needs `Preferences`), so it is
-witnessed only by the post-discard cold boot above, not by a unit test; (c) the dive-locked
+witnessed only by the post-discard cold boot above, not by a unit test; (c) ~~the dive-locked
 refusal of `CAL AIR CLEAR` is inherited from the cal gate and host-tested at the router, but no
-metal leg has attempted the verb mid-dive; (d) the bridge-side mutants above are visible only to
+metal leg has attempted the verb mid-dive~~ — **witnessed on metal 2026-12-10**: `DIVE START` →
+`CAL AIR CLEAR` answers `ERR cal locked in dive`, and `GET CALAIR` before and after that attempt
+carries the **same** point (`CALAIR,10,…,1481,1471,1476`), so the refusal is a real refusal and
+not a receipt over a completed erase; (d) the bridge-side mutants above are visible only to
 `test_uartlink`, because the router formats a code it is handed — a router-only regression in
 the code number would not redden `test_cmd_router`.
 
@@ -2410,6 +2417,68 @@ new `--selftest` cases (skip happens, skip is named, window count drops, coverag
 skip a hole) plus the pre-existing all-pairs case as the other direction; mutation-checked
 2026-12-04 — a guard blind to `CALO2,1` reddens 7 cases, a guard that skips on a refused arm
 reddens 8, and counting the skip as compared reddens 2; file restored byte-identical.
+
+**2026-12-10 CLOSED — the refusal side ran on metal, with the sub-floor record planted
+on purpose.** Planning the leg first cost a false assumption worth recording: the air
+point is **not** writable over the wire — the shipped registry (`src/comms/settings.cpp`,
+`kTable`) is **36 keys** and carries no air-count key at all. That matches the design:
+`CAL AIR` refuses to *write* a sub-floor point, so no command can produce one, and the
+only honest route is the bench's own.
+
+- **The seed:** env `esp32_airfloorseed` (`-DBENCH_AIRFLOOR_SEED=640`, block in
+  `src/main.cpp` before `loadStoredAirCal()`) writes raw **640 counts on all three
+  cells, mask 0b111, `airBar` 1.013** — positive, finite and with a valid reference, so
+  RANGE must not outrank FLOOR and MASK must not cover for it. The number lives in
+  `platformio.ini`, never in `defaults.h`; the shipping ELF carries neither the marker
+  nor the sentence (`BENCH SEED` / the marker tail: **0** occurrences in `esp32`, 1 each
+  in `esp32_airfloorseed`).
+- **Boot 1, seeded** (`logs/airfloor_seed_20261210.log`, **16 rows, exit 0**): console
+  `cal air: BENCH SEED WRITTEN to flash — 640 counts on all three cells, mask 007 (the
+  floor is 1152 counts)` and then the **unmodified** load path answering
+  `cal air: point on flash rejected: a fitted cell's air raw is under the air floor
+  (cells 007, worst 640 counts, floor 1152, mask 007)  — factory slope until CAL AIR`.
+  Graded by number, not by the word "rejected": the refusal quotes the planted 640 and
+  the shipped 1152; the point is provably **not applied** (`GET CALAIR` answers
+  `CALAIR,0,0,0,0,0,0,0,0` — a stated nothing — while the boot's status line carries
+  `[CELLS UNCALIBRATED: run CAL AIR]`, and no boot line claims a load); the consequence
+  shows on both transports (`cal o2: REFUSED at arm - no air point this power-up (run
+  CAL AIR)` and `CALO2,4` = `CALO2_NOAIR`, and no `CALO2,1` anywhere). Console order is
+  graded too: the seed line precedes the refusal that reads it back, and the refusal is
+  boot traffic that came before any ask.
+- **Boot 2, un-seeded** (shipping image back on, `logs/airfloor_unseed_20261210.log`,
+  **6 rows, exit 0**): no seed marker in the boot, `cal air: no point on flash`, code 0
+  — the planted record is really gone and the shipping boot has no seed block at all.
+- **Boot 3, the bench left calibrated** (`logs/airfloor_restore_20261210.log`, **8 rows,
+  exit 0**): `CAL AIR` → `OK raw cell0=1481 cell1=1471 cell2=1476  worst spread 15
+  (12 samples)` → saved; a cold boot reloads **those** counts, console raws == wire
+  raws cell for cell, all clear of the 1152 floor. The leg ends non-destructive.
+- **What this also shows the firmware cannot see, named rather than patched:** a boot
+  that **rejected** a stored point and a boot that has **no** point answer the *same*
+  `CALAIR,0` with a zeroed payload. The console tells those two apart in words; the wire
+  does not. Whether a diver should be able to ask is an owner call, not a change this leg
+  was authorised to make.
+- **Instrument notes, same-day fixes:** the tool's first live attempt died in its own
+  handset drain (`UnboundLocalError`, not a board verdict); its chunk-based reader
+  chopped boot traffic (`c`, `contin`, `schema: 36`) — the reader now takes
+  `in_waiting` + `readline()` whole; and the probe's own marker printed the floor as
+  **1151** (int truncation of the `CELL_AIR_MIN_COUNTS` float) against the refusal's
+  **1152**, which would have left two different floors in one witness — the marker now
+  prints through `numfmt` exactly as the refusal does. A grader that compared the
+  marker's floor would have reddened on its own firmware.
+- **Grading the grader:** `tools/bench_airfloor_seed.py --selftest` **15 rows, exit 0**;
+  six weakenings each reddened it — accept any `CALAIR` code as "not applied", stop
+  comparing the refusal's numbers to the planted seed, clean mode stops demanding no
+  seed marker, drop the boot-before-ask order test, drop the write-before-read order
+  test, drop the restored-point floor margin — and the last two fixtures exist because
+  the **first** battery missed the ordering row: MUT-D passed it, which was a hole in the
+  fixtures, not a fact about the board. Restores byte-identical each time.
+- **Witnesses:** host gate `pio test -e native -e native_o2` **591 + 591 exit 0** (the
+  seed block is `#ifdef`-guarded, so the ELF string check above is the direction that
+  matters); the mid-dive refusal row above.
+- **Still not proven after this close:** (b) and (d) of the list above stand unchanged;
+  and no fault on this bench has ever *written* a sub-floor record — the FLOOR sentence
+  is witnessed against a planted record, not against a naturally corrupt one, so this
+  closes the belief rule's metal witness, not a story about how a record goes bad.
 
 ### P20 — the sequence split: the FIRE rule and the `PRE,` append are graded on the host; **both bench halves witnessed 2026-12-10** — owed: INJECT's PASS side (gas-rig family) and an old-six-field client reading the line
 
@@ -3917,7 +3986,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | the web's two CSV downloads each malloc'd one contiguous 64 KiB block, and a flooded board — or a dive past ~915 rows — lost them | `503 "no memory for export"` 6 of 62 reads in a P12 flood; 17/29/33 client-side 503s in P13 legs d/f/i; the streamed handset export never failed where they did | **closed, 2026-11-29** (witnessed on metal the same day) | both routes stream the handset's own chunk walk; bounded static slots; a cut stream is visible on both sides (`expab=`, the page's row-count check); the block survives as a ruler no route allocates | §1 P15 |
 | the dashboard flaps "board down" → green under no load, and heavy flood legs lose connects — and 209 kernel `iwlwifi Microcode SW error` / `Queue … stuck for 10000 ms` crashes on this bench PC on 2026-11-29 explain both | the page's socket survives and only its 3 s silence rule trips; the board's beats never blink; TCP to the board blacks out ~10 s at a time while ICMP answers at 7–13 ms, at −28 dBm; the same cadence as P14's EHOSTUNREACH | **closed as this PC's hardware fault, 2026-11-29** — neither the bench tooling nor the controller | BENCH.md names the card's signature; P13/P15 client-side tallies re-labelled as floors; firmware counters unaffected; P14 closed on this | §1 P16 |
 | `--replay` with an unreadable path meant "no replay" | truthiness on a path argument: `--replay ""` (an empty shell variable, 2026-11-28) fell through to the live branch and opened the controller console, whose CP2102 reset pulse rebooted the board mid-session — the rule that says do not open that port was prose, and a typo walked through it | **closed** (2026-11-28) | an unreadable `--replay` exits 2 with the reason, the replay test is now `is not None`, and it sits before `import serial`. Three cases: one graded as a subprocess on a non-existent path (deliberately not `""` — a selftest must never be able to open `/dev/ttyUSB0`), two by source scan. Reverting the guard reddens all three | new |
-| **P19** (2026-12-04) | CAL AIR's air point died with every power cycle, so the reordered pre-dive's "is there a valid calibration?" was unanswerable — and a stored point is a new way for an unverified number to reach every ppO2 the machine votes and injects against | **closed 2026-12-04 for the store, the discard verb and the wire contract — every half metal-witnessed; the under-floor refusal side stays owed (§1 P19)** | versioned, checksummed record in NVS `cellcal`/`air`, save verified by reading it back through the same reader boot uses; the BELIEF rule is host-tested `cal::judgeAirPoint()` — all-or-nothing, the same floor that refuses to sample a deaf cell, four named refusals each carrying the deciding cell and reading. Four mutations (floor, corrupt raw, air reference, mask) reddened `test_cal` by 3/1/1/1 cases and the file came back byte-identical. **Same day, the two open halves:** `CAL AIR CLEAR` on `ACT_CAL_AIR_CLEAR = 1 << 15` (retired bits 5..8 not recycled) erases flash + RAM overlay together and reseeds, so the O2 span goes with the point; `CALAIR,10` (`CALAIR_STORED`, a state, no `E,` row) makes a boot-loaded point readable with the boot's own counts. Metal: `tools/bench_cairclear.py` 9 phases, **exit 0** (`logs/cairclear_20261204_run2.log`) — boot loads 1616/1608/1494, code 10 carries those numbers, `CLEAR` names the same raws as discarded, cold boot 2 says "no point on flash" + nags, `CAL AIR` restores 1608/1588/1489 and cold boot 3 reloads them, `min_stk=1956` across four boots; its own first run **failed** on its near-miss watch-window guard and the window was widened to 12 s. 1092/1092 native; 8 firmware-path mutants + 10 grader weakenings all reddened, restores byte-identical (`logs/p19_clear_mutation_20261204.log`, `logs/graders_mutation_20261204.log`, exit 0); clean post-un-seed leg `logs/sanity_cair_20261204.log` exit 0 | §1 P19 |
+| **P19** (2026-12-04) | CAL AIR's air point died with every power cycle, so the reordered pre-dive's "is there a valid calibration?" was unanswerable — and a stored point is a new way for an unverified number to reach every ppO2 the machine votes and injects against | **CLOSED 2026-12-10** — store, discard verb and wire contract were metal-witnessed 2026-12-04; the last owed half, the under-floor refusal, ran on metal 2026-12-10 with a deliberately planted sub-floor record (env `esp32_airfloorseed`, 640 counts against the 1152-count floor): three boots graded **16 / 6 / 8 rows, all exit 0**, and the mid-dive refusal of the destructive verb is witnessed with the point's raws unchanged (§1 P19) | versioned, checksummed record in NVS `cellcal`/`air`, save verified by reading it back through the same reader boot uses; the BELIEF rule is host-tested `cal::judgeAirPoint()` — all-or-nothing, the same floor that refuses to sample a deaf cell, four named refusals each carrying the deciding cell and reading. Four mutations (floor, corrupt raw, air reference, mask) reddened `test_cal` by 3/1/1/1 cases and the file came back byte-identical. **Same day, the two open halves:** `CAL AIR CLEAR` on `ACT_CAL_AIR_CLEAR = 1 << 15` (retired bits 5..8 not recycled) erases flash + RAM overlay together and reseeds, so the O2 span goes with the point; `CALAIR,10` (`CALAIR_STORED`, a state, no `E,` row) makes a boot-loaded point readable with the boot's own counts. Metal: `tools/bench_cairclear.py` 9 phases, **exit 0** (`logs/cairclear_20261204_run2.log`) — boot loads 1616/1608/1494, code 10 carries those numbers, `CLEAR` names the same raws as discarded, cold boot 2 says "no point on flash" + nags, `CAL AIR` restores 1608/1588/1489 and cold boot 3 reloads them, `min_stk=1956` across four boots; its own first run **failed** on its near-miss watch-window guard and the window was widened to 12 s. 1092/1092 native; 8 firmware-path mutants + 10 grader weakenings all reddened, restores byte-identical (`logs/p19_clear_mutation_20261204.log`, `logs/graders_mutation_20261204.log`, exit 0); clean post-un-seed leg `logs/sanity_cair_20261204.log` exit 0 | §1 P19 |
 | the harness's own safety claim about `CAL O2 CONFIRM` went stale the day the air point became persistent | `web_probe.py` sent confirm unconditionally on the recorded reasoning "the arm is always refused on a cold board"; with a point on flash the arm succeeds and confirm starts enrichment, driving the valve on a bench with no chamber | **closed in the harness (2026-12-04)** | the phase asks the arm's real verdict (`CALO2,1` = armed) and holds the row back, reporting that pair NOT EVALUATED; `coverage_check` counts a deliberate skip as a hole rather than a pass; 4 new `--selftest` cases and 3 mutations reddening 7/8/2 cases, file restored byte-identical | §1 P19 |
 | **P20** (2026-12-04) | the solenoid pre-dive step answered "did the valve move" and "did ppO2 rise" with one verdict, so a bench with no chamber FAILed a provably healthy coil — metered: 3 pulses, 3 witnessed rail windows, `rmiss=0`, peaks 918-931 mV, still FAIL | **split shipped + host-graded; both metal halves witnessed 2026-12-10 — dead-boost refusal at the FIRE address (`FAIL step 2: coil rail stayed below its pull-in line…`, `PRE,2,2,3,0,0,0,0`, records 518-520 `value 2`, joined through `/surface.csv`, self-retiring at 5 clean windows); capture `logs/p9_deadrail_20261210_console.log`; owed: INJECT PASS side (gas rig) and an old six-field client read (§1 P20)** | FIRE step = pulses delivered + the rail's window arithmetic; the rise becomes a 6th step (`S_INJECT`) appended at `PRE,` field 7 with fields 1-5 and the passed bit untouched; the schedule (`predive::kOrder`) is separated from the addresses; planted `PRE,` answer lines in `hw_accept.py --selftest`, mutation-checked in both directions; the reordered run and the 8-field line witnessed on metal (`PRE,2,2,2,2,2,0,3`, fire tail 3/3/0/0) | §1 P20 |
 | **P21** (2026-12-04) | the control task boots with **384 B / 592 B** free on two of four captures and **1908 B** on two others — 384 B is under the firmware's own 512 B shout line (`hw_accept`'s `stk=` row fails that boot) | **closed 2026-12-04: attributed, remedy shipped (owner: raise the stack), metal-witnessed; the floor now carries its holder's name on the beat (`stkslot=`).** Owed: the deepest callee inside the named branches | `tools/bench_bootstack.py` + `env:esp32_bootstack` (watermark-only-falls probe): idle boot floors at 1520 B with no drop after the first 0.4 s, and the deep-boot shape crosses **592 B tagged `aircal:gate`** (0.5 s after the CAL AIR refusal print) and **384 B tagged `predive:record+console`** — a twin run put the same crossing 6 ms after `cal air: saved to flash`. The 1908-vs-384 spread is which command branches a boot ran. Fix: `TASK_STACK_CONTROL_BYTES 6144` in `defaults.h` (one define, reddens a literal at the create site and an undersized value); same driver, same shape, shipping image → **0 shouts, control floor 2440 B** (`logs/airpoint_predive_20261204_stack6144.log`, `logs/bootstack_cmds3_20261204_stack6144.log`). Residual closed the same evening: `stkslot=` appended to HB names the minimum's owner — metal answer **`hud` at 2084 B** beside control's 2440 B (`logs/bootstack_cmds4_20261204_stkslot.log`, name join graded live, 12 checks 0 failures) | §1 P21 |

@@ -71,7 +71,7 @@ python3 tools/<tool>.py --selftest    # for every tool that has one: hw_accept, 
                                       # pulse_witness, bench_blindhalf_episode,
                                       # bench_bootstack, bench_airpoint_predive,
                                       # bench_cairclear, bench_cycleprobe, celldrift_probe,
-                                      # hb_contract, docs_audit
+                                      # bench_airfloor_seed, hb_contract, docs_audit
 python3 tools/soak_replay.py <log> --want k=v ...   # soak_replay has no --selftest:
                                       # its witness is grading a REAL capture's counters with
                                       # --want (exact), --want-min, --want-max (bounds)
@@ -88,7 +88,7 @@ pio run -d handset/<name>             # handset/ sketches are their own projects
 ```
 
 Extra `esp32_*` envs in `platformio.ini` (stalltest, twdtmeasure, twdtmask, adatten,
-bootstack, cycleprobe) are bench probes, not dive images. `env:native_o2` is the optimizer
+bootstack, cycleprobe, airfloorseed) are bench probes, not dive images. `env:native_o2` is the optimizer
 gate — what it can and cannot catch is written in `platformio.ini` itself.
 
 ## Python environment

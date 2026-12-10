@@ -87,7 +87,7 @@ REVIEW_SNAPSHOT_ZONES = [("## 3. The five rounds", "## 4. Closed without"),
 TOOLS = ["hw_accept", "soak_logger", "web_probe", "web_storm", "heap_fragment",
          "pulse_witness", "bench_blindhalf_episode", "bench_bootstack",
          "bench_airpoint_predive", "bench_cairclear", "bench_cycleprobe",
-         "celldrift_probe", "hb_contract", "docs_audit"]
+         "celldrift_probe", "bench_airfloor_seed", "hb_contract", "docs_audit"]
 
 PROV_DATE = re.compile(r"\b(2026-\d\d-\d\d)\b")
 # "15 at `994025d`" — a commit is provenance in this repo's style too.

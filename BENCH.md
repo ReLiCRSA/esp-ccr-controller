@@ -5471,6 +5471,72 @@ hot — handle with care, short duty, and it is probably underrated for that.
   leg) — the owner should not trust it for margin work; it may make P9's owed
   low-pack-margin leg easier to reach honestly.
 
+### 2026-12-10 (bench) — §1 P19's last owed half: a planted sub-floor air point meets the shipping belief rule, three boots, all exit 0
+
+The owed item since 2026-12-04 was one sentence: a stored air record whose fitted-cell
+raws sit under `CELL_AIR_MIN_COUNTS` must be **rejected at boot**, in words, and not
+re-seeded. Nothing on the wire can produce such a record — `CAL AIR` refuses to *write*
+one, and the shipped settings registry (`src/comms/settings.cpp`, `kTable`, **36 keys**)
+has no air-count key, so the leg needs a seed. That is what the owner chose.
+
+- **The seed is a bench-probe env, not a firmware default:** `pio run -e esp32_airfloorseed
+  -t upload` compiles `-DBENCH_AIRFLOOR_SEED=640` and the block in `src/main.cpp` (before
+  `loadStoredAirCal()`) writes raw 640 × 3 cells, mask `0b111`, `airBar` 1.013 — positive,
+  finite, valid reference, so **FLOOR** must be the verdict and neither RANGE (corrupt) nor
+  MASK (nothing covered) may outrank it. The value lives in `platformio.ini` only;
+  `defaults.h` untouched. Both directions checked on the images: the marker string appears
+  **0** times in the `esp32` ELF, once in `esp32_airfloorseed`.
+- **Instrument:** `tools/bench_airfloor_seed.py` — cold-boots through RTS→EN, watches the
+  console, drives the handset bridge, and grades. Seeded mode 16 rows, clean mode 6 rows,
+  clean+`--want-loaded` 8 rows.
+  `~/.platformio/penv/bin/python tools/bench_airfloor_seed.py logs/<log> --mode seeded`
+- **Boot 1, seeded** (`logs/airfloor_seed_20261210.log`, **exit 0**):
+  `cal air: BENCH SEED WRITTEN to flash — 640 counts on all three cells, mask 007 (the floor
+  is 1152 counts)` → `cal air: point on flash rejected: a fitted cell's air raw is under the
+  air floor (cells 007, worst 640 counts, floor 1152, mask 007)  — factory slope until
+  CAL AIR`. Rows graded on numbers and order: the refusal's worst **is** the planted 640; the
+  floor it quotes **is** the shipped 1152; the point is not applied — `GET CALAIR` answers
+  `CALAIR,0,0,0,0,0,0,0,0` and the boot status line carries `[CELLS UNCALIBRATED: run CAL
+  AIR]`; the consequence lands on both transports — console `cal o2: REFUSED at arm - no air
+  point this power-up (run CAL AIR)` and wire `CALO2,4` (`CALO2_NOAIR`), with no `CALO2,1`
+  anywhere; and the seed line precedes the refusal that reads it back, which came before any
+  ask. One boot marker, 13 HB beats, no abort.
+- **Boot 2, un-seeded** (shipping image back on, `logs/airfloor_unseed_20261210.log`, **exit
+  0**): no seed marker, `cal air: no point on flash`, `CALAIR,0`. The planted record is gone.
+- **Boot 3, restored** (`logs/airfloor_restore_20261210.log`, **exit 0**): `CAL AIR` →
+  `OK raw cell0=1481 cell1=1471 cell2=1476  worst spread 15 (12 samples)` → saved → a cold
+  boot reloads **those** counts, console raws == wire raws cell for cell, all above the
+  floor. The leg leaves the bench calibrated; the seed never reached a dive image (AGENTS
+  rule 5: probe env committed, seed value never in defaults, clean boots run and recorded).
+- **Mid-dive refusal of the destructive verb, witnessed while the board was in hand** (P19's
+  residual (c)): `DIVE START` → `CAL AIR CLEAR` → **`ERR cal locked in dive`**, and
+  `GET CALAIR` immediately before and after carries the **same** point
+  (`CALAIR,10,…,1481,1471,1476`) — a refusal, not a receipt printed over a completed erase.
+- **What the wire cannot see (named, not patched):** a boot that *rejected* a record and a
+  boot that has *no* record both answer `CALAIR,0` with a zeroed payload. The console
+  separates them in words; the wire has no code for "a point exists and this boot refused
+  it". Ranked as a nice-to-have for the owner, not changed here.
+- **Instrument fixes the leg forced on the same day:** the tool's first live run died in its
+  own handset drain (`UnboundLocalError`), its chunk reader chopped boot lines
+  (`c`, `contin`, `schema: 36`) so it was replaced with `in_waiting` + `readline()`, and the
+  probe's marker printed the floor as **1151** (int truncation) where the refusal prints
+  **1152** — the marker now goes through `numfmt` like the refusal does, so one witness
+  cannot carry two floors.
+- **Grader battery:** `bench_airfloor_seed.py --selftest` **15 rows, exit 0**; six
+  weakenings reddened it (any `CALAIR` code accepted as "not applied"; refusal numbers no
+  longer compared to the planted seed; clean mode stops demanding no seed marker; the
+  boot-before-ask order test dropped; the write-before-read order test dropped; the
+  restored-point floor margin dropped), restores `md5` byte-identical. Note honestly kept:
+  the **first** battery missed the ordering row — MUT-D passed — so two ordering fixtures
+  were added before the battery was trusted.
+- **Re-measure, don't quote:** `pio test -e native -e native_o2` **591 + 591 exit 0** this
+  sitting; `bench_airfloor_seed.py --selftest` **15 rows exit 0**.
+- **What it does NOT settle:** P19's (b) `clearAirPoint()` read-back is still not
+  host-compiled (`cal_store.cpp` needs `Preferences`) and rests on the post-discard cold
+  boots, and (d) a router-only regression in a `CALAIR`/`CALO2` code number still reddens
+  only `test_uartlink`. And no fault has ever written a sub-floor record on this bench: the
+  FLOOR sentence is witnessed against a planted record, not against a naturally corrupt one.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:
       solenoid LED and `pulses=` keep counting, loop ppO₂ falls — the

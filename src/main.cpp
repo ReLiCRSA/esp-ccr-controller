@@ -2618,6 +2618,38 @@ void setup() {
         Serial.printf("settings: CLAMPED %s — ordering enforced over what was stored\n",
                       names);
     }
+#ifdef BENCH_AIRFLOOR_SEED
+    // §1 P19 bench probe (2026-12-10, env `esp32_airfloorseed`): the FLOOR half of the
+    // stored-air-point verdict is the one refusal this bench had never seen on metal,
+    // and NO command can reach it — the commit path (control/calibration.cpp) refuses
+    // to write a point whose fitted cells sit under `CELL_AIR_MIN_COUNTS`, so a
+    // sub-floor record can only arrive from a fault or a foreign writer. This env
+    // plants one deliberately so the very next line — the shipping load path, not a
+    // line of it modified — has to reject it in words.
+    //
+    // The numbers are chosen so the FLOOR verdict is the one that fires: `640` counts
+    // is positive, finite and well under the 1152-count floor, and `airBar` is a valid
+    // reference, so the RANGE rule (corrupt record) must NOT outrank it. `mask` 0b111
+    // covers every fitted cell, so MASK must not outrank it either.
+    //
+    // Bench-only by construction: the shipping env never defines the flag, the seed
+    // value lives in platformio.ini and never in defaults.h, and the leg erases the
+    // record and re-measures the bench's real point the same day (AGENTS.md rule 5).
+    {
+        cal::AirPoint bad;
+        bad.mask = 0b111;
+        for (int i = 0; i < 3; i++) bad.raw[i] = static_cast<float>(BENCH_AIRFLOOR_SEED);
+        bad.airBar = 1.013f;
+        const bool wrote = comms::calstore::saveAirPoint(bad);
+        char floorbuf[16];
+        Serial.printf("cal air: BENCH SEED %s — %d counts on all three cells, mask %03o "
+                      "(the floor is %s counts): the load line below must reject it\n",
+                      wrote ? "WRITTEN to flash" : "WRITE FAILED",
+                      static_cast<int>(BENCH_AIRFLOOR_SEED),
+                      static_cast<unsigned>(bad.mask),
+                      numfmt::fixed(floorbuf, sizeof(floorbuf), CELL_AIR_MIN_COUNTS, 0));
+    }
+#endif
     seedCellCal();
     loadStoredAirCal(cfg);   // overlay the stored air point, or say in words why not
     g_loop = new (std::nothrow) ctrl::Loop(cfg);

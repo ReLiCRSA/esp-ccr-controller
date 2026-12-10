@@ -5588,6 +5588,40 @@ has no air-count key, so the leg needs a seed. That is what the owner chose.
   probe's own banner print is itself an instance of the print path it measures (visible
   as the 1040→2268/2496 anchor step in the table, not smoothed away).
 
+### 2026-12-10 (bench) — P20's last bench half closes: the OLD six-field client, built
+### from git, pointed at the live board
+
+- **What landed:** `tools/legacy_pre_read.py`. It does not re-implement the old parser —
+  it checks `abc5a76:handset/handset_link.h` (last handset-lib revision before the
+  sequence split) out of git, **pins the blob**
+  (`c064af85eb946ffa8ffdd0cdc54799acc2a41664`; a moved "old" refuses the run), compiles
+  it with g++ into a native client that calls the old `hs::parsePre` verbatim, feeds it
+  the live `PRE,` answers off the handset bridge around a CHECK, and grades 7 rows on
+  exit code.
+- **Metal:** `logs/legacy_pre_20261210.log` — **7 checks 0 failures, exit 0**;
+  `--replay` re-grades the capture green. 12 live PRE lines, verdict line
+  `PRE,2,2,2,2,2,0,3`: the old grammar ACCEPTS the 8-token line (old `split()` caps at
+  7 fields and returns 7, so `7 < 7` is false — the append cannot make the old parse
+  fail), reads `passed`=0 and steps `2,2,2,2,2` identical to the current contract's
+  parse of the same bytes, and never needs `inject=3` to get the verdict right. The
+  bench's known open-loop FAIL shape is what the old client saw — verdict and step
+  positions correct.
+- **Mutation battery:** eight grader weakenings each reddened `--selftest` (**17 rows
+  clean, exit 0**), `applied=` asserted, restore md5-identical: row 1 accepts an empty
+  capture; the blob pin relaxed to "any header"; the REJECT row neutered; the
+  passed-join and steps-join filters neutered; the verdict agreement neutered; the
+  appended-tail row neutered; the no-OLDC-records fallback neutered. The fixtures that
+  give those rows teeth: an OLDC REJECT on a live line, a step-position disagreement, an
+  old-shape (7-token) verdict that cannot claim the tail row, a different-blob capture.
+  One honest correction on the way: the FIRST battery's fixture asserted the old parser
+  rejects an empty field on a 7-token line — it does not (strtol gives 0); the fixture
+  now states that old leniency out loud instead of flattering it.
+- **Re-measure, don't quote:** `legacy_pre_read --selftest` **17 rows exit 0**; the
+  metal log replays **7/0 exit 0**.
+- **What it does NOT settle:** a *physical* handset built from pre-split sources — the
+  witness is the shipped library's parser compiled native, not a C6 sketch; and P20's
+  remaining owed half (INJECT's PASS side) waits for the gas rig with P5/P7.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:
       solenoid LED and `pulses=` keep counting, loop ppO₂ falls — the

@@ -5367,8 +5367,60 @@ link LIVE); all console witnessing through one owner at a time.
   inside existing fixtures); `hb_contract` 45 fields / 20 regexes exit 0;
   `bench_cycleprobe --expect-split` exit 0 on the real probe capture.
 
-## C3-d — mechanical inhibit (zero firmware cooperation)
+### 2026-12-10 (second sitting) — one pull of the boost input closes P9's held-dead-rail half and P20's FIRE-fault half, and witnesses the fire-miss retirement on the way
 
+Same day, same board (shipping image `f4c9813a16095da6`), console watched by a single
+owner (`/tmp/opencode/p24_bench.py watch`, capture `logs/p9_deadrail_20261210_console.log`);
+handset wire on `ttyACM1`. The port-open reset from the watcher opens the boot clean
+(`railstate=0`), which is what lets the sequence walk from a known state.
+
+- **Control (10:36):** `CHECK` → fire witness `3 pulse(s) delivered, 3 rail drive
+  window(s) witnessed, 0 short of the pull-in line, 0 never sampled`, refusal step 5
+  (no gas), `surface: record 517 id 16 value 5`. Rail alive: `rmax` peak 869 mV.
+- **Arm 1 — the miss, boost input pulled (10:43):** named console sentence `rail: FIRE
+  WITHOUT RAIL. The gate was high and the node never reached 800 mV (worst window peaked
+  at 142 mV; 1 of 7 windows failed). Check the boost, the relay…`; fire witness `3
+  pulse(s) delivered, 3 rail drive window(s) witnessed, 3 short of the pull-in line, 0
+  never sampled`; **`pre-dive: FAIL step 2: coil rail stayed below its pull-in line
+  while the valve was driven`** — the `railFault_=1` string from `predive.h:221`, carried
+  on the solenoid/FIRE address. HB: `railstate=1`, `rmiss` 0→3, `rmax=142`.
+- **Arm 2 — the held state (10:45):** second `CHECK` with the rail still dead: same
+  refusal, `rmiss` 3→6, `surface: record 519 id 16 value 2`.
+- **The wire half, on demand:** `GET PRE` mid-fault → **`PRE,2,2,3,0,0,0,0`** — the
+  solenoid field reads 3 (fail), downstream fields 0 (never reached), `passed=0`; the
+  board answers only when polled (contract §8), which this leg witnesses directly.
+- **Recovery and the retirement law (10:49–10:53):** boost reconnected at 10:47:47.
+  First healthy `CHECK` (10:49:24) drives 3/3 windows good (`0 short`, `rmax` back to
+  857–858, `rmiss` stays 6 — no new miss) yet **still refuses step 2**: the gate reads
+  the *held* `railstate=1` at entry, and `VRAIL_FIRE_CLEAR_FIRES=5` needs five
+  consecutive good windows. The next `CHECK` (10:52:22) retires the miss **inside the
+  check** — the 5th good window clears `rail.h`'s `miss_` before the step's arithmetic
+  judges — FIRE passes, and the refusal walks back to step 5 (no gas): HB `railstate=0`,
+  `surface: record 521 id 16 value 5`. One more `CHECK` (10:53:49) reproduces the
+  baseline (`3/3 witnessed, 0 short`, step 5, record 522 value 5). `GET PRE` recovered:
+  **`PRE,2,2,2,2,2,0,3`** — solenoid field back to 2 (pass), the failing verdict now
+  sitting on the inject field. No reboot, no ACK, no human clearing: the fire-miss
+  refusal is self-retiring, the same debounce philosophy as P24's ruling (ii).
+- **The three-transport join, in one capture:** `/surface.csv` (reachable — the bench's
+  AP works, correcting P20's stale "cannot reach" clause) rows
+  `R,518…pre_dive_fail,2` `R,519…2` `R,520…2` `R,521…5` `R,522…5` agree with the
+  console's `surface: record … value …` lines and with the `PRE,` fields: while the rail
+  was dead the failed-step ADDRESS is 2 (solenoid/FIRE); after recovery it is 5
+  (inject). Field-per-step status vs record-address rule witnessed on metal, both sides.
+- **What it settles:** §1 P9's owed **held-dead-rail half** — a whole deliberate check
+  against a dead boost refuses with the named sentence and holds while held — and §1
+  P20's owed item 2 (FIRE's fault side on a real coil: the sim shape
+  `test_predive_refuses_a_dead_boost` now has its metal twin). Bonus law: the refusal
+  ages out at 5 good windows, so a transient boost fault announces and self-clears
+  without touching the boot. What it does NOT settle: P9's **low-pack margin** leg and
+  the 2026-12-07 17:21 miss attribution (boost re-energising neighbourhood, named
+  unproven); P20's **INJECT PASS side** (gas rig) and the old-six-field-client read.
+- **Expected-step correction, marked per §0:** P9's re-point said this check "must
+  refuse the BATTERY step"; the metal refuses at **step 2 (solenoid/FIRE)** and the
+  BATTERY step is never reached — the sequence stops at the first failing step, which is
+  the split's own rule (P20). The quoted refusal STRING was right; the step NAME was not.
+
+## C3-d — mechanical inhibit (zero firmware cooperation)
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:
       solenoid LED and `pulses=` keep counting, loop ppO₂ falls — the
       diver's bailout must work identically with the firmware brain-dead.

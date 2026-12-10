@@ -73,7 +73,7 @@ what would close it. Nothing here is a style preference: every entry is either a
 the repo makes that it cannot yet witness, or a gap where a number that cannot be
 believed reaches a decision.
 
-### P1 — the battery sense path: firmware refuses it (2026-11-27), bench metered it and the path around it (2026-11-30); only the load leg is left
+### P1 — the battery sense path: firmware refuses it (2026-11-27), bench metered it and the path around it (2026-11-30); the load leg ran and **CLOSED 2026-12-10** — it opened §1 P30 instead
 
 The bench drove the `vbat` reading to a value no pack could produce, and no check in the
 firmware noticed. It is the only open item that changes a dive-blocking decision, and
@@ -288,6 +288,49 @@ is smoothed out of the number — measured, not assumed: `MANUAL` with `sp=0.400
 0.217, and `TEST CELLS`, both left HB flat at 4.07–4.10 V. A power resistor across the pack
 input (≈10 Ω, ≥2 W) arrives tomorrow. Until then the **sag case is unmeasured**, and the
 0.25 V the floor absorbs is metered at idle only.
+
+**2026-12-10 CLOSED — the load leg ran, and it reddened the grader before it
+reddened the board.** Three metered points on the pack-input node (`--probe input`,
+image tag `ship-f4c9813a`, points in `logs/vbat_points.jsonl`, windows
+`logs/vbat_meter_20261210_*`, full section in BENCH.md):
+
+- **idle** (meter 3.81): all rows PASS, exit 0 — node still across 6+ beats, HB
+  optimistic by the declared residue, marker and alarm word follow the meter.
+- **sustained load** (10 Ω power resistor across the pads, meter 3.55): HB settled
+  at **3.80/3.81 over 12 beats (spread 0.01)** — the meter's truth plus the declared
+  +0.25, residue ≤ 0.02, the agreement row PASS. **HB tracks a sustained load**; the
+  2026-11-30 "smoothed out" concern applies to transients, not to load states. The
+  stillness row reddened because the clip straddled the window start, and the part
+  ran hot (1.26 W) and was cut short — the owner ruled the partial window the
+  witness and closed the point rather than re-running a hot resistor. Recorded as
+  `loaded-res10-clean`.
+- **valve-pulse load** (`CHECK`'s FIRE pulses fired *inside* a 120 s window, the
+  window's own log carrying the fire-witness line): HB median **4.03** (worst beat
+  3.89) while the meter during clicks reads **≈2.90 and will not hold steady** — a
+  real **>1.1 V transient** at the coil's moments, below the chemistry floor in the
+  reported frame (2.90+0.25 = 3.15 < 3.65 → true floor territory), and **no beat
+  ever carries the battery bit**. That is not a pairing artifact: it is a phenomenon
+  about what `vbat=` can and cannot see, and it is split out as its own filed
+  finding, **§1 P30** — closing P1 does not absorb it.
+
+And the instrument finding the leg surfaced: `hw_accept`'s band verdict compared the
+**raw meter** against the **reported-frame band** — so an honest true 3.55 V point
+was *demanded* to alarm, when the shipped design trips at a true 3.40 V (floor
+3.65 = 3.40 + 0.25, the 2026-11-30 ruling). A never-exercised branch: the
+2026-11-30 points never went below band in raw frame. Fixed (meter's truth enters
+the band through the declared correction: `pred = meter + optimism`), three fixtures
+added (in-band loaded point green; true 3.10 demanded and green when spoken; silent
+board at 3.10 reddens both rows), three mutations reddened by name (raw-frame
+restore, sign flip, hiding a real crossing), restores byte-identical; today
+**`hw_accept.py --selftest` 375 checks, exit 0**. The pulse-window marker/alarm reds
+stand under the corrected frame — the fix silenced only the false red on the
+sustained-load point.
+
+Net C3-c state: **idle and sustained loads agree with the meter within the declared
+optimism**; the pulse-load point cannot be paired because no steady meter reading
+exists under clicks — named, split to P30, not hidden. Bench side-note: this pack
+(3.81 rest, ~2.90 under clicks, further drained during the leg) is visibly soft —
+material for P9's owed low-pack-margin leg, not a firmware state.
 
 The instrument that produced all of the above is graded both ways: **291 host cases, exit
 0**, and **26 of 26 mutations caught** (`logs/p1_mutation_20261130.log`), including "the
@@ -3761,6 +3804,35 @@ for its 3 s** (corrupt work stack, unrecoverable), and **who the web client was*
 if it recurs). Residual contract if it ever recurs: SAFE + ACK, priced per ruling (2).
 Full leg in BENCH.md's 2026-12-10 batch.
 
+### P30 — the battery gate cannot see the pack during valve drive: a node reading 4.03 V on the beat reports `batlow=0` while the meter reads ~2.90 V at the coil's moments (filed 2026-12-10 from P1's load leg — named, not chased)
+
+**What was measured.** P1's load leg put the valve's own load on a single-cell pack
+and metered the pack-input node while HB answered. During `CHECK`'s FIRE pulses the
+meter reads **≈2.90 V and will not hold steady** (a >1.1 V transient off a 3.81 V
+rest); HB's median over the same window is **4.03 V**, its worst beat **3.89** — the
+sample bursts mostly miss the sag, and when one catches it the dip lands far short of
+what the meter saw. No beat in the window carries the battery bit; in the reported
+frame the true click voltage (2.90 + the declared 0.25 optimism = 3.15) sits below
+the firmware's 3.65 V floor, which means the dive-blocking battery gate is judging
+the **rest** voltage while the coil's moments are the dangerous ones. The board
+itself survived every sag (no boot marker, `smp=` unbroken; the rail fire witness
+stayed 3/3 through the same window — the boost holds the coil even from a 2.9 V
+input). Anchors: `logs/vbat_meter_20261210_135039_console.log` (the window's own
+fire-witness line), `logs/vbat_points.jsonl` point `inj-pulses`, BENCH.md 2026-12-10.
+
+**What is NOT yet proven, and why this is filed rather than priced.** Whether the
+sag can actually brown the board out (the LDO's margin at a 2.9 V input is
+unmeasured; this pack is visibly soft — a fresh pack may not sag at all, and that
+question belongs with P9's owed low-pack-margin leg). Whether the sag reaches
+reset/SAFE territory under a **worse** combination (cold pack + continuous valve
+duty in a dive, where the solenoid works far harder than 3×900 ms on the bench).
+What the alarm policy **should** be if the sag is real: the sense path's
+median-of-8 every ~3 s is a deliberate choice (task-cadence, PLAN territory), and a
+worst-case tracker would be a new mechanism, not a patch. This entry also corrects,
+in passing, the bench's 2026-11-30 belief ("valve pulses do not move `vbat=`"):
+HB's *number* does not move — the *pack* moves far more than the number shows.
+Ranking and any policy call are the owner's; the witness above is the anchor.
+
 ---
 
 ## 2. The finding index
@@ -3826,6 +3898,7 @@ column: **§A … §E are the five round sections in §3**, and §D1 means Round
 | **P27** (2026-12-07, corrected 2026-12-08) | retention of a flash coredump across WDT-class resets — **corrected by a pre-upload read:** the class splits. The `task_wdt` **abort** class DOES write: tonight's reproduction crash left an intact core named to the flashed app (`fc661f8536954f94`), decoded **exit 0** with full symbols via same-directory ELF rebuild of `2e92077` (`logs/coredump_preupload_20261208*`) — the first clean decode on this board, and it is what attributes §1 P28 | **open, narrowed:** only the `TG0WDT_SYS_RESET` class (P17's actual 2026-11-30 crash) still leaves no bytes — for that class the declined UART-dump probe env remains the only lever; older reads stand as read (partition held the foreign build `8ac1bbe4…` through 2026-12-06, exit-1 SHA-guard refusals); same-directory-rebuild rule now in BENCH so decodes don't re-derive it | §1 P27 |
 | **P28** (2026-12-08) | the `uart2` bridge task starved past its watchdog at dive edges under command load — on the OLD image (6.7 incident, 4 Hz×2) **and on the gated image** (8 Hz flood, jam with zero refusals); the rate-ladder bracketed the old-image threshold at 2–4 cmd/s (6/8 Hz arms VOID, corrected) | **closed, owner-ratified fix witnessed on metal:** the crash shape is the **pump batch** (once-per-pump feeds + unbounded drain; the dumps caught a flash handshake mid-batch, not one 3 s call — single commands ×3 clean, exit 0). Fix: `util::wdtFeed()` after each completed command line (M-1 rule, positional anchor on effective lines, mutation-self-caught); the gate (bucket 10, 3/s, notice 1/2 s, published) refuses cheap-command floods by name on metal (14 refusals, arithmetic exact). Identical 320-cmd flood that crashed the pre-fix image: no WDT, logskip 0, session healthy. Host gate 1168/1168. Residual, by design not defect: one genuinely wedged call still dies to the WDT (that is the watchdog's job); store I/O stays inline on the WDT task | §1 P28 |
 | **P29** (2026-12-09) | a task_wdt panic starved **`IDLE0` on CPU 0** during an idle soak: 4 s of AsyncTCP `tcp_accept ... pcb is NULL` (~4 connect attempts/s, one live web client streaming), then `reset reason: TASK_WDT`, board into SAFE for 6.6 h until ACK — witnessed live by the first 12 h soak on the P28-fixed image, which was cut short by owner ruling | **CLOSED 2026-12-10** (see close at end of cell); was attributed to one level by its own coredump (3/3 abort-class retention, §1 P27): `tiT` was running on CPU 0 at the abort; `async_tcp` blocked posting to a full `tcpip_mbox` under the tcp-core lock in a web-response send; every firmware task idle (NOT a P28 repeat). Unpriced: the pcb-loss cause, tiT's 3 s (corrupt stack), the web client's identity (no web counter on the wire — visibility gap). Side finding: the soak's clean gate would have exited 0 around this crash (crash boot consumed the `boots<=1` allowance, no Guru line for `panic_lines`) — witness hardened same morning (`twdt_lines` + `safe_boots` gated, selftest 57 today, mutations both ways); owner ruled **visibility + repro first** (2026-12-09): web witnesses (`wreq=`/`wchurn=`) landed on HB the same day metal-witnessed, precursor reproducible on demand (RST churn), the 3 s hog itself not yet summonable — **RULED 2026-12-10 (owner)**: mid-dive exposure closed by the wifi depth-hold (radio off past 2 m; owner-observed, accepted), surface SAFE residual ACCEPTED as priced, hardening limited to config points — audit found the layer already at its ceiling (backlog/tcpip-mbox are not reachable flags; the pin is the newest release; no placebo added) — **CLOSED 2026-12-10**: the storm-at-scale leg ran — 24+8 then 24+24 dying clients, 120 s/180 s, both `web_storm` **exit 0**, `wreq`/`wchurn` to 4 151/2 361 (≈50× the incident burst); the precursor fired at scale (884 + 1 483 `pcb is NULL` lines) and **nothing followed** — zero task_wdt/Guru/abort/reset, max `worst=` 7 ms, recovered 0.1 s — so precursor-at-50×-scale is not sufficient; residues close named per scope ruling: pcb-loss cause unreproduced-by-storm, tiT's 3 s unrecoverable (corrupt stack), client identity now countable via the new fields if it recurs; captures `logs/p29_storm_20261210`, `logs/p29_storm2_20261210` | §1 P29 |
+| **P30** (2026-12-10) | the battery gate judges the pack's **rest** voltage while the coil's moments are the dangerous ones: during `CHECK` FIRE pulses the pack-input node meters **≈2.90 V** (unsteady, >1.1 V transient off 3.81 rest) while HB's median holds **4.03 V** (worst beat 3.89) and no beat carries the battery bit — in the reported frame the true click voltage (3.15) is below the 3.65 floor | **filed, not chased** (owner closed P1's load leg with this observation split out; ranking and any alarm-policy call are the owner's): what is NOT proven — LDO/brownout margin at 2.9 V input, sag behavior with a fresh pack (belongs with P9's low-pack-margin leg), sag under dive-continuous valve duty, and whether any worst-case tracking is wanted at all (the median-of-8 cadence is deliberate). Anchor: `logs/vbat_meter_20261210_135039_console.log`, `logs/vbat_points.jsonl` point `inj-pulses` | §1 P30 |
 | HB's rail witness fields are the **last** of the beat, after the heap tail, and the bench's 220-char echo cut them off — a capture could witness FIRE's console arithmetic while holding nothing for the beat that had to agree with it | found while writing the 2026-12-04 metal leg, which is why it was caught instead of trusted | **closed in the harness (2026-12-04)** | echo cap raised to 340, every beat stored whole and dumped per beat with its elapsed second; `--selftest` plants a tail-truncated beat and requires that row to be refused | §1 P20 |
 
 

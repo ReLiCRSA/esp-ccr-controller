@@ -4475,14 +4475,26 @@ def grade_vbat_meter(beats, console, meter, probe, k, floor, ceiling, al_bit,
     # The band verdict is graded against the METER, not against the beats: a
     # reading that is wrong by enough to cross the floor is exactly the fault this
     # item is about, and grading the verdict against the beats would call it
-    # self-consistent and pass.
-    out_of_band = expect < floor or expect > ceiling
+    # self-consistent and pass. But the band is the frame the FIRMWARE compares in:
+    # its reported `vbat`, which carries the declared optimism (the floor is
+    # VBAT_CELL_TRUE_MIN_V + VBAT_SENSE_OPTIMISM_V by the 2026-11-30 ruling, so it
+    # trips at a TRUE 3.40 V, not at 3.65). The meter's truth therefore enters the
+    # band through the correction defaults.h declares: pred = meter + declared.
+    # Grading the raw meter against the reported band demanded an alarm at a true
+    # 3.55 V the design says is not low - and did exactly that to the honest 2026-
+    # 12-10 sustained-load point until the frames were sorted out here. The raw
+    # meter still referees: a true voltage that stays under the band even through
+    # the declared correction reddens a board that says nothing.
+    pred = expect + declared
+    out_of_band = pred < floor or pred > ceiling
     low = sum(1 for r in clean if r["batlow"])
     checks.append((f"the battery marker follows the metered voltage "
                    f"(floor {floor:.2f} V, ceiling {ceiling:.2f} V)",
                    low == len(clean) if out_of_band else low == 0,
-                   f"the meter puts the node at {expect:.2f} V, "
-                   f"{'outside' if out_of_band else 'inside'} the firmware's "
+                   f"the meter puts the node at {expect:.2f} V"
+                   + (f" ({pred:.2f} V reported through the declared "
+                      f"{declared:+.2f} V optimism)" if declared else "")
+                   + f", {'outside' if out_of_band else 'inside'} the firmware's "
                    f"{floor:.2f}..{ceiling:.2f} V band, and {low} of {len(clean)} "
                    f"beats say batlow=1"))
     bits = [bool(r["al"] is not None and (r["al"] >> al_bit) & 1) for r in clean]
@@ -4985,6 +4997,32 @@ def selftest_vbat_meter():
     checks.append(("one beat of ADC walk on a still node is not a moving node",
                    not any("the node held still" in n and not ok_ for n, ok_, _ in got),
                    bad(got) or details(got)))
+    # The 2026-12-10 sustained-load point, and the frame the band lives in. The
+    # firmware compares its REPORTED vbat against 3.65..4.60, and the reported
+    # number carries the declared +0.25. A true 3.55 V under a 10-ohm load is
+    # reported 3.80 V - inside the band - and a board that does NOT assert batlow
+    # there is correct. Grading the raw meter against the reported band reddened
+    # this honest point; these fixtures are the branch that never ran before.
+    loaded = [hb("3.81", smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(loaded, [], 3.55, "input", KOPT, 3.65, 4.60, 4)
+    checks.append(("a true 3.55 V under sustained load is in band once the declared "
+                   "optimism is carried: marker and alarm stay green",
+                   not bad(got), bad(got)))
+    # The frame cannot become a hide: a true 3.10 V reports 3.35 V, still under the
+    # floor, and the marker must speak through the optimism.
+    lowpack = [hb("3.35", batlow=1, al=0x0010, smp=1000 + i) for i in range(6)]
+    got = grade_vbat_meter(lowpack, [], 3.10, "input", KOPT, 3.65, 4.60, 4)
+    checks.append(("a true 3.10 V through the declared optimism is still under the "
+                   "floor: marker and alarm demanded and green when spoken",
+                   not bad(got), bad(got)))
+    got = grade_vbat_meter([hb("3.35", batlow=0, al=0x0000, smp=1000 + i)
+                            for i in range(6)], [], 3.10, "input", KOPT, 3.65, 4.60, 4)
+    checks.append(("...and a board silent at that true voltage still reddens, "
+                   "alarm row with it",
+                   "the battery marker follows the metered voltage (floor 3.65 V, ceiling 4.60 V)"
+                   in bad(got)
+                   and any(n.startswith("the alarm word carries bit") for n in bad(got)),
+                   bad(got)))
     # A node that STEPPED mid-window: every beat is within the limit of the median,
     # and the median describes a voltage no beat ever had.
     stepped = [hb("3.60", smp=1000 + i) for i in range(3)] + \

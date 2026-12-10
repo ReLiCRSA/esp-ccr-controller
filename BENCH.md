@@ -5420,6 +5420,52 @@ handset wire on `ttyACM1`. The port-open reset from the watcher opens the boot c
   BATTERY step is never reached — the sequence stops at the first failing step, which is
   the split's own rule (P20). The quoted refusal STRING was right; the step NAME was not.
 
+### 2026-12-10 (bench) — P1's load leg closes the item, reddens its own grader first, and opens §1 P30
+
+Single-cell pack, DMM across the board's pack input pads (`--probe input`), image
+tag `ship-f4c9813a`; points in `logs/vbat_points.jsonl`, windows
+`logs/vbat_meter_20261210_*console.log`. The part C3-c waited on since 2026-11-30
+(a ~10 Ω power resistor) is on the bench; it dissipates ~1.26 W at 3.55 V and runs
+hot — handle with care, short duty, and it is probably underrated for that.
+
+- **idle** (meter 3.81): all seven rows **exit 0** — node still (6 beats ≤ 0.05 V of
+  median), HB optimistic by the declared residue, marker and alarm follow the meter.
+- **valve-pulse load** (120 s window, a `CHECK` fired inside it — the window's own
+  log carries `pre-dive fire: 3 pulse(s) delivered…`, so the load state is witnessed
+  by the same file that grades it): meter during clicks **≈2.90 V, unsteady** (the
+  owner's own words: "difficult to get a steady read" — itself a datum); HB median
+  **4.03**, beats spread 4.00/3.96/3.89 — the bursts sometimes catch the sag, never
+  fully; **0 of 26 beats carry the battery bit**. Marker and alarm rows red in both
+  grading frames. A first attempt at this point (before the state mechanism was
+  verified) graded red on an idle window paired with a transient meter value —
+  withdrawn as vacuous: the tool's `pulses=`/`sol=` readings showed no valve
+  activity in it at all. Split-out as **§1 P30**; not a P1 residue.
+- **sustained load** (resistor clipped, meter 3.55): first 60 s window straddled the
+  clip (beats 4.03→3.66 as the load came and went, and the load itself cut short on
+  heat) — stillness row red by right. Re-run, 30 s: **12 steady beats 3.80/3.81,
+  spread 0.01**, meter 3.55 → the agreement row **PASS** (residue ≤ 0.02 V):
+  **HB tracks a sustained load within the declared optimism**. The marker/alarm rows
+  were still red — and that was the **grader's fault**, see below. Owner ruled the
+  partial-window witness settled; the point stands without a re-run (`loaded-res10-clean`).
+- **Grader finding (instrument culture working): `hw_accept`'s band verdict compared
+  the raw meter against the reported-frame band.** A true 3.55 V was demanded to
+  assert `batlow`, but the shipped floor 3.65 = true 3.40 + declared 0.25 optimism —
+  the design says a true 3.55 V is not low. The branch had never run: no 2026-11-30
+  point went below-band in raw frame. Fixed — the meter's truth enters the band
+  through the declared correction (`pred = meter + optimism`) — with three fixtures
+  (in-band loaded point green end to end; a true 3.10 V demanded and green when the
+  marker speaks; a silent board at that true voltage reddens marker AND alarm rows)
+  and three mutations reddened by name — raw-frame restore, sign flip, hiding a real
+  crossing — restores `cmp`/md5 byte-identical. Today `hw_accept.py --selftest`
+  **375 checks, exit 0** (re-measure, don't quote).
+- **What settles:** C3-c's battery row — idle and sustained loads agree with the
+  meter within the declared optimism; the pulse-load point has no steady meter
+  reading by nature, is named in P30, and is not hidden in a PASS. The 0.25 V the
+  floor absorbs is no longer idle-only: it is metered under a sustained load too.
+- **Bench state:** this pack is soft (3.81 rest, ~2.90 clicks, further drained by the
+  leg) — the owner should not trust it for margin work; it may make P9's owed
+  low-pack-margin leg easier to reach honestly.
+
 ## C3-d — mechanical inhibit (zero firmware cooperation)
 - [ ] Actuate the inline manual O₂ inhibit with the board injecting:
       solenoid LED and `pulses=` keep counting, loop ppO₂ falls — the
